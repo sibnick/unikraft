@@ -36,6 +36,8 @@
 #ifndef __UKPLAT_LCPU_H__
 #define __UKPLAT_LCPU_H__
 
+#include <uk/arch/time.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -80,17 +82,22 @@ void ukplat_lcpu_irqs_handle_pending(void);
 
 /**
  * Halts the current logical CPU execution
- * Execution is returned when an interrupt/signal arrived
  */
 void ukplat_lcpu_halt(void);
 
 /**
  * Halts the current logical CPU execution
  * Execution is returned when an interrupt/signal arrived or
- * the specified timeout expired
- * @param millis number of milliseconds to halt at longest
+ * the specified deadline expired
+ * @param until deadline in nanoseconds
  */
-void ukplat_lcpu_halt_to(unsigned long millis);
+void ukplat_lcpu_halt_to(__snsec until);
+
+/**
+ * Halts the current logical CPU execution
+ * Execution is returned when an interrupt/signal arrived
+ */
+void ukplat_lcpu_halt_irq(void);
 
 #ifdef __cplusplus
 }
