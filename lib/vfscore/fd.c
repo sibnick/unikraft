@@ -43,6 +43,8 @@
 
 #define FDTABLE_MAX_FILES (sizeof(uint64_t) * 8)
 
+void init_stdio(void);
+
 struct fdtable {
 	uint64_t bitmap;
 	uint32_t fd_start;
@@ -82,7 +84,6 @@ void vfscore_put_fd(int fd)
 void vfscore_install_fd(int fd, struct vfscore_file *file)
 {
 	UK_ASSERT(fd < (int) FDTABLE_MAX_FILES);
-	UK_ASSERT(fd > 2);
 	UK_ASSERT(file);
 
 	file->fd = fd;
@@ -95,7 +96,6 @@ struct vfscore_file *vfscore_get_file(int fd)
 	struct vfscore_file *ret = NULL;
 
 	UK_ASSERT(fd < (int) FDTABLE_MAX_FILES);
-	UK_ASSERT(fd > 2);
 
 	flags = ukplat_lcpu_save_irqf();
 	if (!(fdtable.bitmap & ((uint64_t) 1 << fd)))
@@ -113,4 +113,5 @@ __constructor static void fdtable_init(void)
 
 	/* reserve stdin, stdout and stderr */
 	fdtable.bitmap = 7;
+	init_stdio();
 }
