@@ -37,26 +37,21 @@
 #define __SYS_TIME_H__
 
 #include <uk/plat/time.h>
+#include <sys/select.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef long time_t;
-typedef long suseconds_t;
+#define __NEED_time_t
+#define __NEED_suseconds_t
+#define __NEED_struct_timeval
+#include <nolibc-internal/shareddefs.h>
 
-struct timespec {
-	time_t      tv_sec;
-	long        tv_nsec;
+struct itimerval {
+	struct timeval it_interval;
+	struct timeval it_value;
 };
-
-struct timezone;
-
-struct timeval {
-	time_t      tv_sec;     /* seconds */
-	suseconds_t tv_usec;    /* microseconds */
-};
-
 
 /* TODO: Implement */
 int gettimeofday(struct timeval *tv, void *tz);
