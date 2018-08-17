@@ -36,7 +36,6 @@
 #ifndef __STDDEF_H__
 #define __STDDEF_H__
 
-#include <sys/types.h> /* size_t */
 #include <uk/arch/types.h>
 
 #ifdef __cplusplus
@@ -52,6 +51,9 @@ typedef __sptr ptrdiff_t;
 #ifndef offsetof
 #define offsetof(t, d) __offsetof(t, d)
 #endif
+
+#define __NEED_size_t
+#include <nolibc-internal/shareddefs.h>
 
 #ifdef __cplusplus
 }
