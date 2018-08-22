@@ -35,6 +35,8 @@
 #ifndef __TIME_H__
 #define __TIME_H__
 
+#include <sys/time.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -48,6 +50,8 @@ struct itimerspec {
 	struct timespec it_interval;
 	struct timespec it_value;
 };
+
+int nanosleep(const struct timespec *req, struct timespec *rem);
 
 #ifdef __cplusplus
 }
