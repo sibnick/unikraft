@@ -36,10 +36,11 @@
 #include <errno.h>
 #include <uk/plat/lcpu.h>
 #include <_time.h>
+#include <linuxu/time.h>
 #include <linuxu/syscall.h>
 #include <uk/print.h>
 
-static void do_pselect(struct timespec *timeout)
+static void do_pselect(struct k_timespec *timeout)
 {
 	int ret;
 	int nfds = 0;
@@ -59,7 +60,7 @@ void halt(void)
 
 void time_block_until(__snsec until)
 {
-	struct timespec timeout;
+	struct k_timespec timeout;
 
 	timeout.tv_sec  = until / ukarch_time_sec_to_nsec(1);
 	timeout.tv_nsec = until % ukarch_time_sec_to_nsec(1);
