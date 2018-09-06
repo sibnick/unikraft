@@ -36,8 +36,10 @@
 #define __PLAT_CMN_CPU_H__
 
 #include <uk/arch/lcpu.h>
-#ifdef __X86_64__
+#if defined(__X86_64__)
 #include <x86/cpu.h>
+#elif defined(__ARM_64__)
+#include <arm/cpu.h>
 #else
 #error "Add cpu.h for current architecture."
 #endif
