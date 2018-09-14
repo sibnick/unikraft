@@ -44,5 +44,11 @@
 #error "Add cpu.h for current architecture."
 #endif
 
+#define __CPU_HALT()		\
+({				\
+	local_irq_disable();	\
+		for (;;)	\
+			halt();	\
+})
 
 #endif /* __PLAT_CMN_CPU_H__ */
