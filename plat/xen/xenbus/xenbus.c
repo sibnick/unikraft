@@ -43,6 +43,7 @@
 #include <uk/errptr.h>
 #include <uk/assert.h>
 #include <xenbus/xenbus.h>
+#include "xs_comms.h"
 
 static struct xenbus_handler xbh;
 
@@ -85,6 +86,13 @@ static int xenbus_init(struct uk_alloc *a)
 	UK_ASSERT(a != NULL);
 
 	xbh.a = a;
+
+	ret = xs_comms_init();
+	if (ret) {
+		uk_printd(DLVL_ERR,
+			"Error initializing Xenstore communication.");
+		return ret;
+	}
 
 	UK_TAILQ_FOREACH_SAFE(drv, &xbh.drv_list, next, drv_next) {
 		if (drv->init) {
