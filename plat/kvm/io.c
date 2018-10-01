@@ -32,8 +32,13 @@
  * THIS HEADER MAY NOT BE EXTRACTED OR MODIFIED IN ANY WAY.
  */
 
-#include <io.h>
+#include <uk/plat/io.h>
 
+/**
+ * TODO:
+ * For our kvm platform, the guest virtual address == guest physical address.
+ * We may have to reconsider this implementation when condition changes.
+ */
 __phys_addr ukplat_virt_to_phys(const volatile void *address)
 {
 	return (__phys_addr)address;
