@@ -35,7 +35,9 @@
 #ifndef __PLAT_CMN_ARM_CPU_H__
 #define __PLAT_CMN_ARM_CPU_H__
 
-#if defined(__ARM_64__)
+#if defined(__ARM_32__)
+#include <arm/arm/cpu.h>
+#elif defined(__ARM_64__)
 #include <arm/arm64/cpu.h>
 #else
 #error "Add cpu.h for current architecture."
