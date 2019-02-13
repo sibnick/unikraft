@@ -2,7 +2,8 @@
 /*
  * Authors: Simon Kuenzer <simon.kuenzer@neclab.eu>
  *
- * Copyright (c) 2017, NEC Europe Ltd., NEC Corporation. All rights reserved.
+ * Copyright (c) 2019, NEC Laboratories Europe GmbH, NEC Corporation.
+ *                     All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -38,14 +39,14 @@
 /* keeps buffering console message
  * (on PV: start_info need to be loaded)
  */
-void _libxenplat_prepare_console(void);
+void prepare_console(void);
 
 /* initializes the console, sends out buffered messages
  * (event system has to be initialized)
  */
-void _libxenplat_init_console(void);
+void init_console(void);
 
 
-void hvconsole_flush(void);
+void flush_console(void);
 
 #endif /* __CONSOLE_H__ */
