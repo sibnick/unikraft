@@ -43,8 +43,6 @@
 
 #define DO_RDWR		0x2
 
-#define round_page(x)	(((x) + __PAGE_MASK) & ~__PAGE_MASK)
-
 size_t strlcat(char *dst, const char *src, size_t siz);
 size_t strlcpy(char *dst, const char *src, size_t siz);
 
