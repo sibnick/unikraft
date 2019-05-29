@@ -36,14 +36,14 @@ typedef struct {} spinlock_t;
 #error "Define your spinlock operations!"
 #else
 
-#define ukarch_spin_lock_init(lock)      do {} while (0)
-#define ukarch_spin_is_locked(lock)      do {} while (0)
-#define ukarch_spin_lock(lock)           do {} while (0)
-#define ukarch_spin_trylock(lock)        do {} while (0)
-#define ukarch_spin_unlock(lock)         do {} while (0)
+#define ukarch_spin_lock_init(lock)      (void)(lock)
+#define ukarch_spin_is_locked(lock)      (void)(lock)
+#define ukarch_spin_lock(lock)           (void)(lock)
+#define ukarch_spin_trylock(lock)        (void)(lock)
+#define ukarch_spin_unlock(lock)         (void)(lock)
 
 /* Defines a preinitialized spin_lock in unlocked state */
-#define DEFINE_SPINLOCK(lock)            do {} while (0)
+#define DEFINE_SPINLOCK(lock)            spinlock_t lock = {}
 
 #endif
 
