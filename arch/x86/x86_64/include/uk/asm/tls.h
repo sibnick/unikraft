@@ -66,3 +66,8 @@ static inline void ukarch_tls_area_copy(void *tls_area)
 	/* x86_64 ABI requires that fs:%0 contains the address of itself. */
 	*((__uptr *)(tls_area + tls_len)) = (__uptr)(tls_area + tls_len);
 }
+
+static inline void *ukarch_tls_pointer(void *tls_area)
+{
+	return tls_area + (_tls_end - _tls_start);
+}
