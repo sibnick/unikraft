@@ -35,6 +35,7 @@
 #ifndef __UK_SWRAND__
 #define __UK_SWRAND__
 
+#include <sys/types.h>
 #include <uk/arch/types.h>
 #include <uk/plat/lcpu.h>
 #include <uk/config.h>
@@ -70,6 +71,8 @@ static inline __u32 uk_swrand_randr(void)
 
 	return ret;
 }
+
+ssize_t uk_swrand_fill_buffer(void *buf, size_t buflen);
 
 #ifdef __cplusplus
 }
