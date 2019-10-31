@@ -32,19 +32,53 @@
  *
  * THIS HEADER MAY NOT BE EXTRACTED OR MODIFIED IN ANY WAY.
  */
+#include <inttypes.h>
+#include <string.h>
+#include <fcntl.h>
+#include <uk/assert.h>
+#include <uk/print.h>
+#include <uk/alloc.h>
+#include <uk/essentials.h>
+#include <uk/arch/limits.h>
+#include <uk/blkdev_driver.h>
 #include <xenbus/xenbus.h>
+#include "blkfront.h"
 
 #define DRIVER_NAME		"xen-blkfront"
+
+
+/* Get blkfront_dev* which contains blkdev */
+#define to_blkfront(blkdev) \
+	__containerof(blkdev, struct blkfront_dev, blkdev)
 
 static struct uk_alloc *drv_allocator;
 
 static int blkfront_add_dev(struct xenbus_device *dev)
 {
+	struct blkfront_dev *d = NULL;
 	int rc = 0;
 
 	UK_ASSERT(dev != NULL);
 
+	d = uk_calloc(drv_allocator, 1, sizeof(struct blkfront_dev));
+	if (!d)
+		return -ENOMEM;
+
+	rc = uk_blkdev_drv_register(&d->blkdev, drv_allocator, "blkdev");
+	if (rc < 0) {
+		uk_pr_err("Failed to register blkfront with libukblkdev %d",
+				rc);
+		goto err_register;
+	}
+
+	d->uid = rc;
+	uk_pr_info("Blkfront device registered with libukblkdev: %d\n", rc);
+	rc = 0;
+out:
 	return rc;
+err_register:
+	uk_free(drv_allocator, d);
+	goto out;
 }
 
 static int blkfront_drv_init(struct uk_alloc *allocator)
