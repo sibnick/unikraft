@@ -43,6 +43,7 @@
 #include <uk/blkdev_driver.h>
 #include <xenbus/xenbus.h>
 #include "blkfront.h"
+#include "blkfront_xb.h"
 
 #define DRIVER_NAME		"xen-blkfront"
 
@@ -53,6 +54,10 @@
 
 static struct uk_alloc *drv_allocator;
 
+
+/**
+ * Assign callbacks to uk_blkdev
+ */
 static int blkfront_add_dev(struct xenbus_device *dev)
 {
 	struct blkfront_dev *d = NULL;
@@ -63,6 +68,15 @@ static int blkfront_add_dev(struct xenbus_device *dev)
 	d = uk_calloc(drv_allocator, 1, sizeof(struct blkfront_dev));
 	if (!d)
 		return -ENOMEM;
+
+	d->xendev = dev;
+
+	/* Xenbus initialization */
+	rc = blkfront_xb_init(d);
+	if (rc) {
+		uk_pr_err("Error initializing Xenbus data: %d\n", rc);
+		goto err_xenbus;
+	}
 
 	rc = uk_blkdev_drv_register(&d->blkdev, drv_allocator, "blkdev");
 	if (rc < 0) {
@@ -77,6 +91,8 @@ static int blkfront_add_dev(struct xenbus_device *dev)
 out:
 	return rc;
 err_register:
+	blkfront_xb_fini(d);
+err_xenbus:
 	uk_free(drv_allocator, d);
 	goto out;
 }
