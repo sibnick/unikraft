@@ -44,13 +44,7 @@
 extern "C" {
 #endif
 
-struct uk_swrand {
-#ifdef CONFIG_LIBUKSWRAND_MWC
-        __u32 Q[4096];
-        __u32 c;
-        __u32 i;
-#endif
-};
+struct uk_swrand;
 
 extern struct uk_swrand uk_swrand_def;
 
