@@ -33,19 +33,31 @@
 #include <kvm/intctrl.h>
 #include <arm/cpu.h>
 #include <arm/irq.h>
-#include <gic/gic-v2.h>
+#include <gic/gic.h>
 #include <kvm/config.h>
 #include <uk/essentials.h>
 
+/** Corresponding driver for GIC present on the hardware */
+struct _gic_dev *gic;
+
 void intctrl_init(void)
 {
-	int ret;
+	int rc;
 
 	/* Initialize GIC from DTB */
-	ret = _dtb_init_gic(_libkvmplat_cfg.dtb);
-	if (ret)
-		UK_CRASH("Initialize GIC from DTB failed, ret=%d\n", ret);
+	rc = _dtb_init_gic(_libkvmplat_cfg.dtb, &gic);
+	if (unlikely(rc))
+		goto EXIT_ERR;
 
+	/* Initialize GIC */
+	rc = gic->ops.initialize();
+	if (unlikely(rc))
+		goto EXIT_ERR;
+
+	return;
+
+EXIT_ERR:
+	UK_CRASH("Initialize GIC from DTB failed (code: %d)!\n", rc);
 }
 
 void intctrl_ack_irq(unsigned int irq __unused)
@@ -55,10 +67,10 @@ void intctrl_ack_irq(unsigned int irq __unused)
 
 void intctrl_mask_irq(unsigned int irq)
 {
-	gic_disable_irq(irq);
+	gic->ops.disable_irq(irq);
 }
 
 void intctrl_clear_irq(unsigned int irq)
 {
-	gic_enable_irq(irq);
+	gic->ops.enable_irq(irq);
 }
