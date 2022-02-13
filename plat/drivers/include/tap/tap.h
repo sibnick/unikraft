@@ -40,4 +40,8 @@
  */
 #define IFNAMSIZ        16
 
+int tap_open(__u32 flags);
+int tap_close(int fd);
+int tap_dev_configure(int fd, __u32 feature_flags, void *arg);
+
 #endif /* __PLAT_DRV_TAP_H */
