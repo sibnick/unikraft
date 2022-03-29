@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 /*
- * Copyright (c) YYYY, Copyright Holder. All rights reserved.
+ * Copyright (c) 2022, Michalis Pappas <mpappas@fastmail.fm>.
+ * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -31,5 +32,9 @@
 #error Do not include this header directly
 #endif
 
-/* Architecture-specific compiler definitions */
+#if CONFIG_ARM64_FEAT_PAUTH
+#define __no_pauth __attribute__((target("branch-protection=none")))
+#else
+#define __no_pauth
+#endif /* CONFIG_ARM64_FEAT_PAUTH */
 
