@@ -49,13 +49,11 @@ __sz ukplat_ctx_size(void)
 }
 
 void ukplat_ctx_init(struct ukplat_ctx *sw_ctx,
-		     unsigned long sp,
-		     unsigned long tlsp)
+		     unsigned long sp)
 {
 	UK_ASSERT(sw_ctx != NULL);
 
 	sw_ctx->sp   = sp;
-	sw_ctx->tlsp = tlsp;
 	sw_ctx->ip   = (unsigned long) asm_thread_starter;
 	arch_init_extregs(sw_ctx);
 
@@ -68,7 +66,6 @@ void ukplat_ctx_start(struct ukplat_ctx *sw_ctx)
 {
 	UK_ASSERT(sw_ctx != NULL);
 
-	set_tls_pointer(sw_ctx->tlsp);
 	/* Switch stacks and run the thread */
 	asm_ctx_start(sw_ctx->sp, sw_ctx->ip);
 
@@ -83,6 +80,15 @@ void ukplat_ctx_switch(struct ukplat_ctx *prevctx,
 {
 	save_extregs(prevctx);
 	restore_extregs(nextctx);
-	set_tls_pointer(nextctx->tlsp);
 	asm_sw_ctx_switch(prevctx, nextctx);
+}
+
+__uptr ukplat_tlsp_get(void)
+{
+	return (__uptr) get_tls_pointer();
+}
+
+void ukplat_tlsp_set(__uptr tlsp)
+{
+	set_tls_pointer(tlsp);
 }
