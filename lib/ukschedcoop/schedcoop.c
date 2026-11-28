@@ -172,7 +172,7 @@ static void schedcoop_runq_requeue(struct schedcoop *c, struct uk_thread *t)
  * `queue` link is thread-owned while it belongs to no queue, so it can
  * chain the list.
  */
-UK_TAILQ_HEAD(move_list, uk_thread);
+UK_TAILQ_HEAD(move_list, struct uk_thread);
 
 static void schedcoop_schedule(struct uk_sched *s)
 {
