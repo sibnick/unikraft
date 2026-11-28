@@ -123,7 +123,19 @@ __isr void uk_plat_native_sysctx_load(struct uk_plat_native_sysctx *sysctx)
 {
 	UK_ASSERT(sysctx);
 
-	wrgsbasefn(sysctx->gsbase);
+	/* [Ticket 0b5fc23821] Do not restore gsbase.  On x86-64 the
+	 * kernel GS base is the per-CPU identity anchor (uk_pcpuvar is
+	 * %gs-relative); there is no ring-3 and no swapgs, so it is
+	 * fixed for the lifetime of the CPU and is not part of a
+	 * switchable context.  A sysctx captured for a thread's aux
+	 * stack holds the gsbase of the CPU that created the thread,
+	 * and loading it on the CPU where the thread actually runs
+	 * (posix syscall entry, signal delivery, execve) silently
+	 * aliases every per-CPU variable - CPU index, current thread -
+	 * to the creator's CPU.  Faults and lock operations taken in
+	 * that state execute under the wrong CPU's identity.  fsbase
+	 * is per-thread TLS and is correctly context-switched.
+	 */
 	uk_plat_native_wrfsbasefn(sysctx->fsbase);
 }
 

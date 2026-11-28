@@ -127,6 +127,7 @@ void uk_plat_native_except_push_nested(void)
 	struct uk_arch_x86_64_seg_gate_desc64 *idt;
 	__u8 *disable_nesting;
 	__u8 *ist_saved;
+	__u8 old_nesting;
 	unsigned int i;
 	__u32 idx;
 
@@ -135,7 +136,14 @@ void uk_plat_native_except_push_nested(void)
 	disable_nesting = &idt_ist_disable_nesting[idx];
 	UK_ASSERT(*disable_nesting < __U8_MAX);
 
-	if (*disable_nesting++)
+	/* NB: explicit read/store rather than the compound `if
+	 * (*disable_nesting++)` form: in the |isr build variant the
+	 * compound form was emitted without the store, leaving the
+	 * guard unarmed.  [Ticket 0b5fc23821]
+	 */
+	old_nesting = *disable_nesting;
+	*disable_nesting = (__u8)(old_nesting + 1);
+	if (old_nesting != 0)
 		return;
 
 	idt = cpu_idt[idx];
@@ -155,15 +163,21 @@ void uk_plat_native_except_pop_nested(void)
 	struct uk_arch_x86_64_seg_gate_desc64 *idt;
 	__u8 *disable_nesting;
 	__u8 *ist_saved;
+	__u8 old_nesting;
 	unsigned int i;
 	__u32 idx;
 
 	idx = uk_lcpu_get_current_idx_in_except();
 
 	disable_nesting = &idt_ist_disable_nesting[idx];
-	UK_ASSERT(*disable_nesting > 1);
+	/* A balanced first push/pop cycle ends at count 1, so the
+	 * guard must allow popping at 1.  [Ticket 0b5fc23821]
+	 */
+	UK_ASSERT(*disable_nesting > 0);
 
-	if (--*disable_nesting != 0)
+	old_nesting = *disable_nesting;
+	*disable_nesting = (__u8)(old_nesting - 1);
+	if (old_nesting != 1)
 		return;
 
 	idt = cpu_idt[idx];
