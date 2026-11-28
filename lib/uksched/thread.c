@@ -39,6 +39,7 @@
 #include <uk/thread.h>
 #include <uk/tcb_impl.h>
 #include <uk/sched.h>
+#include <uk/sched_impl.h>
 #include <uk/wait.h>
 #include <uk/print.h>
 #include <uk/assert.h>
@@ -52,21 +53,19 @@
 extern const struct uk_thread_inittab_entry _uk_thread_inittab_start[];
 extern const struct uk_thread_inittab_entry _uk_thread_inittab_end;
 
-#define uk_thread_inittab_foreach(itr)					\
-	for ((itr) = DECONST(struct uk_thread_inittab_entry*,		\
-			     _uk_thread_inittab_start);			\
-	     (itr) < &(_uk_thread_inittab_end);				\
-	     (itr)++)
+#define uk_thread_inittab_foreach(itr)                                         \
+	for ((itr) = DECONST(struct uk_thread_inittab_entry *,                 \
+			     _uk_thread_inittab_start);                        \
+	     (itr) < &(_uk_thread_inittab_end); (itr)++)
 
-#define uk_thread_inittab_foreach_reverse2(itr, start)			\
-	for ((itr) = (start);						\
-	     (itr) >= _uk_thread_inittab_start;				\
-	     (itr)--)
+#define uk_thread_inittab_foreach_reverse2(itr, start)                         \
+	for ((itr) = (start); (itr) >= _uk_thread_inittab_start; (itr)--)
 
-#define uk_thread_inittab_foreach_reverse(itr)				\
-	uk_thread_inittab_foreach_reverse2((itr),			\
-			(DECONST(struct uk_thread_inittab_entry*,	\
-				 (&_uk_thread_inittab_end))) - 1)
+#define uk_thread_inittab_foreach_reverse(itr)                                 \
+	uk_thread_inittab_foreach_reverse2(                                    \
+	    (itr), (DECONST(struct uk_thread_inittab_entry *,                  \
+			    (&_uk_thread_inittab_end))) -                      \
+		       1)
 
 struct _inittab_call_init_args {
 	uk_thread_init_func_t init;
@@ -76,8 +75,8 @@ struct _inittab_call_init_args {
 
 static int _inittab_call_init(void *argp)
 {
-	const struct _inittab_call_init_args *args
-		= (const struct _inittab_call_init_args *) argp;
+	const struct _inittab_call_init_args *args =
+	    (const struct _inittab_call_init_args *)argp;
 	int ret;
 
 	UK_ASSERT(args);
@@ -94,8 +93,8 @@ struct _inittab_call_term_args {
 
 static int _inittab_call_term(void *argp)
 {
-	const struct _inittab_call_term_args *args
-		= (const struct _inittab_call_term_args *) argp;
+	const struct _inittab_call_term_args *args =
+	    (const struct _inittab_call_term_args *)argp;
 
 	UK_ASSERT(args);
 	UK_ASSERT(args->term);
@@ -119,31 +118,29 @@ static int _uk_thread_call_inittab(struct uk_thread *child)
 	/* Go over thread initialization functions that match with
 	 * child's ECTX and UKTLS feature requirements
 	 */
-	init_args.child  = child;
+	init_args.child = child;
 	init_args.parent = parent;
-	uk_thread_inittab_foreach(itr) {
+	uk_thread_inittab_foreach(itr)
+	{
 		if (unlikely(!itr->init))
 			continue;
 		if (unlikely((itr->flags & child->flags) != itr->flags)) {
-			uk_pr_debug("uk_thread %p (%s) init cb: Skip %p() due to feature mismatch: %c%c required (has %c%c)\n",
-				    child, child->name
-				     ? child->name : "<unnamed>",
-				    *itr->init,
-				    (itr->flags & UK_THREAD_INITF_ECTX)
-				     ? 'E' : '-',
-				    (itr->flags & UK_THREAD_INITF_UKTLS)
-				     ? 'T' : '-',
-				    (child->flags & UK_THREADF_ECTX)
-				     ? 'E' : '-',
-				    (child->flags & UK_THREADF_UKTLS)
-				     ? 'T' : '-');
+			uk_pr_debug(
+			    "uk_thread %p (%s) init cb: Skip %p() due to "
+			    "feature mismatch: %c%c required (has %c%c)\n",
+			    child, child->name ? child->name : "<unnamed>",
+			    *itr->init,
+			    (itr->flags & UK_THREAD_INITF_ECTX) ? 'E' : '-',
+			    (itr->flags & UK_THREAD_INITF_UKTLS) ? 'T' : '-',
+			    (child->flags & UK_THREADF_ECTX) ? 'E' : '-',
+			    (child->flags & UK_THREADF_UKTLS) ? 'T' : '-');
 			continue;
 		}
 
 		/* NOTE: We execute the init function with child's TLS */
-		uk_pr_debug("uk_thread %p (%s) init: Call initialization %p()...\n",
-			    child, child->name ? child->name : "<unnamed>",
-			    *itr->init);
+		uk_pr_debug(
+		    "uk_thread %p (%s) init: Call initialization %p()...\n",
+		    child, child->name ? child->name : "<unnamed>", *itr->init);
 		init_args.init = itr->init;
 		ret = ukarch_tlsp_exec(child->uktlsp, _inittab_call_init,
 				       &init_args);
@@ -157,9 +154,10 @@ err:
 	 * one for cleanup
 	 */
 	term_args.child = child;
-	uk_thread_inittab_foreach_reverse2(itr, itr - 2) {
-		if (unlikely(!itr->term
-			     || (itr->flags & child->flags) != itr->flags))
+	uk_thread_inittab_foreach_reverse2(itr, itr - 2)
+	{
+		if (unlikely(!itr->term ||
+			     (itr->flags & child->flags) != itr->flags))
 			continue;
 		term_args.term = itr->term;
 		ukarch_tlsp_exec(child->uktlsp, _inittab_call_term, &term_args);
@@ -177,39 +175,34 @@ static int _uk_thread_call_termtab(struct uk_thread *child)
 
 	/* Either we run without scheduling or we have support for ectx */
 	UK_ASSERT(!uk_thread_current() ||
-		   uk_thread_current()->flags & UK_THREADF_ECTX);
+		  uk_thread_current()->flags & UK_THREADF_ECTX);
 
 	/* Go over thread termination functions that match with
 	 * child's ECTX and UKTLS feature requirements
 	 */
 	term_args.child = child;
-	uk_thread_inittab_foreach_reverse(itr) {
+	uk_thread_inittab_foreach_reverse(itr)
+	{
 		if (unlikely(!itr->term))
 			continue;
 		if (unlikely((itr->flags & child->flags) != itr->flags)) {
-			uk_pr_debug("uk_thread %p (%s) term cb: Skip %p() due to feature mismatch: %c%c%c required (has %c%c%c)\n",
-				    child, child->name
-				     ? child->name : "<unnamed>",
-				    *itr->term,
-				    (itr->flags & UK_THREAD_INITF_AUXSP)
-				     ? 'A' : '-',
-				    (itr->flags & UK_THREAD_INITF_ECTX)
-				     ? 'E' : '-',
-				    (itr->flags & UK_THREAD_INITF_UKTLS)
-				     ? 'T' : '-',
-				    (child->flags & UK_THREADF_AUXSP)
-				     ? 'A' : '-',
-				    (child->flags & UK_THREADF_ECTX)
-				     ? 'E' : '-',
-				    (child->flags & UK_THREADF_UKTLS)
-				     ? 'T' : '-');
+			uk_pr_debug(
+			    "uk_thread %p (%s) term cb: Skip %p() due to "
+			    "feature mismatch: %c%c%c required (has %c%c%c)\n",
+			    child, child->name ? child->name : "<unnamed>",
+			    *itr->term,
+			    (itr->flags & UK_THREAD_INITF_AUXSP) ? 'A' : '-',
+			    (itr->flags & UK_THREAD_INITF_ECTX) ? 'E' : '-',
+			    (itr->flags & UK_THREAD_INITF_UKTLS) ? 'T' : '-',
+			    (child->flags & UK_THREADF_AUXSP) ? 'A' : '-',
+			    (child->flags & UK_THREADF_ECTX) ? 'E' : '-',
+			    (child->flags & UK_THREADF_UKTLS) ? 'T' : '-');
 			continue;
 		}
 
-		uk_pr_debug("uk_thread %p (%s) term: Call termination %p()...\n",
-			    child, child->name
-			    ? child->name : "<unnamed>",
-			    *itr->term);
+		uk_pr_debug(
+		    "uk_thread %p (%s) term: Call termination %p()...\n", child,
+		    child->name ? child->name : "<unnamed>", *itr->term);
 		term_args.term = itr->term;
 		ukarch_tlsp_exec(child->uktlsp, _inittab_call_term, &term_args);
 	}
@@ -227,14 +220,10 @@ void uk_thread_set_exited(struct uk_thread *t)
 	t->flags |= UK_THREADF_EXITED;
 }
 
-static void _uk_thread_struct_init(struct uk_thread *t,
-				   uintptr_t auxsp,
-				   uintptr_t tlsp,
-				   bool is_uktls,
-				   struct uk_lcpu_ectx *ectx,
-				   const char *name,
-				   void *priv,
-				   uk_thread_dtor_t dtor)
+static void _uk_thread_struct_init(struct uk_thread *t, uintptr_t auxsp,
+				   uintptr_t tlsp, bool is_uktls,
+				   struct uk_lcpu_ectx *ectx, const char *name,
+				   void *priv, uk_thread_dtor_t dtor)
 {
 	struct ukarch_auxspcb *auxspcb;
 
@@ -271,20 +260,14 @@ static void _uk_thread_struct_init(struct uk_thread *t,
 		uk_lcpu_sysctx_set(auxspcb->uksysctx, TLSP, t->uktlsp);
 	}
 
-	uk_pr_debug("uk_thread %p (%s): ctx:%p, ectx:%p, tlsp:%p\n",
-		    t, t->name ? t->name : "<unnamed>",
-		    &t->ctx, t->ectx, (void *) t->tlsp);
+	uk_pr_debug("uk_thread %p (%s): ctx:%p, ectx:%p, tlsp:%p\n", t,
+		    t->name ? t->name : "<unnamed>", &t->ctx, t->ectx,
+		    (void *)t->tlsp);
 }
 
-int uk_thread_init_bare(struct uk_thread *t,
-			uintptr_t ip,
-			uintptr_t sp,
-			uintptr_t auxsp,
-			uintptr_t tlsp,
-			bool is_uktls,
-			struct uk_lcpu_ectx *ectx,
-			const char *name,
-			void *priv,
+int uk_thread_init_bare(struct uk_thread *t, uintptr_t ip, uintptr_t sp,
+			uintptr_t auxsp, uintptr_t tlsp, bool is_uktls,
+			struct uk_lcpu_ectx *ectx, const char *name, void *priv,
 			uk_thread_dtor_t dtor)
 {
 	UK_ASSERT(t);
@@ -300,16 +283,10 @@ int uk_thread_init_bare(struct uk_thread *t,
 	return _uk_thread_call_inittab(t);
 }
 
-int uk_thread_init_bare_fn0(struct uk_thread *t,
-			    uk_thread_fn0_t fn,
-			    uintptr_t sp,
-			    uintptr_t auxsp,
-			    uintptr_t tlsp,
-			    bool is_uktls,
-			    struct uk_lcpu_ectx *ectx,
-			    const char *name,
-			    void *priv,
-			    uk_thread_dtor_t dtor)
+int uk_thread_init_bare_fn0(struct uk_thread *t, uk_thread_fn0_t fn,
+			    uintptr_t sp, uintptr_t auxsp, uintptr_t tlsp,
+			    bool is_uktls, struct uk_lcpu_ectx *ectx,
+			    const char *name, void *priv, uk_thread_dtor_t dtor)
 {
 	UK_ASSERT(t);
 	UK_ASSERT(t != uk_thread_current());
@@ -318,24 +295,16 @@ int uk_thread_init_bare_fn0(struct uk_thread *t,
 
 	_uk_thread_struct_init(t, auxsp, tlsp, is_uktls, ectx, name, priv,
 			       dtor);
-	ukarch_ctx_init_entry0(&t->ctx, sp, 0,
-			       (ukarch_ctx_entry0) fn);
+	ukarch_ctx_init_entry0(&t->ctx, sp, 0, (ukarch_ctx_entry0)fn);
 	uk_thread_set_runnable(t);
 
 	return _uk_thread_call_inittab(t);
 }
 
-int uk_thread_init_bare_fn1(struct uk_thread *t,
-			    uk_thread_fn1_t fn,
-			    void *argp,
-			    uintptr_t sp,
-			    uintptr_t auxsp,
-			    uintptr_t tlsp,
-			    bool is_uktls,
-			    struct uk_lcpu_ectx *ectx,
-			    const char *name,
-			    void *priv,
-			    uk_thread_dtor_t dtor)
+int uk_thread_init_bare_fn1(struct uk_thread *t, uk_thread_fn1_t fn, void *argp,
+			    uintptr_t sp, uintptr_t auxsp, uintptr_t tlsp,
+			    bool is_uktls, struct uk_lcpu_ectx *ectx,
+			    const char *name, void *priv, uk_thread_dtor_t dtor)
 {
 	UK_ASSERT(t);
 	UK_ASSERT(t != uk_thread_current());
@@ -344,25 +313,18 @@ int uk_thread_init_bare_fn1(struct uk_thread *t,
 
 	_uk_thread_struct_init(t, auxsp, tlsp, is_uktls, ectx, name, priv,
 			       dtor);
-	ukarch_ctx_init_entry1(&t->ctx, sp, 0,
-			       (ukarch_ctx_entry1) fn,
-			       (long) argp);
+	ukarch_ctx_init_entry1(&t->ctx, sp, 0, (ukarch_ctx_entry1)fn,
+			       (long)argp);
 	uk_thread_set_runnable(t);
 
 	return _uk_thread_call_inittab(t);
 }
 
-int uk_thread_init_bare_fn2(struct uk_thread *t,
-			    uk_thread_fn2_t fn,
-			    void *argp0, void *argp1,
-			    uintptr_t sp,
-			    uintptr_t auxsp,
-			    uintptr_t tlsp,
-			    bool is_uktls,
-			    struct uk_lcpu_ectx *ectx,
-			    const char *name,
-			    void *priv,
-			    uk_thread_dtor_t dtor)
+int uk_thread_init_bare_fn2(struct uk_thread *t, uk_thread_fn2_t fn,
+			    void *argp0, void *argp1, uintptr_t sp,
+			    uintptr_t auxsp, uintptr_t tlsp, bool is_uktls,
+			    struct uk_lcpu_ectx *ectx, const char *name,
+			    void *priv, uk_thread_dtor_t dtor)
 {
 	UK_ASSERT(t);
 	UK_ASSERT(t != uk_thread_current());
@@ -371,26 +333,19 @@ int uk_thread_init_bare_fn2(struct uk_thread *t,
 
 	_uk_thread_struct_init(t, auxsp, tlsp, is_uktls, ectx, name, priv,
 			       dtor);
-	ukarch_ctx_init_entry2(&t->ctx, sp, 0,
-			       (ukarch_ctx_entry2) fn,
-			       (long) argp0, (long) argp1);
+	ukarch_ctx_init_entry2(&t->ctx, sp, 0, (ukarch_ctx_entry2)fn,
+			       (long)argp0, (long)argp1);
 	uk_thread_set_runnable(t);
 
 	return _uk_thread_call_inittab(t);
 }
 
 /** Initializes uk_thread struct and allocates stack & TLS */
-static int _uk_thread_struct_init_alloc(struct uk_thread *t,
-					struct uk_alloc *a_stack,
-					size_t stack_len,
-					struct uk_alloc *a_auxstack,
-					size_t auxstack_len,
-					struct uk_alloc *a_uktls,
-					bool custom_ectx,
-					struct uk_lcpu_ectx *ectx,
-					const char *name,
-					void *priv,
-					uk_thread_dtor_t dtor)
+static int _uk_thread_struct_init_alloc(
+    struct uk_thread *t, struct uk_alloc *a_stack, size_t stack_len,
+    struct uk_alloc *a_auxstack, size_t auxstack_len, struct uk_alloc *a_uktls,
+    bool custom_ectx, struct uk_lcpu_ectx *ectx, const char *name, void *priv,
+    uk_thread_dtor_t dtor)
 {
 	void *stack = NULL;
 	void *auxstack = NULL;
@@ -399,8 +354,8 @@ static int _uk_thread_struct_init_alloc(struct uk_thread *t,
 	int rc;
 
 	if (a_auxstack && auxstack_len) {
-		auxstack = uk_memalign(a_auxstack, UKARCH_AUXSP_ALIGN,
-				       auxstack_len);
+		auxstack =
+		    uk_memalign(a_auxstack, UKARCH_AUXSP_ALIGN, auxstack_len);
 		if (!auxstack) {
 			rc = -ENOMEM;
 			goto err_out;
@@ -418,11 +373,10 @@ static int _uk_thread_struct_init_alloc(struct uk_thread *t,
 	if (a_uktls) {
 		if (!custom_ectx) {
 			/* Allocate TLS and ectx together */
-			tls = uk_memalign(a_uktls,
-					  ukarch_tls_area_align(),
-					  ukarch_tls_area_size()
-					  + UK_LCPU_ECTX_SIZE
-					  + UK_LCPU_ECTX_ALIGN);
+			tls = uk_memalign(a_uktls, ukarch_tls_area_align(),
+					  ukarch_tls_area_size() +
+					      UK_LCPU_ECTX_SIZE +
+					      UK_LCPU_ECTX_ALIGN);
 			if (!tls) {
 				rc = -ENOMEM;
 				goto err_free_stack;
@@ -432,8 +386,8 @@ static int _uk_thread_struct_init_alloc(struct uk_thread *t,
 			 * ectx argument and overwrite it...
 			 */
 			ectx = (struct uk_lcpu_ectx *)ALIGN_UP(
-					(uintptr_t)tls + ukarch_tls_area_size(),
-					UK_LCPU_ECTX_ALIGN);
+			    (uintptr_t)tls + ukarch_tls_area_size(),
+			    UK_LCPU_ECTX_ALIGN);
 		} else {
 			tls = uk_memalign(a_uktls, ukarch_tls_area_align(),
 					  ukarch_tls_area_size());
@@ -446,11 +400,8 @@ static int _uk_thread_struct_init_alloc(struct uk_thread *t,
 		tlsp = ukarch_tls_tlsp(tls);
 	}
 
-	_uk_thread_struct_init(t,
-			       ukarch_gen_sp(auxstack, auxstack_len),
-			       tlsp, !(!tlsp), ectx,
-			       name, priv,
-			       dtor);
+	_uk_thread_struct_init(t, ukarch_gen_sp(auxstack, auxstack_len), tlsp,
+			       !(!tlsp), ectx, name, priv, dtor);
 
 	/* Set uk_thread fields related to stack and TLS */
 	if (stack) {
@@ -507,31 +458,25 @@ void _uk_thread_struct_free_alloc(struct uk_thread *t)
 #endif /* CONFIG_LIBUKSCHED_TCB_INIT */
 		uk_free(t->_mem.uktls_a, t->_mem.uktls);
 		t->_mem.uktls_a = NULL;
-		t->_mem.uktls   = NULL;
+		t->_mem.uktls = NULL;
 	}
 	if (t->_mem.stack_a && t->_mem.stack) {
 		uk_free(t->_mem.stack_a, t->_mem.stack);
 		t->_mem.stack_a = NULL;
-		t->_mem.stack   = NULL;
+		t->_mem.stack = NULL;
 	}
 	if (t->auxsp) {
 		uk_free(t->_mem.auxstack_a, t->_mem.auxstack);
 		t->_mem.auxstack_a = NULL;
-		t->_mem.auxstack   = NULL;
+		t->_mem.auxstack = NULL;
 	}
 }
 
-int uk_thread_init_fn0(struct uk_thread *t,
-		       uk_thread_fn0_t fn,
-		       struct uk_alloc *a_stack,
-		       size_t stack_len,
-		       struct uk_alloc *a_auxstack,
-		       size_t auxstack_len,
-		       struct uk_alloc *a_uktls,
-		       bool custom_ectx,
-		       struct uk_lcpu_ectx *ectx,
-		       const char *name,
-		       void *priv,
+int uk_thread_init_fn0(struct uk_thread *t, uk_thread_fn0_t fn,
+		       struct uk_alloc *a_stack, size_t stack_len,
+		       struct uk_alloc *a_auxstack, size_t auxstack_len,
+		       struct uk_alloc *a_uktls, bool custom_ectx,
+		       struct uk_lcpu_ectx *ectx, const char *name, void *priv,
 		       uk_thread_dtor_t dtor)
 {
 	int ret;
@@ -540,17 +485,14 @@ int uk_thread_init_fn0(struct uk_thread *t,
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(fn);
 
-	ret = _uk_thread_struct_init_alloc(t,
-					   a_stack, stack_len,
-					   a_auxstack, auxstack_len,
-					   a_uktls, custom_ectx, ectx, name,
-					   priv, dtor);
+	ret = _uk_thread_struct_init_alloc(t, a_stack, stack_len, a_auxstack,
+					   auxstack_len, a_uktls, custom_ectx,
+					   ectx, name, priv, dtor);
 	if (ret < 0)
 		goto err_out;
 
-	ukarch_ctx_init_entry0(&t->ctx,
-			       ukarch_gen_sp(t->_mem.stack, stack_len),
-			       0, (ukarch_ctx_entry0) fn);
+	ukarch_ctx_init_entry0(&t->ctx, ukarch_gen_sp(t->_mem.stack, stack_len),
+			       0, (ukarch_ctx_entry0)fn);
 	uk_thread_set_runnable(t);
 
 	ret = _uk_thread_call_inittab(t);
@@ -564,18 +506,11 @@ err_out:
 	return ret;
 }
 
-int uk_thread_init_fn1(struct uk_thread *t,
-		       uk_thread_fn1_t fn,
-		       void *argp,
-		       struct uk_alloc *a_stack,
-		       size_t stack_len,
-		       struct uk_alloc *a_auxstack,
-		       size_t auxstack_len,
-		       struct uk_alloc *a_uktls,
-		       bool custom_ectx,
-		       struct uk_lcpu_ectx *ectx,
-		       const char *name,
-		       void *priv,
+int uk_thread_init_fn1(struct uk_thread *t, uk_thread_fn1_t fn, void *argp,
+		       struct uk_alloc *a_stack, size_t stack_len,
+		       struct uk_alloc *a_auxstack, size_t auxstack_len,
+		       struct uk_alloc *a_uktls, bool custom_ectx,
+		       struct uk_lcpu_ectx *ectx, const char *name, void *priv,
 		       uk_thread_dtor_t dtor)
 {
 	int ret;
@@ -584,17 +519,14 @@ int uk_thread_init_fn1(struct uk_thread *t,
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(fn);
 
-	ret = _uk_thread_struct_init_alloc(t,
-					   a_stack, stack_len,
-					   a_auxstack, auxstack_len,
-					   a_uktls, custom_ectx, ectx, name,
-					   priv, dtor);
+	ret = _uk_thread_struct_init_alloc(t, a_stack, stack_len, a_auxstack,
+					   auxstack_len, a_uktls, custom_ectx,
+					   ectx, name, priv, dtor);
 	if (ret < 0)
 		goto err_out;
 
-	ukarch_ctx_init_entry1(&t->ctx,
-			       ukarch_gen_sp(t->_mem.stack, stack_len),
-			       0, (ukarch_ctx_entry1) fn, (long) argp);
+	ukarch_ctx_init_entry1(&t->ctx, ukarch_gen_sp(t->_mem.stack, stack_len),
+			       0, (ukarch_ctx_entry1)fn, (long)argp);
 	uk_thread_set_runnable(t);
 
 	ret = _uk_thread_call_inittab(t);
@@ -608,18 +540,11 @@ err_out:
 	return ret;
 }
 
-int uk_thread_init_fn2(struct uk_thread *t,
-		       uk_thread_fn2_t fn,
-		       void *argp0, void *argp1,
-		       struct uk_alloc *a_stack,
-		       size_t stack_len,
-		       struct uk_alloc *a_auxstack,
-		       size_t auxstack_len,
-		       struct uk_alloc *a_uktls,
-		       bool custom_ectx,
-		       struct uk_lcpu_ectx *ectx,
-		       const char *name,
-		       void *priv,
+int uk_thread_init_fn2(struct uk_thread *t, uk_thread_fn2_t fn, void *argp0,
+		       void *argp1, struct uk_alloc *a_stack, size_t stack_len,
+		       struct uk_alloc *a_auxstack, size_t auxstack_len,
+		       struct uk_alloc *a_uktls, bool custom_ectx,
+		       struct uk_lcpu_ectx *ectx, const char *name, void *priv,
 		       uk_thread_dtor_t dtor)
 {
 	int ret;
@@ -628,18 +553,15 @@ int uk_thread_init_fn2(struct uk_thread *t,
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(fn);
 
-	ret = _uk_thread_struct_init_alloc(t,
-					   a_stack, stack_len,
-					   a_auxstack, auxstack_len,
-					   a_uktls, custom_ectx, ectx, name,
-					   priv, dtor);
+	ret = _uk_thread_struct_init_alloc(t, a_stack, stack_len, a_auxstack,
+					   auxstack_len, a_uktls, custom_ectx,
+					   ectx, name, priv, dtor);
 	if (ret < 0)
 		goto err_out;
 
-	ukarch_ctx_init_entry2(&t->ctx,
-			       ukarch_gen_sp(t->_mem.stack, stack_len),
-			       0, (ukarch_ctx_entry2) fn,
-			       (long) argp0, (long) argp1);
+	ukarch_ctx_init_entry2(&t->ctx, ukarch_gen_sp(t->_mem.stack, stack_len),
+			       0, (ukarch_ctx_entry2)fn, (long)argp0,
+			       (long)argp1);
 	uk_thread_set_runnable(t);
 
 	ret = _uk_thread_call_inittab(t);
@@ -653,16 +575,11 @@ err_out:
 	return ret;
 }
 
-struct uk_thread *uk_thread_create_bare(struct uk_alloc *a,
-					uintptr_t ip,
-					uintptr_t sp,
-					uintptr_t auxsp,
-					uintptr_t tlsp,
-					bool is_uktls,
-					bool no_ectx,
-					const char *name,
-					void *priv,
-					uk_thread_dtor_t dtor)
+struct uk_thread *uk_thread_create_bare(struct uk_alloc *a, uintptr_t ip,
+					uintptr_t sp, uintptr_t auxsp,
+					uintptr_t tlsp, bool is_uktls,
+					bool no_ectx, const char *name,
+					void *priv, uk_thread_dtor_t dtor)
 {
 	struct uk_thread *t;
 	size_t alloc_size = sizeof(*t);
@@ -678,9 +595,8 @@ struct uk_thread *uk_thread_create_bare(struct uk_alloc *a,
 		return NULL;
 
 	uk_thread_init_bare(t, ip, sp, auxsp, tlsp, is_uktls,
-			    (struct uk_lcpu_ectx *)ALIGN_UP((uintptr_t)t
-							    + sizeof(*t),
-							    UK_LCPU_ECTX_ALIGN),
+			    (struct uk_lcpu_ectx *)ALIGN_UP(
+				(uintptr_t)t + sizeof(*t), UK_LCPU_ECTX_ALIGN),
 			    name, priv, dtor);
 	t->_mem.t_a = a; /* Save allocator reference for releasing */
 
@@ -690,16 +606,10 @@ struct uk_thread *uk_thread_create_bare(struct uk_alloc *a,
 /** Allocates `struct uk_thread` along with stack and TLS but do not initialize
  *  the architecture context with an entry function (set to NULL)
  */
-struct uk_thread *uk_thread_create_container(struct uk_alloc *a,
-					     struct uk_alloc *a_stack,
-					     size_t stack_len,
-					     struct uk_alloc *a_auxstack,
-					     size_t auxstack_len,
-					     struct uk_alloc *a_uktls,
-					     bool no_ectx,
-					     const char *name,
-					     void *priv,
-					     uk_thread_dtor_t dtor)
+struct uk_thread *uk_thread_create_container(
+    struct uk_alloc *a, struct uk_alloc *a_stack, size_t stack_len,
+    struct uk_alloc *a_auxstack, size_t auxstack_len, struct uk_alloc *a_uktls,
+    bool no_ectx, const char *name, void *priv, uk_thread_dtor_t dtor)
 {
 	struct uk_thread *t;
 	size_t t_size;
@@ -719,19 +629,14 @@ struct uk_thread *uk_thread_create_container(struct uk_alloc *a,
 		goto err_out;
 
 	if (!no_ectx && !a_uktls)
-		ectx = (struct uk_lcpu_ectx *)ALIGN_UP((uintptr_t)t
-						       + sizeof(*t),
-						       UK_LCPU_ECTX_ALIGN);
+		ectx = (struct uk_lcpu_ectx *)ALIGN_UP(
+		    (uintptr_t)t + sizeof(*t), UK_LCPU_ECTX_ALIGN);
 
 	stack_len = (!!stack_len) ? stack_len : STACK_SIZE;
 	auxstack_len = (!!auxstack_len) ? auxstack_len : AUXSTACK_SIZE;
 
-	if (_uk_thread_struct_init_alloc(t,
-					 a_stack, stack_len,
-					 a_auxstack, auxstack_len,
-					 a_uktls,
-					 !(!ectx),
-					 ectx,
+	if (_uk_thread_struct_init_alloc(t, a_stack, stack_len, a_auxstack,
+					 auxstack_len, a_uktls, !(!ectx), ectx,
 					 name, priv, dtor) < 0)
 		goto err_free_thread;
 	t->_mem.t_a = a;
@@ -739,10 +644,9 @@ struct uk_thread *uk_thread_create_container(struct uk_alloc *a,
 	/* Minimal context initialization where the stack pointer
 	 * is initialized (if available)
 	 */
-	ukarch_ctx_init_bare(&t->ctx,
-			     t->_mem.stack ?
-				  ukarch_gen_sp(t->_mem.stack, stack_len) : 0x0,
-			     0x0);
+	ukarch_ctx_init_bare(
+	    &t->ctx,
+	    t->_mem.stack ? ukarch_gen_sp(t->_mem.stack, stack_len) : 0x0, 0x0);
 
 	ret = _uk_thread_call_inittab(t);
 	if (ret < 0)
@@ -763,16 +667,12 @@ err_out:
  *  an entry function (set to NULL). A new auxiliary stack is allocated if
  *  an allocator was given.
  */
-struct uk_thread *uk_thread_create_container2(struct uk_alloc *a,
-					      uintptr_t sp,
+struct uk_thread *uk_thread_create_container2(struct uk_alloc *a, uintptr_t sp,
 					      struct uk_alloc *a_auxstack,
 					      size_t auxstack_len,
-					      uintptr_t tlsp,
-					      bool is_uktls,
-					      bool no_ectx,
-					      const char *name,
-					      void *priv,
-					      uk_thread_dtor_t dtor)
+					      uintptr_t tlsp, bool is_uktls,
+					      bool no_ectx, const char *name,
+					      void *priv, uk_thread_dtor_t dtor)
 {
 	struct uk_thread *t;
 	size_t t_size;
@@ -794,15 +694,14 @@ struct uk_thread *uk_thread_create_container2(struct uk_alloc *a,
 		goto err_out;
 
 	if (!no_ectx)
-		ectx = (struct uk_lcpu_ectx *)ALIGN_UP((uintptr_t)t
-						       + sizeof(*t),
-						       UK_LCPU_ECTX_ALIGN);
+		ectx = (struct uk_lcpu_ectx *)ALIGN_UP(
+		    (uintptr_t)t + sizeof(*t), UK_LCPU_ECTX_ALIGN);
 
 	/* Allocate auxiliary stack */
 	auxstack_len = (!!auxstack_len) ? auxstack_len : AUXSTACK_SIZE;
 	if (a_auxstack && auxstack_len) {
-		auxstack = uk_memalign(a_auxstack, UKARCH_AUXSP_ALIGN,
-				       auxstack_len);
+		auxstack =
+		    uk_memalign(a_auxstack, UKARCH_AUXSP_ALIGN, auxstack_len);
 		if (!auxstack)
 			goto err_free_thread;
 
@@ -837,8 +736,7 @@ err_out:
 	return NULL;
 }
 
-void uk_thread_container_init_bare(struct uk_thread *t,
-				   uintptr_t ip)
+void uk_thread_container_init_bare(struct uk_thread *t, uintptr_t ip)
 {
 	UK_ASSERT(t);
 	UK_ASSERT(ip);
@@ -850,21 +748,18 @@ void uk_thread_container_init_bare(struct uk_thread *t,
 	uk_thread_set_runnable(t);
 }
 
-void uk_thread_container_init_fn0(struct uk_thread *t,
-				  uk_thread_fn0_t fn)
+void uk_thread_container_init_fn0(struct uk_thread *t, uk_thread_fn0_t fn)
 {
 	UK_ASSERT(t);
 	UK_ASSERT(fn);
 	UK_ASSERT(t->ctx.ip == 0x0);
 	UK_ASSERT(!(t->flags & UK_THREADF_RUNNABLE));
 
-	ukarch_ctx_init_entry0(&t->ctx, t->ctx.sp, 0,
-			       (ukarch_ctx_entry0) fn);
+	ukarch_ctx_init_entry0(&t->ctx, t->ctx.sp, 0, (ukarch_ctx_entry0)fn);
 	uk_thread_set_runnable(t);
 }
 
-void uk_thread_container_init_fn1(struct uk_thread *t,
-				  uk_thread_fn1_t fn,
+void uk_thread_container_init_fn1(struct uk_thread *t, uk_thread_fn1_t fn,
 				  void *argp)
 {
 	UK_ASSERT(t);
@@ -872,13 +767,12 @@ void uk_thread_container_init_fn1(struct uk_thread *t,
 	UK_ASSERT(t->ctx.ip == 0x0);
 	UK_ASSERT(!(t->flags & UK_THREADF_RUNNABLE));
 
-	ukarch_ctx_init_entry1(&t->ctx, t->ctx.sp, 0,
-			       (ukarch_ctx_entry1) fn, (long) argp);
+	ukarch_ctx_init_entry1(&t->ctx, t->ctx.sp, 0, (ukarch_ctx_entry1)fn,
+			       (long)argp);
 	uk_thread_set_runnable(t);
 }
 
-void uk_thread_container_init_fn2(struct uk_thread *t,
-				  uk_thread_fn2_t fn,
+void uk_thread_container_init_fn2(struct uk_thread *t, uk_thread_fn2_t fn,
 				  void *argp0, void *argp1)
 {
 	UK_ASSERT(t);
@@ -886,34 +780,26 @@ void uk_thread_container_init_fn2(struct uk_thread *t,
 	UK_ASSERT(t->ctx.ip == 0x0);
 	UK_ASSERT(!(t->flags & UK_THREADF_RUNNABLE));
 
-	ukarch_ctx_init_entry2(&t->ctx, t->ctx.sp, 0,
-			       (ukarch_ctx_entry2) fn,
-			       (long) argp0, (long) argp1);
+	ukarch_ctx_init_entry2(&t->ctx, t->ctx.sp, 0, (ukarch_ctx_entry2)fn,
+			       (long)argp0, (long)argp1);
 	uk_thread_set_runnable(t);
 }
 
-struct uk_thread *uk_thread_create_fn0(struct uk_alloc *a,
-				       uk_thread_fn0_t fn,
-				       struct uk_alloc *a_stack,
-				       size_t stack_len,
-				       struct uk_alloc *a_auxstack,
-				       size_t auxstack_len,
-				       struct uk_alloc *a_uktls,
-				       bool no_ectx,
-				       const char *name,
-				       void *priv,
-				       uk_thread_dtor_t dtor)
+struct uk_thread *
+uk_thread_create_fn0(struct uk_alloc *a, uk_thread_fn0_t fn,
+		     struct uk_alloc *a_stack, size_t stack_len,
+		     struct uk_alloc *a_auxstack, size_t auxstack_len,
+		     struct uk_alloc *a_uktls, bool no_ectx, const char *name,
+		     void *priv, uk_thread_dtor_t dtor)
 {
 	struct uk_thread *t;
 
 	UK_ASSERT(fn);
 	UK_ASSERT(a_stack); /* A stack is required for ctx initialization */
 
-	t = uk_thread_create_container(a,
-				       a_stack, stack_len,
-				       a_auxstack, auxstack_len,
-				       a_uktls,
-				       no_ectx, name, priv, dtor);
+	t = uk_thread_create_container(a, a_stack, stack_len, a_auxstack,
+				       auxstack_len, a_uktls, no_ectx, name,
+				       priv, dtor);
 	if (!t)
 		goto err_out;
 
@@ -924,29 +810,21 @@ err_out:
 	return NULL;
 }
 
-struct uk_thread *uk_thread_create_fn1(struct uk_alloc *a,
-				       uk_thread_fn1_t fn,
-				       void *argp,
-				       struct uk_alloc *a_stack,
-				       size_t stack_len,
-				       struct uk_alloc *a_auxstack,
-				       size_t auxstack_len,
-				       struct uk_alloc *a_uktls,
-				       bool no_ectx,
-				       const char *name,
-				       void *priv,
-				       uk_thread_dtor_t dtor)
+struct uk_thread *
+uk_thread_create_fn1(struct uk_alloc *a, uk_thread_fn1_t fn, void *argp,
+		     struct uk_alloc *a_stack, size_t stack_len,
+		     struct uk_alloc *a_auxstack, size_t auxstack_len,
+		     struct uk_alloc *a_uktls, bool no_ectx, const char *name,
+		     void *priv, uk_thread_dtor_t dtor)
 {
 	struct uk_thread *t;
 
 	UK_ASSERT(fn);
 	UK_ASSERT(a_stack); /* A stack is required for ctx initialization */
 
-	t = uk_thread_create_container(a,
-				       a_stack, stack_len,
-				       a_auxstack, auxstack_len,
-				       a_uktls,
-				       no_ectx, name, priv, dtor);
+	t = uk_thread_create_container(a, a_stack, stack_len, a_auxstack,
+				       auxstack_len, a_uktls, no_ectx, name,
+				       priv, dtor);
 	if (!t)
 		goto err_out;
 
@@ -957,29 +835,21 @@ err_out:
 	return NULL;
 }
 
-struct uk_thread *uk_thread_create_fn2(struct uk_alloc *a,
-				       uk_thread_fn2_t fn,
-				       void *argp0, void *argp1,
-				       struct uk_alloc *a_stack,
-				       size_t stack_len,
-				       struct uk_alloc *a_auxstack,
-				       size_t auxstack_len,
-				       struct uk_alloc *a_uktls,
-				       bool no_ectx,
-				       const char *name,
-				       void *priv,
-				       uk_thread_dtor_t dtor)
+struct uk_thread *
+uk_thread_create_fn2(struct uk_alloc *a, uk_thread_fn2_t fn, void *argp0,
+		     void *argp1, struct uk_alloc *a_stack, size_t stack_len,
+		     struct uk_alloc *a_auxstack, size_t auxstack_len,
+		     struct uk_alloc *a_uktls, bool no_ectx, const char *name,
+		     void *priv, uk_thread_dtor_t dtor)
 {
 	struct uk_thread *t;
 
 	UK_ASSERT(fn);
 	UK_ASSERT(a_stack); /* A stack is required for ctx initialization */
 
-	t = uk_thread_create_container(a,
-				       a_stack, stack_len,
-				       a_auxstack, auxstack_len,
-				       a_uktls,
-				       no_ectx, name, priv, dtor);
+	t = uk_thread_create_container(a, a_stack, stack_len, a_auxstack,
+				       auxstack_len, a_uktls, no_ectx, name,
+				       priv, dtor);
 	if (!t)
 		goto err_out;
 
@@ -1026,8 +896,8 @@ void uk_thread_release(struct uk_thread *t)
 		t->dtor(t);
 
 	/* Free memory that was allocated by us */
-	if (tls_a   && tls)
-		uk_free(tls_a,   tls);
+	if (tls_a && tls)
+		uk_free(tls_a, tls);
 	if (stack_a && stack)
 		uk_free(stack_a, stack);
 	if (auxstack_a && auxstack)
@@ -1054,7 +924,7 @@ void uk_thread_block_until(struct uk_thread *thread, __snsec until)
 
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec)
 {
-	__snsec until = (__snsec) ukplat_monotonic_clock() + nsec;
+	__snsec until = (__snsec)ukplat_monotonic_clock() + nsec;
 
 	UK_ASSERT(thread);
 
@@ -1065,19 +935,35 @@ void uk_thread_block(struct uk_thread *thread)
 {
 	UK_ASSERT(thread);
 
-	uk_thread_block_until(thread, (__nsec) 0);
+	uk_thread_block_until(thread, (__nsec)0);
 }
 
 void uk_thread_wake(struct uk_thread *thread)
 {
-	unsigned long flags;
+	unsigned long flags, lock_flags;
 
 	flags = uk_lcpu_save_irqf();
+	/* Serialize against affinity moves: this wake may target a
+	 * thread that another CPU is mid-move between schedulers, and
+	 * the queue operations below must not interleave with the move
+	 * leaving the thread in an in-between state. The migration
+	 * lock nests outside the destination scheduler's queue lock.
+	 * [Ticket 0b5fc23821]
+	 */
+	lock_flags = uk_sched_migration_lock_acquire();
 	if (!uk_thread_is_runnable(thread)) {
 		uk_thread_set_runnable(thread);
 		if (thread->sched)
+			/* The woken operation consumes the wakeup
+			 * deadline under the scheduler's queue lock.
+			 * Clearing it here instead would race with the
+			 * owner CPU re-arming a timeout right after the
+			 * thread got queued there. [Ticket 0b5fc23821]
+			 */
 			uk_sched_thread_woken(thread);
+		else
+			thread->wakeup_time = 0LL;
 	}
-	thread->wakeup_time = 0LL;
+	uk_sched_migration_lock_release(lock_flags);
 	uk_lcpu_restore_irqf(flags);
 }

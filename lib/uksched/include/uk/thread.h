@@ -82,7 +82,16 @@ struct uk_thread {
 	 *  and scheduler pick paths only)
 	 */
 	uint8_t migrate_pending;
-	uint8_t _aff_pad[6];
+	/** Queue membership of `queue`: which list (if any) currently
+	 *  links this thread. Writers mutate it together with the list
+	 *  link under the lock owning that list - the home scheduler's
+	 *  queue lock locally, the migration lock for cross-CPU moves -
+	 *  so that every cross-CPU queue operation can check membership
+	 *  instead of blindly inserting or removing. [Ticket 0b5fc23821]
+	 *  One of UK_THREAD_QUEUED_*.
+	 */
+	uint8_t queued;
+	uint8_t _aff_pad[5];
 
 	struct {
 		struct uk_alloc *t_a;
@@ -208,6 +217,16 @@ static inline bool uk_thread_in_waitq(struct uk_thread *thread)
  *  wake-up and thread_add time, never for running threads.
  */
 #define UK_THREADF_EXECUTING (0x040)
+
+/* Values for `struct uk_thread.queued`: which scheduler list currently
+ * links the thread's `queue` entry, or marks it as in-flight through a
+ * migration inbox (chained through `queue.tqe_next` by the affinity
+ * code until the destination CPU drains it). [Ticket 0b5fc23821]
+ */
+#define UK_THREAD_QUEUED_NONE 0	 /* belongs to no queue */
+#define UK_THREAD_QUEUED_RUN 1	 /* on the scheduler's run queue */
+#define UK_THREAD_QUEUED_SLEEP 2 /* on the scheduler's sleep queue */
+#define UK_THREAD_QUEUED_MOVE 3	 /* mid affinity move / inbox */
 
 #define uk_thread_is_exited(t) ((t)->flags & UK_THREADF_EXITED)
 #define uk_thread_is_runnable(t)                                               \

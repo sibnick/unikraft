@@ -6,16 +6,34 @@
 #ifndef __UK_SCHEDCOOP_SCHEDCOOP_H__
 #define __UK_SCHEDCOOP_SCHEDCOOP_H__
 
+#include <uk/arch/spinlock.h>
 #include <uk/schedcoop.h>
 
 struct schedcoop {
 	struct uk_sched sched;
+	/* Queue ownership. Every mutation of `run_queue`, `sleep_queue`
+	 * or `idle_return_time` - from this CPU's schedule path or from a
+	 * cross-CPU wake that lands a thread here through the
+	 * `thread_woken` operations - holds `qlock`, acquired with
+	 * interrupts off on the acting CPU. Local IRQ masking alone does
+	 * not serialize a foreign CPU: before this lock existed, a
+	 * cross-CPU `uk_thread_wake()` could insert into these queues
+	 * while their owner CPU was mid-pick on them, corrupting the
+	 * lists and letting one thread be queued on two schedulers at
+	 * once, i.e. run on two CPUs at once. [Ticket 0b5fc23821]
+	 *
+	 * `qlock` is never held across a context switch or across a call
+	 * into the affinity layer. Lock order: the affinity migration
+	 * lock nests outside `qlock`, never the other way round.
+	 */
+	__spinlock qlock;
 	struct uk_thread_list run_queue;
 	struct uk_thread_list sleep_queue;
 	/* Lock-free migration inbox (see schedcoop_thread_inbox()):
 	 * single-linked through `thread.queue.tqe_next`, pushed with a
 	 * CAS by migrating CPUs, drained with one exchange by this
-	 * scheduler's CPU.
+	 * scheduler's CPU. Producers must own no queue link, so the
+	 * inbox itself needs no `qlock`; draining runs under it.
 	 */
 	struct uk_thread *mbox;
 
@@ -32,5 +50,6 @@ static inline struct schedcoop *uksched2schedcoop(struct uk_sched *s)
 }
 
 void schedcoop_thread_woken_isr(struct uk_sched *s, struct uk_thread *t);
+void schedcoop_thread_woken_ops(struct uk_sched *s, struct uk_thread *t);
 
 #endif /* __UK_SCHEDCOOP_SCHEDCOOP_H__ */
