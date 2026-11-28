@@ -171,6 +171,26 @@ static inline void uk_sched_stats_yield_count_incr(struct uk_sched *s)
 	} while (0)
 #endif /* !CONFIG_LIBUKSCHED_STATS */
 
+/*
+ * Global thread-migration lock (lib/uksched affinity layer).
+ *
+ * It serializes moves of a thread between per-CPU schedulers. Cross-CPU
+ * wake-ups must hold it as well: `uk_thread_wake()` on a thread owned by
+ * a foreign CPU mutates that CPU's queues, and without this lock a wake
+ * could observe or update a thread that is mid-move (already dequeued
+ * from its source scheduler but not yet landed on the destination or in
+ * its migration inbox), re-queueing it while it is chained into the
+ * inbox - the same thread on two schedulers at once, running on two
+ * CPUs. [Ticket 0b5fc23821]
+ *
+ * Lock order: migration lock outside, scheduler queue locks inside.
+ * The scheduler pick path never holds the migration lock while taking
+ * a queue lock, so wakes (migration -> queue) cannot deadlock against
+ * it (queue only).
+ */
+unsigned long uk_sched_migration_lock_acquire(void);
+void uk_sched_migration_lock_release(unsigned long flags);
+
 #ifdef __cplusplus
 }
 #endif

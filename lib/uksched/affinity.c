@@ -25,10 +25,11 @@
  *     point even when the current CPU becomes forbidden.
  *
  * Locking: a global migration lock serializes moves, so two concurrent
- * pins cannot corrupt the queues. The per-scheduler run queues keep the
- * locking discipline they already had before affinity existed: queue
- * operations run with interrupts off on the acting CPU, the same
- * discipline that cross-CPU `uk_thread_wake()` already relies on.
+ * pins cannot corrupt the queues. Queue operations take the target
+ * scheduler's queue lock (`qlock` in schedcoop, taken with interrupts
+ * off by every local pick and by every cross-CPU wake that lands a
+ * thread on foreign queues). The migration lock nests outside `qlock`,
+ * never the other way round. [Ticket 0b5fc23821]
  */
 
 #include <errno.h>
@@ -51,7 +52,7 @@
  */
 static unsigned int affinity_migration_lock;
 
-static unsigned long affinity_lock_acquire(void)
+unsigned long uk_sched_migration_lock_acquire(void)
 {
 	unsigned long flags = uk_lcpu_save_irqf();
 	unsigned int exp = 0;
@@ -62,10 +63,20 @@ static unsigned long affinity_lock_acquire(void)
 	return flags;
 }
 
-static void affinity_lock_release(unsigned long flags)
+void uk_sched_migration_lock_release(unsigned long flags)
 {
 	uk_exchange_n(&affinity_migration_lock, 0u);
 	uk_lcpu_restore_irqf(flags);
+}
+
+static unsigned long affinity_lock_acquire(void)
+{
+	return uk_sched_migration_lock_acquire();
+}
+
+static void affinity_lock_release(unsigned long flags)
+{
+	uk_sched_migration_lock_release(flags);
 }
 
 int uk_sched_current_cpu(void)
@@ -207,13 +218,27 @@ static int move_thread(struct uk_thread *thread, struct uk_sched *dst,
 		/* Remote scheduler: hand over through its lock-free
 		 * inbox. The destination CPU enqueues the thread on its
 		 * own queues when it drains the inbox in its schedule
-		 * path; until then the thread belongs to no queue.
+		 * path; until then the thread belongs to no queue. Mark
+		 * it as in-flight first: the `queue` link is owned by
+		 * the inbox chain while it is chained there, and any
+		 * wake that finds the thread parked for its move must
+		 * not touch the lists. The migration lock we hold keeps
+		 * wakes out of the window entirely; the marker makes the
+		 * state visible to the destination CPU's scheduler.
+		 * [Ticket 0b5fc23821]
 		 */
+		thread->queued = UK_THREAD_QUEUED_MOVE;
 		thread->sched = dst;
 		UK_TAILQ_INSERT_TAIL(&dst->thread_list, thread, thread_list);
 		dst->thread_inbox(dst, thread);
 		rc = 0;
 	} else {
+		/* Destination is this CPU: the thread lands on a queue
+		 * right away, no inbox hop. Undo a parked in-flight
+		 * marker so the queue operation accepts it.
+		 */
+		if (thread->queued == UK_THREAD_QUEUED_MOVE)
+			thread->queued = UK_THREAD_QUEUED_NONE;
 		rc = uk_sched_thread_add(dst, thread);
 		if (unlikely(rc)) {
 			/* Put the thread back where it came from. */

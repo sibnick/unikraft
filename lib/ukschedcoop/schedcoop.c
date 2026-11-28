@@ -28,12 +28,28 @@
 /*
  * The scheduler is non-preemptive (cooperative), and schedules according
  * to Round Robin algorithm.
+ *
+ * SMP queue ownership [Ticket 0b5fc23821]
+ * ---------------------------------------
+ * An SMP runtime starts one schedcoop per logical CPU. The run queue,
+ * the sleep queue and the idle deadline are private state of the owner
+ * CPU, but other CPUs legitimately reach them through the scheduler
+ * operations: `uk_thread_wake()` on a thread that belongs to a foreign
+ * scheduler (posix futex wakes, the pthread exit/join wake, driver
+ * wake-ups) ends up in `schedcoop_thread_woken_isr()` on the waker's
+ * CPU. Local interrupt masking cannot serialize that pair - the owner
+ * CPU keeps picking on its queues with its own interrupts off - so
+ * every mutation of the shared queues, local or remote, runs under the
+ * per-scheduler `qlock`. The critical region never spans a context
+ * switch or a call into the affinity layer (migration lock outside,
+ * qlock inside), so the lock is held only for bounded list surgery.
  */
 #include <uk/plat/config.h>
 #include <uk/lcpu.h>
 #include <uk/plat/memory.h>
 #include <uk/plat/time.h>
 #include <uk/atomic.h>
+#include <uk/arch/spinlock.h>
 #include <uk/sched_impl.h>
 #include <uk/schedcoop.h>
 #include <uk/essentials.h>
@@ -50,8 +66,9 @@
  * Producers on other CPUs push a not-queued thread here with a CAS,
  * chaining through the `queue` link the thread owns while it belongs to
  * no queue. The owner CPU takes the whole chain with one exchange and
- * enqueues the threads on its own queues, so no scheduler list is ever
- * mutated from two CPUs at the same time.
+ * enqueues the threads on its own queues, so the inbox itself is touched
+ * by several CPUs but its links are thread-owned; queue insertion of
+ * taken threads runs on the owner CPU under `qlock`.
  */
 static int schedcoop_thread_inbox(struct uk_sched *s, struct uk_thread *t)
 {
@@ -67,7 +84,7 @@ static int schedcoop_thread_inbox(struct uk_sched *s, struct uk_thread *t)
 }
 
 /* Drain the inbox: called from the scheduler's own CPU with interrupts
- * off, from within the schedule path.
+ * off and `qlock` held, from within the schedule path.
  */
 static void schedcoop_inbox_drain(struct schedcoop *c)
 {
@@ -82,25 +99,91 @@ static void schedcoop_inbox_drain(struct schedcoop *c)
 			t = next;
 			continue;
 		}
-		if (uk_thread_is_runnable(t))
+		/* The thread arrives marked as mid-move. It is now off
+		 * the inbox chain and belongs to this scheduler: place
+		 * it under `qlock` and publish the membership.
+		 */
+		UK_ASSERT(t->queued == UK_THREAD_QUEUED_MOVE);
+		t->queued = UK_THREAD_QUEUED_NONE;
+		if (uk_thread_is_runnable(t)) {
 			UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
-		else if (t->wakeup_time > 0)
-			/* Blocked with a deadline that moved here:
-			 * re-arm it on this scheduler's sleep queue so
-			 * the timeout keeps being tracked.
+			t->queued = UK_THREAD_QUEUED_RUN;
+		} else if (t->wakeup_time > 0) {
+			/* Blocked with a deadline that moved here
+			 * (possibly consumed by a wake while the thread
+			 * was in flight, which is why the deadline is
+			 * re-checked): re-arm it on this scheduler's
+			 * sleep queue so the timeout keeps being
+			 * tracked.
 			 */
 			UK_TAILQ_INSERT_TAIL(&c->sleep_queue, t, queue);
+			t->queued = UK_THREAD_QUEUED_SLEEP;
+		}
 
 		t = next;
 	}
 }
 
+/* Wake transition for a thread sitting on this scheduler's sleep queue.
+ * Caller holds `qlock` and runs with interrupts off. Performs the whole
+ * state change - runnable, deadline consumed, sleep link dropped, run
+ * queue hand-off - so that no other CPU can observe a half-done wake.
+ * Returns 1 if the thread was placed on the run queue.
+ */
+static int schedcoop_wake_locked(struct schedcoop *c, struct uk_thread *t)
+{
+	UK_ASSERT(t->queued == UK_THREAD_QUEUED_SLEEP);
+	UK_TAILQ_REMOVE(&c->sleep_queue, t, queue);
+	t->queued = UK_THREAD_QUEUED_NONE;
+	t->wakeup_time = 0LL;
+	uk_thread_set_runnable(t);
+	if (uk_thread_is_queueable(t)) {
+		UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
+		t->queued = UK_THREAD_QUEUED_RUN;
+		uk_thread_clear_queueable(t);
+		return 1;
+	}
+	return 0;
+}
+
+/* Re-queue a thread that owns no queue link (affinity deferrals below).
+ * Takes `qlock` on its own; must not be called with it held. The thread
+ * is queued from now on, so it is no longer queueable: a stale marker
+ * would let a later wake insert it a second time.
+ */
+static void schedcoop_runq_requeue(struct schedcoop *c, struct uk_thread *t)
+{
+	unsigned long flags;
+
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&c->qlock);
+	UK_ASSERT(t->queued == UK_THREAD_QUEUED_NONE ||
+		  t->queued == UK_THREAD_QUEUED_MOVE);
+	UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
+	t->queued = UK_THREAD_QUEUED_RUN;
+	uk_thread_clear_queueable(t);
+	ukarch_spin_unlock(&c->qlock);
+	uk_lcpu_restore_irqf(flags);
+}
+
+/* Move list for affinity deferrals: threads taken out of the queues
+ * under `qlock` but moved through the affinity layer only after the
+ * lock is dropped (the migration lock nests outside `qlock`). The
+ * `queue` link is thread-owned while it belongs to no queue, so it can
+ * chain the list.
+ */
+UK_TAILQ_HEAD(move_list, uk_thread);
+
 static void schedcoop_schedule(struct uk_sched *s)
 {
 	struct schedcoop *c = uksched2schedcoop(s);
 	struct uk_thread *prev, *next, *thread, *tmp;
+	struct move_list moves = UK_TAILQ_HEAD_INITIALIZER(moves);
 	__snsec now, min_wakeup_time;
 	unsigned long flags;
+	struct uk_thread *handoff = NULL;
+	bool idle_pending = false;
+	bool prev_requeued = false;
 	int cpu;
 
 	if (unlikely(uk_lcpu_irqs_disabled()))
@@ -112,7 +195,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 
 #if 0 // TODO
 	if (in_callback)
-		UK_CRASH("Must not call %s from a callback\n", __func__);
+		UK_CRASH("Must not call %s with a callback\n", __func__);
 #endif
 
 	/* Update execution time of current thread */
@@ -130,6 +213,8 @@ static void schedcoop_schedule(struct uk_sched *s)
 
 	cpu = uk_sched_current_cpu();
 
+	ukarch_spin_lock(&c->qlock);
+
 	/* Examine all sleeping threads.
 	 * Wake up expired ones and find the time when the next timeout expires.
 	 */
@@ -143,25 +228,32 @@ static void schedcoop_schedule(struct uk_sched *s)
 			 */
 			if (thread->wakeup_time <= now ||
 			    unlikely(thread->migrate_pending)) {
-				uk_thread_wake(thread);
+				int enqueued = schedcoop_wake_locked(c, thread);
 				/* Finish an affinity hand-off: the thread
 				 * is runnable and queued on this CPU now,
 				 * safely off its stack. Take it out of the
 				 * queue and move it to the scheduler of an
-				 * allowed CPU.
+				 * allowed CPU. Re-homing calls into the
+				 * affinity layer, so defer it until after
+				 * `qlock` drops: park the thread on the
+				 * move list, owning its own link.
 				 */
 				if (unlikely(thread->migrate_pending)) {
 					thread->migrate_pending = 0;
-					UK_TAILQ_REMOVE(&c->run_queue,
-							thread, queue);
-					if (uk_sched_thread_rehome_dequeued(
-						    thread) != 0)
-						/* Nowhere to go or failed:
-						 * queue it here.
-						 */
-						UK_TAILQ_INSERT_TAIL(
-							&c->run_queue,
-							thread, queue);
+					if (enqueued) {
+						UK_TAILQ_REMOVE(&c->run_queue,
+								thread, queue);
+						thread->queued =
+						    UK_THREAD_QUEUED_NONE;
+					}
+					/* Parked for the move: invisible
+					 * to cross-CPU wakes until the
+					 * re-home below lands it.
+					 */
+					thread->queued = UK_THREAD_QUEUED_MOVE;
+					uk_thread_set_queueable(thread);
+					UK_TAILQ_INSERT_TAIL(&moves, thread,
+							     queue);
 				}
 			} else if (!min_wakeup_time ||
 				   thread->wakeup_time < min_wakeup_time)
@@ -177,7 +269,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 
 	/* Pick the first runnable thread that is allowed to run on this
 	 * CPU. Threads whose affinity mask excludes this CPU move to the
-	 * scheduler of an allowed CPU.
+	 * scheduler of an allowed CPU (deferred below the lock).
 	 */
 	next = NULL;
 	UK_TAILQ_FOREACH_SAFE(thread, &c->run_queue, queue, tmp)
@@ -185,15 +277,17 @@ static void schedcoop_schedule(struct uk_sched *s)
 		if (cpu >= 0 &&
 		    !uk_thread_affinity_allows(thread, (unsigned int)cpu)) {
 			UK_TAILQ_REMOVE(&c->run_queue, thread, queue);
-			uk_thread_set_queueable(thread);
-			/* On failure the thread is re-added to this
-			 * queue, so it cannot get lost.
+			/* Invisible to wakes while it waits on the move
+			 * list below the lock.
 			 */
-			uk_sched_thread_rehome_dequeued(thread);
+			thread->queued = UK_THREAD_QUEUED_MOVE;
+			uk_thread_set_queueable(thread);
+			UK_TAILQ_INSERT_TAIL(&moves, thread, queue);
 			continue;
 		}
 		next = thread;
 		UK_TAILQ_REMOVE(&c->run_queue, next, queue);
+		next->queued = UK_THREAD_QUEUED_NONE;
 
 		UK_ASSERT(next != prev);
 		UK_ASSERT(uk_thread_is_runnable(next));
@@ -204,21 +298,18 @@ static void schedcoop_schedule(struct uk_sched *s)
 	if (next) {
 		/* Put previous thread on the end of the list, unless its
 		 * affinity excludes this CPU. Then it hands off to the
-		 * destination CPU instead (blocked here, enqueued
-		 * there), so the switch below leaves it safely.
+		 * destination CPU instead (deferred below the lock), so
+		 * the switch leaves it safely.
 		 */
 		if ((prev != &c->idle) && uk_thread_is_runnable(prev) &&
 		    !uk_thread_is_exited(prev)) {
-			if (cpu < 0 ||
-			    uk_thread_affinity_allows(prev, (unsigned int)cpu))
+			if (cpu < 0 || uk_thread_affinity_allows(
+					   prev, (unsigned int)cpu)) {
 				UK_TAILQ_INSERT_TAIL(&c->run_queue, prev,
 						     queue);
-			else if (uk_sched_thread_migrate_handoff(prev) != 0)
-				/* Nowhere to go or failed: keep running
-				 * it here until the next pick.
-				 */
-				UK_TAILQ_INSERT_TAIL(&c->run_queue, prev,
-						     queue);
+				prev->queued = UK_THREAD_QUEUED_RUN;
+			} else
+				handoff = prev;
 		}
 	} else if (uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev) &&
 		   (cpu < 0 ||
@@ -226,18 +317,14 @@ static void schedcoop_schedule(struct uk_sched *s)
 		next = prev;
 	} else if (uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev)) {
 		/* The running thread must leave this CPU and nothing
-		 * allowed here is queued. Start the hand-off and idle:
-		 * the idle loop re-runs schedule() immediately (expired
-		 * deadline), which completes the move. If the thread
-		 * has nowhere to go (no started scheduler on an allowed
-		 * CPU yet), it stays.
+		 * allowed here is queued. Start the hand-off (deferred
+		 * below the lock) and idle: the idle loop re-runs
+		 * schedule() immediately (expired deadline), which
+		 * completes the move. If the thread has nowhere to go
+		 * (no started scheduler on an allowed CPU yet), it stays.
 		 */
-		if (uk_sched_thread_migrate_handoff(prev) == 0) {
-			next = &c->idle;
-			c->idle_return_time = 1;
-			uk_sched_stats_idle_count_incr(s);
-		} else
-			next = prev;
+		handoff = prev;
+		idle_pending = true;
 	} else {
 		/*
 		 * Schedule idle thread that will halt the CPU
@@ -249,13 +336,64 @@ static void schedcoop_schedule(struct uk_sched *s)
 		uk_sched_stats_idle_count_incr(s);
 	}
 
+	ukarch_spin_unlock(&c->qlock);
+
+	/* Outside `qlock`, interrupts still off: complete the deferred
+	 * affinity moves. The migration lock nests outside `qlock`, so
+	 * the affinity layer must be called with the queue lock dropped;
+	 * each parked thread owns its queue link while it waits here.
+	 * On failure the thread is re-added to this queue, so it cannot
+	 * get lost.
+	 */
+	UK_TAILQ_FOREACH_SAFE(thread, &moves, queue, tmp)
+	{
+		UK_TAILQ_REMOVE(&moves, thread, queue);
+		thread->queue.tqe_next = NULL;
+		if (uk_sched_thread_rehome_dequeued(thread) != 0)
+			schedcoop_runq_requeue(c, thread);
+	}
+
+	if (handoff) {
+		if (uk_sched_thread_migrate_handoff(handoff) == 0) {
+			/* Hand-off started: the thread is parked on this
+			 * scheduler's sleep queue. Idle until the next
+			 * schedule run, which completes the move
+			 * (expired deadline).
+			 */
+			if (idle_pending) {
+				ukarch_spin_lock(&c->qlock);
+				c->idle_return_time = 1;
+				ukarch_spin_unlock(&c->qlock);
+				uk_sched_stats_idle_count_incr(s);
+			}
+			if (next == NULL)
+				next = &c->idle;
+		} else if (next == NULL && idle_pending) {
+			/* Nowhere to go: keep running it here. */
+			next = handoff;
+		} else {
+			/* A different thread was picked: the previous one
+			 * goes back on this run queue until its CPU
+			 * appears.
+			 */
+			schedcoop_runq_requeue(c, handoff);
+			prev_requeued = true;
+			if (next == NULL)
+				next = &c->idle;
+		}
+	}
+
 	if (next != prev) {
+		ukarch_spin_lock(&c->qlock);
 		/*
 		 * Queueable is used to cover the case when during a
 		 * context switch, the thread that is about to be
-		 * evacuated is interrupted and woken up.
+		 * evacuated is interrupted and woken up. A thread that
+		 * was already re-queued above owns its queue link and
+		 * must not carry the marker.
 		 */
-		uk_thread_set_queueable(prev);
+		if (!prev_requeued)
+			uk_thread_set_queueable(prev);
 		uk_thread_clear_queueable(next);
 
 		/* `next` becomes the executing thread of this CPU; `prev`
@@ -266,6 +404,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 		 */
 		uk_thread_clear_executing(prev);
 		uk_thread_set_executing(next);
+		ukarch_spin_unlock(&c->qlock);
 	}
 
 	uk_sched_stats_sched_count_incr(s);
@@ -291,13 +430,23 @@ static void schedcoop_yield(struct uk_sched *s)
 static int schedcoop_thread_add(struct uk_sched *s, struct uk_thread *t)
 {
 	struct schedcoop *c = uksched2schedcoop(s);
+	unsigned long flags;
 
 	UK_ASSERT(t);
 	UK_ASSERT(!uk_thread_is_exited(t));
 
-	/* Add to run queue if runnable */
-	if (uk_thread_is_runnable(t))
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&c->qlock);
+	/* Add to run queue if runnable. Threads in flight through an
+	 * inbox (`queued == MOVE`) were detached by their mover; the
+	 * affinity layer normalizes them before calling in.
+	 */
+	if (uk_thread_is_runnable(t) && t->queued == UK_THREAD_QUEUED_NONE) {
 		UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
+		t->queued = UK_THREAD_QUEUED_RUN;
+	}
+	ukarch_spin_unlock(&c->qlock);
+	uk_lcpu_restore_irqf(flags);
 
 	return 0;
 }
@@ -305,34 +454,97 @@ static int schedcoop_thread_add(struct uk_sched *s, struct uk_thread *t)
 static void schedcoop_thread_remove(struct uk_sched *s, struct uk_thread *t)
 {
 	struct schedcoop *c = uksched2schedcoop(s);
+	unsigned long flags;
 
-	/* Remove from run_queue */
-	if (t != uk_thread_current() && uk_thread_is_runnable(t))
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&c->qlock);
+	/* Detach according to real membership, never by assumption: a
+	 * thread may belong to no queue here (for example blocked
+	 * without a deadline), and blindly unlinking it corrupts the
+	 * list. [Ticket 0b5fc23821]
+	 */
+	if (t->queued == UK_THREAD_QUEUED_RUN && t != uk_thread_current()) {
 		UK_TAILQ_REMOVE(&c->run_queue, t, queue);
-	else if (!uk_thread_is_runnable(t) && t->wakeup_time > 0)
+		t->queued = UK_THREAD_QUEUED_NONE;
+	} else if (t->queued == UK_THREAD_QUEUED_SLEEP) {
 		/* Blocked with a deadline: the thread sits on the sleep
 		 * queue. Leaving the link behind would corrupt the queue
 		 * when the thread moves to another CPU via affinity.
 		 */
 		UK_TAILQ_REMOVE(&c->sleep_queue, t, queue);
+		t->queued = UK_THREAD_QUEUED_NONE;
+	}
+	ukarch_spin_unlock(&c->qlock);
+	uk_lcpu_restore_irqf(flags);
 }
 
 static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
 {
 	struct schedcoop *c = uksched2schedcoop(s);
+	unsigned long flags;
 
 	UK_ASSERT(uk_lcpu_irqs_disabled());
 
-	if (t != uk_thread_current())
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&c->qlock);
+	if (t->queued == UK_THREAD_QUEUED_RUN && t != uk_thread_current()) {
 		UK_TAILQ_REMOVE(&c->run_queue, t, queue);
-	if (t->wakeup_time > 0)
+		t->queued = UK_THREAD_QUEUED_NONE;
+	}
+	if (t->wakeup_time > 0 && t->queued == UK_THREAD_QUEUED_NONE) {
 		UK_TAILQ_INSERT_TAIL(&c->sleep_queue, t, queue);
+		t->queued = UK_THREAD_QUEUED_SLEEP;
+	}
+	ukarch_spin_unlock(&c->qlock);
+	uk_lcpu_restore_irqf(flags);
+}
+
+/* Shared body of the `thread_woken` operations. Callable from any CPU,
+ * including an ISR on a foreign CPU: it takes `qlock` itself. Reached
+ * from `uk_thread_wake()` / `uk_thread_wake_isr()` under the global
+ * migration lock, so it never interleaves with an affinity move of the
+ * target thread. The deadline is consumed here, under `qlock`:
+ * `uk_thread_wake()` delegates it to this operation so a late clear can
+ * never clobber a timeout the owner CPU just re-armed.
+ */
+void schedcoop_thread_woken_ops(struct uk_sched *s, struct uk_thread *t)
+{
+	struct schedcoop *c = uksched2schedcoop(s);
+	unsigned long flags;
+
+	/* This is the cross-CPU wake path the queue lock exists for. */
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&c->qlock);
+	if (t->queued == UK_THREAD_QUEUED_MOVE) {
+		/* Mid affinity move (or parked for one): the thread
+		 * belongs to no queue right now, its links are owned by
+		 * the move. Consume the deadline so the destination
+		 * re-queues it runnable when it lands, but touch no
+		 * list.
+		 */
+		t->wakeup_time = 0LL;
+	} else {
+		if (t->queued == UK_THREAD_QUEUED_SLEEP) {
+			UK_TAILQ_REMOVE(&c->sleep_queue, t, queue);
+			t->queued = UK_THREAD_QUEUED_NONE;
+		}
+		t->wakeup_time = 0LL;
+		if (uk_thread_is_queueable(t) && uk_thread_is_runnable(t) &&
+		    t->queued == UK_THREAD_QUEUED_NONE) {
+			UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
+			t->queued = UK_THREAD_QUEUED_RUN;
+			uk_thread_clear_queueable(t);
+		}
+	}
+	ukarch_spin_unlock(&c->qlock);
+	uk_lcpu_restore_irqf(flags);
 }
 
 static __noreturn void idle_thread_fn(void *argp)
 {
 	struct schedcoop *c = (struct schedcoop *)argp;
 	__nsec now, wake_up_time;
+	struct uk_thread *first;
 	unsigned long flags;
 
 	UK_ASSERT(c);
@@ -344,15 +556,18 @@ static __noreturn void idle_thread_fn(void *argp)
 		 * FIXME: We assume that `uk_sched_thread_gc()` is non-blocking
 		 *        because we implement a cooperative scheduler. However,
 		 *        this assumption may not be true depending on the
-		 *        destructor functions that are assigned to the threads
-		 *        and are called by `uk_sched_thred_gc()`.
+		 *	  destructor functions that are assigned to the threads
+		 *	  and are called by `uk_sched_thread_gc()`.
 		 *	  Also check if in the meantime we got a runnable
 		 *	  thread.
 		 * NOTE:  This idle thread must be non-blocking so that the
 		 *        scheduler has always something to schedule.
 		 */
-		if (uk_sched_thread_gc(&c->sched) > 0 ||
-		    UK_TAILQ_FIRST(&c->run_queue) ||
+		ukarch_spin_lock(&c->qlock);
+		first = UK_TAILQ_FIRST(&c->run_queue);
+		ukarch_spin_unlock(&c->qlock);
+
+		if (uk_sched_thread_gc(&c->sched) > 0 || first ||
 		    uk_load_n(&c->mbox)) {
 			/* We collected successfully some garbage or there is
 			 * a runnable thread in the queue.
@@ -460,6 +675,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a, struct uk_alloc *sa,
 	if (!c)
 		goto err_out;
 
+	ukarch_spin_init(&c->qlock);
 	UK_TAILQ_INIT(&c->run_queue);
 	UK_TAILQ_INIT(&c->sleep_queue);
 
@@ -474,7 +690,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a, struct uk_alloc *sa,
 
 	uk_sched_init(&c->sched, schedcoop_start, schedcoop_yield,
 		      schedcoop_thread_add, schedcoop_thread_remove,
-		      schedcoop_thread_blocked, schedcoop_thread_woken_isr,
+		      schedcoop_thread_blocked, schedcoop_thread_woken_ops,
 		      schedcoop_thread_woken_isr, schedcoop_idle_thread, a, sa,
 		      auxsa, tls_a);
 	c->sched.thread_inbox = schedcoop_thread_inbox;
