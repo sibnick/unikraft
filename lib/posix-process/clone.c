@@ -396,6 +396,12 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 
 	uk_thread_set_runnable(child);
 
+	/* The child's process context (TLS pthread_self slot, first-run
+	 * clone events) is set up for and by this CPU: never let work
+	 * stealing migrate it. [Ticket 8921c68fee]
+	 */
+	child->no_steal = 1;
+
 	/* Assign the child to the scheduler */
 	ret = uk_sched_thread_add(s, child);
 	if (unlikely(ret)) {

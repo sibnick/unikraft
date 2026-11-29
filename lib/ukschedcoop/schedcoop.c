@@ -207,6 +207,14 @@ UK_TAILQ_HEAD(move_list, struct uk_thread);
  */
 #define UK_SCHEDCOOP_STEAL_COOLDOWN_NS 20000LL
 
+/* A victim's queue is its own CPU's business while that CPU keeps
+ * scheduling; only a switch silence of this length marks it as stuck
+ * behind a thread that does not yield. Well above any legitimate
+ * quantum (lwIP and driver threads yield on the microsecond scale),
+ * far below a user-visible hang.
+ */
+#define UK_SCHEDCOOP_STEAL_STALL_NS 1000000LL
+
 static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 					      unsigned int cpu)
 {
@@ -225,6 +233,7 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	{
 		if (!uk_thread_is_runnable(t) || uk_thread_is_exited(t) ||
 		    uk_thread_is_executing(t) || t->migrate_pending ||
+		    t->no_steal ||
 		    (t->name && strcmp(t->name, "init") == 0) ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
@@ -248,6 +257,7 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	{
 		if (!t->wakeup_time || t->wakeup_time > now ||
 		    uk_thread_is_exited(t) || t->migrate_pending ||
+		    t->no_steal ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
 		pick = t;
@@ -274,11 +284,13 @@ static int schedcoop_try_steal(struct schedcoop *c)
 	struct schedcoop *v;
 	struct uk_thread *t;
 	unsigned long mflags;
+	__snsec now;
 	int cpu, moved = 0;
 
 	cpu = uk_sched_current_cpu();
 	if (cpu < 0)
 		return 0;
+	now = ukplat_monotonic_clock();
 
 	mflags = uk_sched_migration_lock_acquire();
 	for (s = uk_sched_head; s; s = s->next) {
@@ -291,6 +303,17 @@ static int schedcoop_try_steal(struct schedcoop *c)
 		 */
 		if (UK_TAILQ_EMPTY(&v->run_queue) &&
 		    UK_TAILQ_EMPTY(&v->sleep_queue))
+			continue;
+		/* Steal only from a CPU that cannot reach its queues:
+		 * one still running `schedule()` at a normal cadence
+		 * (its last switch recent) services its own backlog
+		 * and deadline expiries, and taking its threads would
+		 * be pointless churn. A CPU stuck inside a thread that
+		 * does not yield leaves this clock standing still:
+		 * that is the starvation this mechanism exists for.
+		 */
+		if (now - v->ts_prev_switch <
+		    UK_SCHEDCOOP_STEAL_STALL_NS)
 			continue;
 		t = schedcoop_steal_take(v, (unsigned int)cpu);
 		if (!t)
