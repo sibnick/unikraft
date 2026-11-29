@@ -121,14 +121,19 @@ UK_THREAD_INIT_PRIO(0x0, pprocess_clear_clone_tls, UK_PRIO_LATEST);
 static void pprocess_allow_steal(struct uk_thread *thread)
 {
 	UK_ASSERT(thread);
-	/* The boot main thread keeps the mark for its whole life: the
-	 * elfloader builds the application's process context on it long
-	 * after thread init, and once the app runs main is its entry
-	 * thread - there is nothing to gain from migrating it.
+	/* Clear the mark only where a POSIX thread context exists
+	 * (pthread_self TLS was filled at creation by
+	 * uk_pthread_alloc): that is the safety condition for moving
+	 * the thread. Kernel threads never carried the mark anyway;
+	 * the boot main thread carries it for life because the
+	 * elfloader keeps building its process context after init.
 	 */
 	if (thread->name && strcmp(thread->name, "main") == 0)
 		return;
-	thread->no_steal = 0;
+	if (!(thread->flags & UK_THREADF_UKTLS) ||
+	    !uk_thread_uktls_var(thread, pthread_self))
+		return;
+	thread->posix_only = 0;
 }
 
 UK_THREAD_INIT_PRIO(0x0, pprocess_allow_steal, UK_PRIO_LATEST);
