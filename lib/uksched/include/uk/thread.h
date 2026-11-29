@@ -30,6 +30,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <uk/atomic.h>
 #include <uk/alloc.h>
 #include <uk/lcpu.h>
 #include <uk/arch/time.h>
@@ -235,29 +236,49 @@ static inline bool uk_thread_in_waitq(struct uk_thread *thread)
 	((t)->flags & (UK_THREADF_EXITED | UK_THREADF_RUNNABLE) == 0x0)
 #define uk_thread_is_queueable(t) ((t)->flags & UK_THREADF_QUEUEABLE)
 
+/*
+ * The RUNNABLE, QUEUEABLE and EXECUTING bits belong to a single word
+ * that two CPUs write at once: the owner CPU moves the executing and
+ * queueable markers as it picks, evacuates and queues, while any other
+ * CPU raises RUNNABLE the moment it wakes the thread - `uk_thread_wake`
+ * does so before it takes the queue lock, and that ordering is what
+ * lets a wait queue and a wake race without a lost wakeup. Plain
+ * read-modify-write on that word therefore loses updates: the waker
+ * writes back the stale word it read and resurrects EXECUTING on a
+ * thread the owner CPU had just cleared it on. A runnable thread
+ * holding the executing bit but no queue link then defeats every
+ * scheduler guard - the cooperative scheduler must not queue a thread
+ * that its CPU still reports as executing, and the wake path defers to
+ * the same marker - so the thread is never queued again: gdb showed
+ * exactly these threads woken every millisecond and silently stranded
+ * off every queue, the shared tcpip mailbox behind them never touched.
+ * Make every bit a single-CPU-touched atomic operation: each update
+ * lands, whatever else the other CPU is doing to the other bits.
+ * [Ticket 8921c68fee]
+ */
 #define uk_thread_set_runnable(t)                                              \
 	do {                                                                   \
-		(t)->flags |= UK_THREADF_RUNNABLE;                             \
+		uk_or(&(t)->flags, UK_THREADF_RUNNABLE);                       \
 	} while (0)
 #define uk_thread_set_blocked(t)                                               \
 	do {                                                                   \
-		(t)->flags &= ~UK_THREADF_RUNNABLE;                            \
+		uk_and(&(t)->flags, ~UK_THREADF_RUNNABLE);                     \
 	} while (0)
 #define uk_thread_set_queueable(t)                                             \
 	do {                                                                   \
-		(t)->flags |= UK_THREADF_QUEUEABLE;                            \
+		uk_or(&(t)->flags, UK_THREADF_QUEUEABLE);                      \
 	} while (0)
 #define uk_thread_clear_queueable(t)                                           \
 	do {                                                                   \
-		(t)->flags &= ~UK_THREADF_QUEUEABLE;                           \
+		uk_and(&(t)->flags, ~UK_THREADF_QUEUEABLE);                    \
 	} while (0)
 #define uk_thread_set_executing(t)                                             \
 	do {                                                                   \
-		(t)->flags |= UK_THREADF_EXECUTING;                            \
+		uk_or(&(t)->flags, UK_THREADF_EXECUTING);                      \
 	} while (0)
 #define uk_thread_clear_executing(t)                                           \
 	do {                                                                   \
-		(t)->flags &= ~UK_THREADF_EXECUTING;                           \
+		uk_and(&(t)->flags, ~UK_THREADF_EXECUTING);                    \
 	} while (0)
 #define uk_thread_is_executing(t) ((t)->flags & UK_THREADF_EXECUTING)
 /* NOTE: Setting a thread as EXITED cannot be undone. */
