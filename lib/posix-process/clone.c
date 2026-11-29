@@ -396,12 +396,17 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 
 	uk_thread_set_runnable(child);
 
-	/* Posix child: pending release. Work stealing may not touch it
-	 * until its first run completes the clone/TLS setup on this
-	 * CPU; the thread-init hook then promotes it to LIVE.
-	 * [Ticket 8921c68fee]
+	/* Posix child: safe to steal from birth. Everything that
+	 * binds it to this CPU has already completed above: the
+	 * pthread context and its pthread_self TLS slot
+	 * (pprocess_create_pthread), the clone event handlers
+	 * (pprocess_raise_clone_event runs synchronously here, writing
+	 * through the child's TLS via tlsp_exec), and the saved child
+	 * execution context (CPU-independent). The thread is not on
+	 * any scheduler queue yet, so no steal scan can observe it
+	 * half-initialized. [Ticket 8921c68fee]
 	 */
-	child->posix_only = UK_THREAD_POSIX_PENDING;
+	child->posix_only = UK_THREAD_POSIX_LIVE;
 
 	/* Assign the child to the scheduler */
 	ret = uk_sched_thread_add(s, child);

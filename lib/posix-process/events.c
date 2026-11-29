@@ -9,10 +9,6 @@
 #include <uk/init.h>
 #include <uk/process.h>
 
-/* TLS slot filled by uk_pthread_alloc() at posix thread creation;
- * declared in lib/posix-process/process.h.
- */
-extern __uk_tls struct posix_thread *pthread_self;
 
 UK_EVENT(POSIX_PROCESS_CLONE_EVENT);
 UK_EVENT(POSIX_PROCESS_EXECVE_EVENT);
@@ -116,32 +112,6 @@ static void pprocess_clear_clone_tls(struct uk_thread *child __maybe_unused)
 
 UK_THREAD_INIT_PRIO(0x0, pprocess_clear_clone_tls, UK_PRIO_LATEST);
 
-/*
- * End of the migration-forbidden window: this runs on the thread's
- * first run, on whatever CPU picked it, after its TLS is live. From
- * here on the thread carries no CPU-bound setup state, so work
- * stealing may migrate it. [Ticket 8921c68fee]
- */
-static void pprocess_allow_steal(struct uk_thread *thread)
-{
-	UK_ASSERT(thread);
-	/* Promote a pending posix clone child to LIVE once this, its
-	 * first run, has established the posix context that makes it
-	 * safe and useful to move: the pthread_self TLS slot filled
-	 * by uk_pthread_alloc() and consumed unguarded by fault paths
-	 * like sys_error_handler(). Only clone children are ever
-	 * PENDING (see clone.c): kernel threads, the boot main thread
-	 * and fork children stay NONE and are never promoted.
-	 */
-	if (thread->posix_only != UK_THREAD_POSIX_PENDING)
-		return;
-	if (!(thread->flags & UK_THREADF_UKTLS) ||
-	    !uk_thread_uktls_var(thread, pthread_self))
-		return;
-	thread->posix_only = UK_THREAD_POSIX_LIVE;
-}
-
-UK_THREAD_INIT_PRIO(0x0, pprocess_allow_steal, UK_PRIO_LATEST);
 
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE
 /*
