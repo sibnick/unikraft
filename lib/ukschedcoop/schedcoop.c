@@ -53,6 +53,7 @@
 #include <uk/sched_impl.h>
 #include <uk/schedcoop.h>
 #include <uk/essentials.h>
+#include <string.h>
 #include "schedcoop.h"
 
 /* Upper bound for an idle halt in multicore images, so that threads
@@ -215,11 +216,16 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 
 	flags = uk_lcpu_save_irqf();
 	ukarch_spin_lock(&v->qlock);
-	/* Runnable backlog: take the tail, the longest-waiting entry. */
+	/* Runnable backlog: take the tail, the longest-waiting entry.
+	 * The secondary-boot threads (name "init") spin in a yield loop
+	 * forever and are never real work: moving one only bounces a
+	 * busy loop between CPUs, so they are not steal candidates.
+	 */
 	UK_TAILQ_FOREACH_SAFE(t, &v->run_queue, queue, tmp)
 	{
 		if (!uk_thread_is_runnable(t) || uk_thread_is_exited(t) ||
 		    uk_thread_is_executing(t) || t->migrate_pending ||
+		    (t->name && strcmp(t->name, "init") == 0) ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
 		pick = t;
