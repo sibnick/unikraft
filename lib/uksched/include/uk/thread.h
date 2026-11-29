@@ -92,22 +92,30 @@ struct uk_thread {
 	 *  One of UK_THREAD_QUEUED_*.
 	 */
 	uint8_t queued;
-	/** Only the POSIX work-stealing path may hand this thread to
-	 *  another CPU. Set once at creation for every posix-process
-	 *  thread (clone/fork children): only such threads carry the
-	 *  pthread_self TLS slot that fault paths like
-	 *  `sys_error_handler()` dereference unguarded, and they are
-	 *  the threads that actually suffer and cause CPU0 starvation.
-	 *  Kernel infrastructure threads (lwIP, netdev, timers) keep
-	 *  the CPU that booted them: their wake-ups come from ISRs on
-	 *  that CPU, and moved to an AP they would wait behind its
-	 *  capped halt for every packet. The boot main thread keeps
-	 *  the mark for life (elfloader context, see ukboot).
-	 *  Cleared for clone/fork children on their first run once
-	 *  their TLS is live (posix-process thread-init hook).
+	/** Which paths may hand this thread to another CPU.
+	 *  UK_THREAD_POSIX_NONE (0): never moved by work stealing:
+	 *  kernel threads, the boot main thread (elfloader builds the
+	 *  application context on it after thread init), fork children
+	 *  (elfloader re-execs on them). Their wakes also come from
+	 *  ISRs pinned to the boot CPU; moved to an AP they would
+	 *  wait behind its capped halt, and fault paths like
+	 *  `sys_error_handler()` dereference the pthread_self TLS
+	 *  slot they never have.
+	 *  UK_THREAD_POSIX_PENDING (1): posix clone child, created but
+	 *  not yet run - pthread_self TLS and clone first-run events
+	 *  still bound to the creating CPU.
+	 *  UK_THREAD_POSIX_LIVE (2): first run completed with a live
+	 *  posix pthread context (posix-process thread-init hook
+	 *  promotes it): the only threads work stealing may move.
+	 *  They are the JVM worker population - both the hogs that
+	 *  starve cpu0's queues and the threads starved behind them,
+	 *  whose relocation breaks that circular wait.
 	 *  [Ticket 8921c68fee]
 	 */
 	uint8_t posix_only;
+#define UK_THREAD_POSIX_NONE    0
+#define UK_THREAD_POSIX_PENDING 1
+#define UK_THREAD_POSIX_LIVE    2
 	uint8_t _aff_pad[4];
 
 	struct {

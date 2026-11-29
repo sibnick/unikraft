@@ -8,7 +8,6 @@
 
 #include <uk/init.h>
 #include <uk/process.h>
-#include <string.h>
 
 /* TLS slot filled by uk_pthread_alloc() at posix thread creation;
  * declared in lib/posix-process/process.h.
@@ -126,19 +125,20 @@ UK_THREAD_INIT_PRIO(0x0, pprocess_clear_clone_tls, UK_PRIO_LATEST);
 static void pprocess_allow_steal(struct uk_thread *thread)
 {
 	UK_ASSERT(thread);
-	/* Clear the mark only where a POSIX thread context exists
-	 * (pthread_self TLS was filled at creation by
-	 * uk_pthread_alloc): that is the safety condition for moving
-	 * the thread. Kernel threads never carried the mark anyway;
-	 * the boot main thread carries it for life because the
-	 * elfloader keeps building its process context after init.
+	/* Promote a pending posix clone child to LIVE once this, its
+	 * first run, has established the posix context that makes it
+	 * safe and useful to move: the pthread_self TLS slot filled
+	 * by uk_pthread_alloc() and consumed unguarded by fault paths
+	 * like sys_error_handler(). Only clone children are ever
+	 * PENDING (see clone.c): kernel threads, the boot main thread
+	 * and fork children stay NONE and are never promoted.
 	 */
-	if (thread->name && strcmp(thread->name, "main") == 0)
+	if (thread->posix_only != UK_THREAD_POSIX_PENDING)
 		return;
 	if (!(thread->flags & UK_THREADF_UKTLS) ||
 	    !uk_thread_uktls_var(thread, pthread_self))
 		return;
-	thread->posix_only = 0;
+	thread->posix_only = UK_THREAD_POSIX_LIVE;
 }
 
 UK_THREAD_INIT_PRIO(0x0, pprocess_allow_steal, UK_PRIO_LATEST);
