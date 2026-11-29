@@ -963,6 +963,25 @@ void uk_thread_wake(struct uk_thread *thread)
 			uk_sched_thread_woken(thread);
 		else
 			thread->wakeup_time = 0LL;
+	} else if (thread->queued == UK_THREAD_QUEUED_NONE &&
+		   !uk_thread_is_executing(thread) &&
+		   thread != uk_thread_current() && thread->sched) {
+		/* A runnable thread that belongs to no queue and is not
+		 * running on its owner CPU can only be a wake that was
+		 * consumed without delivering a queue link: the owner
+		 * CPU had raised it runnable while it was still
+		 * executing there, deferring the enqueue to its
+		 * eviction point, and this wake landed in that window.
+		 * Returning on the runnable flag alone strands the
+		 * thread runnable-on-no-queue forever: every later wake
+		 * short-circuits the same way, and the sleeper it is
+		 * waiting for - on the shared tcpip mailbox that is
+		 * every packet - never sees it again. Re-deliver the
+		 * woken operation instead: under the queue lock the
+		 * scheduler re-checks the state and queues it if it is
+		 * still off-queue. [Ticket 8921c68fee]
+		 */
+		uk_sched_thread_woken(thread);
 	}
 	uk_sched_migration_lock_release(lock_flags);
 	uk_lcpu_restore_irqf(flags);
