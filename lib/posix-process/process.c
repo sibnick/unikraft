@@ -21,6 +21,8 @@ struct uk_thread *pprocess_thread_main;
 #include <signal.h> /* SIGCHLD */
 
 #include <uk/bitops/bitmap.h>
+#include <uk/arch/spinlock.h>
+#include <uk/lcpu.h>
 #include <uk/list.h>
 #include <uk/alloc.h>
 #include <uk/sched.h>
@@ -78,23 +80,44 @@ static inline pid_t find_free_tid(void)
 	return found;
 }
 
+/* The find-then-set pair below must be atomic as a UNIT: two CPUs
+ * cloning concurrently can otherwise find the same free tid, hand it
+ * to two threads, and alias the tid -> posix_thread map (the JVM then
+ * reads one thread's context through another's tid). A lock-free
+ * kernel hid this: before cross-CPU scheduling every syscall ran on
+ * the boot CPU and the cooperative switch never interrupted a
+ * non-blocking section. With threads executing syscalls on several
+ * CPUs it is a real race. The lock also serializes the allocation
+ * cursor (`prev` above). [Ticket 8921c68fee]
+ */
+static __spinlock tid_map_lock = UKARCH_SPINLOCK_INITIALIZER();
+
 static pid_t find_and_reserve_tid(void)
 {
 	pid_t tid;
+	unsigned long flags;
 
-	/* TODO: Mutex */
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&tid_map_lock);
 	tid = find_free_tid();
 	if (tid > 0)
 		uk_set_bit(tid, tid_map);
+	ukarch_spin_unlock(&tid_map_lock);
+	uk_lcpu_restore_irqf(flags);
 	return tid;
 }
 
 static void release_tid(pid_t tid)
 {
+	unsigned long flags;
+
 	UK_ASSERT(tid > 0 && tid <= CONFIG_LIBPOSIX_PROCESS_MAX_PID);
 
-	/* TODO: Mutex */
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&tid_map_lock);
 	uk_clear_bit(tid, tid_map);
+	ukarch_spin_unlock(&tid_map_lock);
+	uk_lcpu_restore_irqf(flags);
 }
 
 /* Allocate a thread for a process */
