@@ -137,6 +137,12 @@ static int schedcoop_wake_locked(struct schedcoop *c, struct uk_thread *t)
 	t->queued = UK_THREAD_QUEUED_NONE;
 	t->wakeup_time = 0LL;
 	uk_thread_set_runnable(t);
+	/* See schedcoop_thread_woken_ops(): the QUEUEABLE marker is the
+	 * only hand-off for a thread that owns no link. The executing
+	 * thread of this CPU must never be queued from here: it still
+	 * runs and may block before the switch, leaving a stale link.
+	 * [Ticket 8921c68fee]
+	 */
 	if (uk_thread_is_queueable(t)) {
 		UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
 		t->queued = UK_THREAD_QUEUED_RUN;
@@ -302,7 +308,8 @@ static void schedcoop_schedule(struct uk_sched *s)
 		 * the switch leaves it safely.
 		 */
 		if ((prev != &c->idle) && uk_thread_is_runnable(prev) &&
-		    !uk_thread_is_exited(prev)) {
+		    !uk_thread_is_exited(prev) &&
+		    prev->queued == UK_THREAD_QUEUED_NONE) {
 			if (cpu < 0 || uk_thread_affinity_allows(
 					   prev, (unsigned int)cpu)) {
 				UK_TAILQ_INSERT_TAIL(&c->run_queue, prev,
@@ -312,6 +319,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 				handoff = prev;
 		}
 	} else if (uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev) &&
+		   prev->queued == UK_THREAD_QUEUED_NONE &&
 		   (cpu < 0 ||
 		    uk_thread_affinity_allows(prev, (unsigned int)cpu))) {
 		next = prev;
@@ -404,6 +412,8 @@ static void schedcoop_schedule(struct uk_sched *s)
 		     uk_thread_affinity_allows(prev, (unsigned int)cpu))) {
 			UK_TAILQ_INSERT_TAIL(&c->run_queue, prev, queue);
 			prev->queued = UK_THREAD_QUEUED_RUN;
+			uk_thread_clear_queueable(prev);
+			prev_requeued = true;
 		}
 		/*
 		 * Queueable is used to cover the case when during a
@@ -415,6 +425,24 @@ static void schedcoop_schedule(struct uk_sched *s)
 		if (!prev_requeued)
 			uk_thread_set_queueable(prev);
 		uk_thread_clear_queueable(next);
+
+		/* Claim the link of `next`: between the pick and this
+		 * lock, a cross-CPU wake may have queued the thread
+		 * the pick had already taken out of the run queue: it
+		 * is runnable, on no queue of its own making, and not
+		 * executing yet, so the wake was right to enqueue
+		 * it. But `next` is about to run here: a thread that
+		 * executes while still linked gets no unlink when it
+		 * blocks (the block path never removes the running
+		 * thread), so the link would go stale and poison the
+		 * queue. Drop it before publishing EXECUTING, which
+		 * closes the window again: from here on the executing
+		 * marker keeps foreign wakes away. [Ticket 8921c68fee]
+		 */
+		if (next->queued == UK_THREAD_QUEUED_RUN) {
+			UK_TAILQ_REMOVE(&c->run_queue, next, queue);
+			next->queued = UK_THREAD_QUEUED_NONE;
+		}
 
 		/* `next` becomes the executing thread of this CPU; `prev`
 		 * stops executing when the context switch below leaves it.
@@ -549,8 +577,24 @@ void schedcoop_thread_woken_ops(struct uk_sched *s, struct uk_thread *t)
 			t->queued = UK_THREAD_QUEUED_NONE;
 		}
 		t->wakeup_time = 0LL;
-		if (uk_thread_is_queueable(t) && uk_thread_is_runnable(t) &&
-		    t->queued == UK_THREAD_QUEUED_NONE) {
+		/* Queue a runnable thread that owns no queue link.
+		 * Two safe cases: the QUEUEABLE marker set by the
+		 * owner CPU's eviction switch block (EXECUTING is
+		 * cleared right after it, in the same queue-lock
+		 * section, so this CPU always sees the pair
+		 * consistently), or a foreign thread that provably
+		 * does not run on its owner CPU: EXECUTING is held
+		 * from pick to eviction, so its absence proves the
+		 * thread is off-CPU, and a consumed wake would
+		 * orphan it for good. Never queue the executing
+		 * thread: it holds no link by design and can still
+		 * block before the switch, turning any link into a
+		 * stale one. [Ticket 8921c68fee]
+		 */
+		if (uk_thread_is_runnable(t) &&
+		    t->queued == UK_THREAD_QUEUED_NONE &&
+		    !uk_thread_is_executing(t) &&
+		    (uk_thread_is_queueable(t) || t != uk_thread_current())) {
 			UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
 			t->queued = UK_THREAD_QUEUED_RUN;
 			uk_thread_clear_queueable(t);
