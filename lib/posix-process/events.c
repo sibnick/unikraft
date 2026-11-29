@@ -10,6 +10,11 @@
 #include <uk/process.h>
 #include <string.h>
 
+/* TLS slot filled by uk_pthread_alloc() at posix thread creation;
+ * declared in lib/posix-process/process.h.
+ */
+extern __uk_tls struct posix_thread *pthread_self;
+
 UK_EVENT(POSIX_PROCESS_CLONE_EVENT);
 UK_EVENT(POSIX_PROCESS_EXECVE_EVENT);
 UK_EVENT(POSIX_PROCESS_PPEXIT_EVENT); /* pprocess */
