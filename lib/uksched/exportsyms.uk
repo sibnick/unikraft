@@ -51,3 +51,5 @@ sched_getaffinity
 sched_setaffinity
 uk_sched_head
 uk_sched_thread_steal_to
+uk_sched_migration_lock_acquire
+uk_sched_migration_lock_release

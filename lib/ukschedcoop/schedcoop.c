@@ -808,6 +808,13 @@ static __noreturn void idle_thread_fn(void *argp)
 		    now - c->steal_last_try >= UK_SCHEDCOOP_STEAL_COOLDOWN_NS) {
 			c->steal_last_try = now;
 			schedcoop_try_steal(c);
+			/* Same restore discipline as the yield
+			 * branch: the flags saved at the loop head
+			 * must be unwound before re-entering it, or
+			 * the next save records an already-masked
+			 * state and interrupts never come back on.
+			 */
+			uk_lcpu_restore_irqf(flags);
 			continue;
 		}
 
