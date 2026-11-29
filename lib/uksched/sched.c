@@ -270,6 +270,7 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 void uk_sched_thread_terminate(struct uk_thread *thread)
 {
 	struct uk_sched *sched;
+	unsigned long mflags;
 
 	UK_ASSERT(thread);
 	/* NOTE: The following assertion can also fail on a double-termination.
@@ -285,10 +286,18 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 	uk_pr_debug("%p: thread %p (%s) terminated\n", sched, thread,
 		    thread->name ? thread->name : "<unnamed>");
 
+	/* Take the migration lock across the whole ownership change:
+	 * an affinity move or a work steal may be transferring this
+	 * thread's scheduler bookkeeping on another CPU right now, and
+	 * the `thread_list`/`exited_threads` links are shared between
+	 * those moves and this path. Released before yielding: the
+	 * lock is not recursive and the schedule path may take it.
+	 */
+	mflags = uk_sched_migration_lock_acquire();
 	if (uk_thread_in_waitq(thread))
 		uk_waitq_cancel(thread);
 	/* remove from scheduling queue */
-	uk_sched_thread_remove(thread);
+	uk_sched_thread_remove_locked(thread);
 	/* causes calling termination table */
 	uk_thread_set_exited(thread);
 
@@ -298,6 +307,7 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 			    thread->name ? thread->name : "<unnamed>");
 		UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread,
 				     thread_list);
+		uk_sched_migration_lock_release(mflags);
 
 		/* leave this thread */
 		sched->yield(sched); /* we won't return */
@@ -305,6 +315,7 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 	} else {
 		/* free thread resources immediately */
 		uk_thread_release(thread);
+		uk_sched_migration_lock_release(mflags);
 	}
 }
 
@@ -334,7 +345,7 @@ void uk_sched_thread_sleep(__nsec nsec)
 	uk_sched_yield();
 }
 
-int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
+int uk_sched_thread_add_locked(struct uk_sched *s, struct uk_thread *t)
 {
 	unsigned long flags;
 	int rc;
@@ -342,7 +353,13 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 	UK_ASSERT(s);
 	UK_ASSERT(t);
 	UK_ASSERT(!t->sched);
+	UK_ASSERT(uk_lcpu_irqs_disabled());
 
+	/* Ownership bookkeeping runs under the migration lock (the
+	 * caller holds it): it is the same lock as every affinity move
+	 * and every work steal, so the scheduler's `thread_list` has
+	 * exactly one mutator at a time across CPUs. [Ticket 8921c68fee]
+	 */
 	flags = uk_lcpu_save_irqf();
 
 	/* Publish ownership before the thread becomes visible. A
@@ -368,14 +385,31 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 	return rc;
 }
 
-int uk_sched_thread_remove(struct uk_thread *t)
+int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
+{
+	unsigned long mflags;
+	int rc;
+
+	mflags = uk_sched_migration_lock_acquire();
+	rc = uk_sched_thread_add_locked(s, t);
+	uk_sched_migration_lock_release(mflags);
+
+	return rc;
+}
+
+int uk_sched_thread_remove_locked(struct uk_thread *t)
 {
 	unsigned long flags;
 	struct uk_sched *s;
 
 	UK_ASSERT(t);
 	UK_ASSERT(t->sched);
+	UK_ASSERT(uk_lcpu_irqs_disabled());
 
+	/* Migration lock held by the caller: see
+	 * `uk_sched_thread_add_locked()` for why the `thread_list`
+	 * mutation needs it. [Ticket 8921c68fee]
+	 */
 	flags = uk_lcpu_save_irqf();
 	s = t->sched;
 	s->thread_remove(s, t);
@@ -383,6 +417,18 @@ int uk_sched_thread_remove(struct uk_thread *t)
 	UK_TAILQ_REMOVE(&s->thread_list, t, thread_list);
 	uk_lcpu_restore_irqf(flags);
 	return 0;
+}
+
+int uk_sched_thread_remove(struct uk_thread *t)
+{
+	unsigned long mflags;
+	int rc;
+
+	mflags = uk_sched_migration_lock_acquire();
+	rc = uk_sched_thread_remove_locked(t);
+	uk_sched_migration_lock_release(mflags);
+
+	return rc;
 }
 
 UK_SYSCALL_R_DEFINE(int, sched_yield)

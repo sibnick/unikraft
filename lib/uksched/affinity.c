@@ -209,7 +209,7 @@ static int move_thread(struct uk_thread *thread, struct uk_sched *dst,
 		UK_TAILQ_REMOVE(&src->thread_list, thread, thread_list);
 		thread->sched = NULL;
 	} else {
-		rc = uk_sched_thread_remove(thread);
+		rc = uk_sched_thread_remove_locked(thread);
 		if (unlikely(rc))
 			return rc;
 	}
@@ -239,10 +239,10 @@ static int move_thread(struct uk_thread *thread, struct uk_sched *dst,
 		 */
 		if (thread->queued == UK_THREAD_QUEUED_MOVE)
 			thread->queued = UK_THREAD_QUEUED_NONE;
-		rc = uk_sched_thread_add(dst, thread);
+		rc = uk_sched_thread_add_locked(dst, thread);
 		if (unlikely(rc)) {
 			/* Put the thread back where it came from. */
-			uk_sched_thread_add(src, thread);
+			uk_sched_thread_add_locked(src, thread);
 			return rc;
 		}
 
