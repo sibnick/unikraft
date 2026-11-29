@@ -8,6 +8,7 @@
 
 #include <uk/init.h>
 #include <uk/process.h>
+#include <string.h>
 
 UK_EVENT(POSIX_PROCESS_CLONE_EVENT);
 UK_EVENT(POSIX_PROCESS_EXECVE_EVENT);
@@ -120,6 +121,13 @@ UK_THREAD_INIT_PRIO(0x0, pprocess_clear_clone_tls, UK_PRIO_LATEST);
 static void pprocess_allow_steal(struct uk_thread *thread)
 {
 	UK_ASSERT(thread);
+	/* The boot main thread keeps the mark for its whole life: the
+	 * elfloader builds the application's process context on it long
+	 * after thread init, and once the app runs main is its entry
+	 * thread - there is nothing to gain from migrating it.
+	 */
+	if (thread->name && strcmp(thread->name, "main") == 0)
+		return;
 	thread->no_steal = 0;
 }
 
