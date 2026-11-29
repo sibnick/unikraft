@@ -92,30 +92,29 @@ struct uk_thread {
 	 *  One of UK_THREAD_QUEUED_*.
 	 */
 	uint8_t queued;
-	/** Which paths may hand this thread to another CPU.
-	 *  UK_THREAD_POSIX_NONE (0): never moved by work stealing:
-	 *  kernel threads, the boot main thread (elfloader builds the
+	/** Which threads work stealing may hand to another CPU.
+	 *  UK_THREAD_POSIX_NONE (0, default): never moved: kernel
+	 *  threads, the boot main thread (elfloader builds the
 	 *  application context on it after thread init), fork children
 	 *  (elfloader re-execs on them). Their wakes also come from
 	 *  ISRs pinned to the boot CPU; moved to an AP they would
 	 *  wait behind its capped halt, and fault paths like
 	 *  `sys_error_handler()` dereference the pthread_self TLS
 	 *  slot they never have.
-	 *  UK_THREAD_POSIX_PENDING (1): posix clone child, created but
-	 *  not yet run - pthread_self TLS and clone first-run events
-	 *  still bound to the creating CPU.
-	 *  UK_THREAD_POSIX_LIVE (2): first run completed with a live
-	 *  posix pthread context (posix-process thread-init hook
-	 *  promotes it): the only threads work stealing may move.
-	 *  They are the JVM worker population - both the hogs that
-	 *  starve cpu0's queues and the threads starved behind them,
-	 *  whose relocation breaks that circular wait.
+	 *  UK_THREAD_POSIX_LIVE (1): posix clone child marked by
+	 *  clone.c once pthread_self TLS, the clone event handlers and
+	 *  the child execution context are all established - the only
+	 *  threads work stealing may move. They are the JVM worker
+	 *  population: both the hogs that starve cpu0's queues and
+	 *  the threads starved behind them, whose relocation breaks
+	 *  that circular wait. (The thread inittab is NOT a release
+	 *  point: it runs at creation on the creator's CPU via
+	 *  tlsp_exec, not on the child's first run.)
 	 *  [Ticket 8921c68fee]
 	 */
 	uint8_t posix_only;
-#define UK_THREAD_POSIX_NONE    0
-#define UK_THREAD_POSIX_PENDING 1
-#define UK_THREAD_POSIX_LIVE    2
+#define UK_THREAD_POSIX_NONE 0
+#define UK_THREAD_POSIX_LIVE 1
 	uint8_t _aff_pad[4];
 
 	struct {
