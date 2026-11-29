@@ -40,6 +40,11 @@ struct schedcoop {
 	struct uk_thread idle;
 	__nsec idle_return_time;
 	__nsec ts_prev_switch;
+	/* Work-stealing throttle: timestamp of this CPU's last steal
+	 * attempt, so an idle CPU pecking at a busy one does not
+	 * hammer the migration lock on every yield.
+	 */
+	__nsec steal_last_try;
 };
 
 static inline struct schedcoop *uksched2schedcoop(struct uk_sched *s)

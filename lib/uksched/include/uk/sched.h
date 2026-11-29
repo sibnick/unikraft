@@ -290,6 +290,29 @@ int uk_sched_thread_migrate_handoff(struct uk_thread *thread);
 void uk_sched_kick_cpu(int cpu);
 
 /**
+ * Move an already-dequeued `thread` onto `dst`, whatever its affinity
+ * mask says: this is the work-stealing primitive used by schedulers
+ * that pick up backlog left behind on a CPU that is not scheduling
+ * (a cooperative scheduler run queue behind a thread that does not
+ * yield, or sleep deadlines whose expiry nobody services). Unlike
+ * `uk_sched_thread_rehome()` it does not consult the mask's first fit
+ * but honors an explicit destination.
+ *
+ * The caller must have taken `thread` out of its scheduler's run or
+ * sleep queue (it owns the `queue` link, `queued == NONE`), must hold
+ * the migration lock, and must run with interrupts off. The migration
+ * lock held across dequeue and move is what closes the window against
+ * cross-CPU wakes: without it a wake landing between the two would
+ * re-link the thread on the source while the move transfers ownership.
+ *
+ * @return
+ *   - (0):  Moved onto `dst`
+ *   - (1):  Nothing to do (no source, or already on `dst`)
+ *   - (<0): Failed; the thread was put back on its source scheduler
+ */
+int uk_sched_thread_steal_to(struct uk_thread *thread, struct uk_sched *dst);
+
+/**
  * Allocates a uk_thread and assigns it to a scheduler.
  * Similar to `uk_thread_create_fn0()`, general-purpose registers are reset
  * on thread start.

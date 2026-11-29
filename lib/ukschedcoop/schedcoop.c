@@ -180,6 +180,127 @@ static void schedcoop_runq_requeue(struct schedcoop *c, struct uk_thread *t)
  */
 UK_TAILQ_HEAD(move_list, struct uk_thread);
 
+/*
+ * Work stealing [Ticket 8921c68fee].
+ *
+ * A cooperative per-CPU scheduler has no preemption and no load
+ * balancing: threads created on a CPU stay on that CPU's queues. If
+ * one of its threads occupies the CPU without yielding - guest code
+ * spinning on an event only the threads queued behind it can produce -
+ * that backlog never runs and the whole event chain deadlocks while
+ * the other CPUs sit idle. An otherwise-unusable CPU (its own run
+ * queue empty when it enters `schedule()`, which includes the AP boot
+ * threads spinning in `uk_sched_yield()`) drains one thread from a
+ * busier CPU instead: run-queue backlog first, then sleep-queue
+ * deadlines that have expired, because expiry is serviced only by the
+ * owner CPU's `schedule()` and a hogged CPU never runs one.
+ *
+ * Locking: the whole steal - candidate dequeue, ownership transfer,
+ * destination enqueue - runs under the affinity migration lock, the
+ * same lock every cross-CPU wake holds, so no wake can relink the
+ * candidate onto its source in the window between dequeue and move.
+ * Victim `qlock`s are taken strictly below it, matching the
+ * migration-lock-outside-`qlock` order the wake path uses; this CPU's
+ * own `qlock` is never held here (callers run before their pick's
+ * queue-lock section).
+ */
+#define UK_SCHEDCOOP_STEAL_COOLDOWN_NS 20000LL
+
+static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
+					      unsigned int cpu)
+{
+	struct uk_thread *t, *tmp, *pick = NULL;
+	__snsec now = ukplat_monotonic_clock();
+	unsigned long flags;
+
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&v->qlock);
+	/* Runnable backlog: take the tail, the longest-waiting entry. */
+	UK_TAILQ_FOREACH_SAFE(t, &v->run_queue, queue, tmp)
+	{
+		if (!uk_thread_is_runnable(t) || uk_thread_is_exited(t) ||
+		    uk_thread_is_executing(t) || t->migrate_pending ||
+		    !uk_thread_affinity_allows(t, cpu))
+			continue;
+		pick = t;
+	}
+	if (pick) {
+		UK_TAILQ_REMOVE(&v->run_queue, pick, queue);
+		pick->queued = UK_THREAD_QUEUED_NONE;
+		ukarch_spin_unlock(&v->qlock);
+		uk_lcpu_restore_irqf(flags);
+		return pick;
+	}
+	/* Expired sleep deadlines: replicate what the owner CPU's
+	 * `schedule()` would do at expiry - dequeue, consume the
+	 * deadline, raise runnable. The destination's `thread_add()`
+	 * links it on its run queue, so unlike the local expiry path
+	 * (which can leave the thread to resume as `prev`) it becomes
+	 * pickable without the hogged CPU ever scheduling again.
+	 */
+	UK_TAILQ_FOREACH_SAFE(t, &v->sleep_queue, queue, tmp)
+	{
+		if (!t->wakeup_time || t->wakeup_time > now ||
+		    uk_thread_is_exited(t) || t->migrate_pending ||
+		    !uk_thread_affinity_allows(t, cpu))
+			continue;
+		pick = t;
+	}
+	if (pick) {
+		UK_TAILQ_REMOVE(&v->sleep_queue, pick, queue);
+		pick->queued = UK_THREAD_QUEUED_NONE;
+		pick->wakeup_time = 0LL;
+		uk_thread_set_runnable(pick);
+	}
+	ukarch_spin_unlock(&v->qlock);
+	uk_lcpu_restore_irqf(flags);
+
+	return pick;
+}
+
+/* Steal one thread from another started scheduler onto `c`. Called
+ * with this CPU's `qlock` not held; interrupts off by the caller.
+ * Returns non-zero if a thread landed on this scheduler.
+ */
+static int schedcoop_try_steal(struct schedcoop *c)
+{
+	struct uk_sched *s;
+	struct schedcoop *v;
+	struct uk_thread *t;
+	unsigned long mflags;
+	int cpu, moved = 0;
+
+	cpu = uk_sched_current_cpu();
+	if (cpu < 0)
+		return 0;
+
+	mflags = uk_sched_migration_lock_acquire();
+	for (s = uk_sched_head; s; s = s->next) {
+		if (s == &c->sched || !s->is_started || s->cpu_id < 0)
+			continue;
+		v = uksched2schedcoop(s);
+		/* Unlocked peek: a stale read only costs one pointless
+		 * locked attempt or one missed try (retried next tick),
+		 * never a corrupted one.
+		 */
+		if (UK_TAILQ_EMPTY(&v->run_queue) &&
+		    UK_TAILQ_EMPTY(&v->sleep_queue))
+			continue;
+		t = schedcoop_steal_take(v, (unsigned int)cpu);
+		if (!t)
+			continue;
+		/* Failure re-queues the thread on the source (see
+		 * `uk_sched_thread_steal_to()`); it cannot get lost.
+		 */
+		if (uk_sched_thread_steal_to(t, &c->sched) == 0)
+			moved = 1;
+		break;
+	}
+	uk_sched_migration_lock_release(mflags);
+
+	return moved;
+}
+
 static void schedcoop_schedule(struct uk_sched *s)
 {
 	struct schedcoop *c = uksched2schedcoop(s);
@@ -218,6 +339,17 @@ static void schedcoop_schedule(struct uk_sched *s)
 	uk_thread_set_executing(prev);
 
 	cpu = uk_sched_current_cpu();
+
+	/* Nothing of ours to run: take over backlog from a CPU that
+	 * cannot service it itself (see `schedcoop_try_steal()`). The
+	 * run-queue test is an unlocked heuristic for the same reason
+	 * as the victim peek there; the steal itself is fully locked.
+	 */
+	if (UK_TAILQ_EMPTY(&c->run_queue) &&
+	    now - c->steal_last_try >= UK_SCHEDCOOP_STEAL_COOLDOWN_NS) {
+		c->steal_last_try = now;
+		schedcoop_try_steal(c);
+	}
 
 	ukarch_spin_lock(&c->qlock);
 
@@ -665,6 +797,19 @@ static __noreturn void idle_thread_fn(void *argp)
 		/* Read return time set by last schedule operation */
 		wake_up_time = (volatile __nsec)c->idle_return_time;
 		now = ukplat_monotonic_clock();
+
+		/* Nothing on this CPU's queues: before halting, look
+		 * for work a busier CPU cannot run itself. The stolen
+		 * thread lands on this run queue, and the next loop
+		 * pass sees it and yields to it. `qlock` is not held
+		 * here, as the steal's lock order requires.
+		 */
+		if (!first && uk_load_n(&c->mbox) == 0 &&
+		    now - c->steal_last_try >= UK_SCHEDCOOP_STEAL_COOLDOWN_NS) {
+			c->steal_last_try = now;
+			schedcoop_try_steal(c);
+			continue;
+		}
 
 		/* In a multicore image this CPU may receive threads
 		 * through its affinity inbox at any moment, and the
