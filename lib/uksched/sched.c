@@ -345,13 +345,25 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 
 	flags = uk_lcpu_save_irqf();
 
-	rc = s->thread_add(s, t);
-	if (rc < 0)
-		goto out;
-
+	/* Publish ownership before the thread becomes visible. A
+	 * per-CPU scheduler means `thread_add` here can enqueue `t`
+	 * onto a *foreign* CPU's run queue, and that CPU's pick may
+	 * start the thread immediately - before this CPU finishes the
+	 * bookkeeping below. If `t->sched` were still NULL at that
+	 * moment, the first block or wake on the new CPU would
+	 * dereference NULL or orphan the thread. With interrupts off
+	 * locally this ordering is atomic for the new CPU's view: it
+	 * either does not see the thread on its queue yet, or sees it
+	 * with full ownership state. [Ticket 8921c68fee]
+	 */
 	t->sched = s;
 	UK_TAILQ_INSERT_TAIL(&s->thread_list, t, thread_list);
-out:
+
+	rc = s->thread_add(s, t);
+	if (unlikely(rc < 0)) {
+		UK_TAILQ_REMOVE(&s->thread_list, t, thread_list);
+		t->sched = NULL;
+	}
 	uk_lcpu_restore_irqf(flags);
 	return rc;
 }
