@@ -141,6 +141,19 @@ static inline void uk_sched_yield(void)
 
 int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t);
 
+/**
+ * Variants of `uk_sched_thread_add()` and `uk_sched_thread_remove()`
+ * for callers that already hold the affinity migration lock (the
+ * affinity move code, work stealing). All ownership changes of
+ * `thread->sched` and a scheduler's `thread_list` run under that
+ * lock, whichever CPU they run on; taking it twice deadlocks.
+ */
+int uk_sched_thread_add_locked(struct uk_sched *s, struct uk_thread *t);
+
+int uk_sched_thread_remove(struct uk_thread *t);
+
+int uk_sched_thread_remove_locked(struct uk_thread *t);
+
 int uk_sched_thread_remove(struct uk_thread *t);
 
 static inline void uk_sched_thread_blocked(struct uk_thread *t)

@@ -28,6 +28,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <uk/sched_impl.h>
 
 #include <uk/arch/types.h>
 #include <uk/assert.h>
@@ -58,10 +59,16 @@ struct uk_thread *uk_pthread_resolve(void *pt)
 #if UK_PTHREAD_RESOLVE_SUPPORTED
 	struct uk_sched *s;
 	struct uk_thread *t;
+	unsigned long mflags;
 
 	if (!pt)
 		return NULL;
 
+	/* The walk must see intact `thread_list` links: affinity moves
+	 * and work steals unlink threads from these lists on other
+	 * CPUs under the migration lock. [Ticket 8921c68fee]
+	 */
+	mflags = uk_sched_migration_lock_acquire();
 	for (s = uk_sched_head; s; s = s->next) {
 		UK_TAILQ_FOREACH(t, &s->thread_list, thread_list)
 		{
@@ -76,10 +83,13 @@ struct uk_thread *uk_pthread_resolve(void *pt)
 			 */
 			if (*(void **)self != self)
 				continue;
-			if ((char *)pt == self)
+			if ((char *)pt == self) {
+				uk_sched_migration_lock_release(mflags);
 				return t;
+			}
 		}
 	}
+	uk_sched_migration_lock_release(mflags);
 #else  /* !UK_PTHREAD_RESOLVE_SUPPORTED */
 	(void)pt;
 #endif /* UK_PTHREAD_RESOLVE_SUPPORTED */
@@ -134,8 +144,7 @@ struct attr_affinity_entry {
 };
 
 static struct attr_affinity_entry attr_affinity[ATTR_SLOTS];
-static struct __spinlock attr_affinity_lock =
-	UKARCH_SPINLOCK_INITIALIZER();
+static struct __spinlock attr_affinity_lock = UKARCH_SPINLOCK_INITIALIZER();
 
 static struct attr_affinity_entry *attr_slot(void *attr, bool alloc)
 {
