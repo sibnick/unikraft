@@ -427,7 +427,7 @@ pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn,
 	/* Fork child: process context bound to this CPU, not stealable.
 	 * [Ticket 8921c68fee]
 	 */
-	child->no_steal = 1;
+	child->posix_only = 1;
 
 	/* Create new process */
 	child_process = pprocess_create(uk_alloc_get_default(), child, parent);

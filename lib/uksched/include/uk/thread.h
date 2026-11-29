@@ -92,14 +92,22 @@ struct uk_thread {
 	 *  One of UK_THREAD_QUEUED_*.
 	 */
 	uint8_t queued;
-	/** Never hand this thread to another CPU via work stealing.
-	 *  Set for POSIX process threads and the boot main thread:
-	 *  the elfloader/posix-process context (pthread_self TLS slot,
-	 *  clone first-run events, exec in progress) is bound to the
-	 *  creating CPU and is not safe to migrate from the scheduler.
+	/** Only the POSIX work-stealing path may hand this thread to
+	 *  another CPU. Set once at creation for every posix-process
+	 *  thread (clone/fork children): only such threads carry the
+	 *  pthread_self TLS slot that fault paths like
+	 *  `sys_error_handler()` dereference unguarded, and they are
+	 *  the threads that actually suffer and cause CPU0 starvation.
+	 *  Kernel infrastructure threads (lwIP, netdev, timers) keep
+	 *  the CPU that booted them: their wake-ups come from ISRs on
+	 *  that CPU, and moved to an AP they would wait behind its
+	 *  capped halt for every packet. The boot main thread keeps
+	 *  the mark for life (elfloader context, see ukboot).
+	 *  Cleared for clone/fork children on their first run once
+	 *  their TLS is live (posix-process thread-init hook).
 	 *  [Ticket 8921c68fee]
 	 */
-	uint8_t no_steal;
+	uint8_t posix_only;
 	uint8_t _aff_pad[4];
 
 	struct {

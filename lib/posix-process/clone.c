@@ -400,7 +400,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	 * clone events) is set up for and by this CPU: never let work
 	 * stealing migrate it. [Ticket 8921c68fee]
 	 */
-	child->no_steal = 1;
+	child->posix_only = 1;
 
 	/* Assign the child to the scheduler */
 	ret = uk_sched_thread_add(s, child);

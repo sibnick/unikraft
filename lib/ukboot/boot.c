@@ -836,7 +836,7 @@ void uk_boot_entry(void)
 	 * (elfloader/posix bind it to this CPU during exec): never let
 	 * work stealing hand it to another scheduler. [Ticket 8921c68fee]
 	 */
-	m->no_steal = 1;
+	m->posix_only = 1;
 
 	ictx.tmain = m;
 #endif /* CONFIG_LIBUKBOOT_MAINTHREAD */
