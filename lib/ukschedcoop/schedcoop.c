@@ -386,6 +386,26 @@ static void schedcoop_schedule(struct uk_sched *s)
 	if (next != prev) {
 		ukarch_spin_lock(&c->qlock);
 		/*
+		 * Wake window [Ticket 8921c68fee]: a cross-CPU wake that
+		 * lands after the pick above and before this lock finds
+		 * `prev` without the QUEUEABLE marker (it was only ever
+		 * raised on eviction, below) and without a queue link, so
+		 * the woken operation consumes it without enqueueing. The
+		 * wake then left `prev` runnable on no queue, and every
+		 * later wake short-circuits on the runnable flag: the
+		 * thread is orphaned for good. Re-queue such a `prev`
+		 * here, still under `qlock`: at this point the pick did
+		 * not run `prev`, so its link is free.
+		 */
+		if (prev != &c->idle && uk_thread_is_runnable(prev) &&
+		    !uk_thread_is_exited(prev) &&
+		    prev->queued == UK_THREAD_QUEUED_NONE &&
+		    (cpu < 0 ||
+		     uk_thread_affinity_allows(prev, (unsigned int)cpu))) {
+			UK_TAILQ_INSERT_TAIL(&c->run_queue, prev, queue);
+			prev->queued = UK_THREAD_QUEUED_RUN;
+		}
+		/*
 		 * Queueable is used to cover the case when during a
 		 * context switch, the thread that is about to be
 		 * evacuated is interrupted and woken up. A thread that
