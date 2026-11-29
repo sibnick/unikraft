@@ -562,6 +562,18 @@ static void tscclock_cpu_block(__u64 until)
 	now = ukplat_monotonic_clock();
 	delta_ns = until - now;
 
+	/* The deadline can expire between the idle loop's check and
+	 * this re-read. Masking the wrap would program the one-shot
+	 * with the clamped maximum (seconds, or forever if the
+	 * hypervisor drops the vector) and stall the whole shared
+	 * stack behind this core's sleepers. Do not halt at all: the
+	 * caller re-runs its schedule pass, which sees the expired
+	 * deadline and wakes the sleeper. The i8254 fallback below
+	 * already returns for short deltas. [Ticket 8921c68fee]
+	 */
+	if ((__s64)delta_ns <= 0)
+		return;
+
 	/*
 	 * Prefer the per-vCPU LAPIC one-shot: it wakes this core.
 	 * The i8254 path below reaches only vCPU 0. The prepare
