@@ -15,18 +15,18 @@ UK_EVENT(POSIX_PROCESS_PPEXIT_EVENT); /* pprocess */
 UK_EVENT(POSIX_PROCESS_PTEXIT_EVENT); /* pthread */
 UK_EVENT(POSIX_PROCESS_RELEASE_EVENT);
 
-extern const struct posix_process_clonetab_entry _posix_process_clonetab_start[];
+extern const struct posix_process_clonetab_entry
+    _posix_process_clonetab_start[];
 extern const struct posix_process_clonetab_entry _posix_process_clonetab_end;
 
-#define posix_process_clonetab_foreach(itr)				\
-	for ((itr) = _posix_process_clonetab_start;			\
-	     (itr) < &(_posix_process_clonetab_end);			\
-	     (itr)++)
+#define posix_process_clonetab_foreach(itr)                                    \
+	for ((itr) = _posix_process_clonetab_start;                            \
+	     (itr) < &(_posix_process_clonetab_end); (itr)++)
 
 static __uk_tls struct {
 	bool is_cloned;
 	__u64 cl_flags;
-} cl_status = { false, 0x0 };
+} cl_status = {false, 0x0};
 
 /* clone() flags we can handle. We initialize these to the flags
  * we manage internally in libposix-process and during init append
@@ -39,7 +39,8 @@ static __u64 cl_flags_handled = CLONE_THREAD | CLONE_VFORK | CLONE_VM |
 /*
  * Raise clone event
  */
-int pprocess_raise_clone_event(struct posix_process_clone_event_data *event_data)
+int pprocess_raise_clone_event(
+    struct posix_process_clone_event_data *event_data)
 {
 	const struct clone_args *cl_args;
 	struct uk_thread *child;
@@ -54,7 +55,8 @@ int pprocess_raise_clone_event(struct posix_process_clone_event_data *event_data
 
 	/* Test if we can handle all requested clone flags */
 	if (unlikely(cl_args->flags & ~cl_flags_handled)) {
-		uk_pr_err("posix_clone %p (%s): Unsupported clone flags requested: 0x%" __PRIx64 "\n",
+		uk_pr_err("posix_clone %p (%s): Unsupported clone flags "
+			  "requested: 0x%" __PRIx64 "\n",
 			  child, child->name ? child->name : "<unnamed>",
 			  cl_args->flags);
 		return -ENOTSUP;
@@ -76,7 +78,7 @@ int pprocess_raise_clone_event(struct posix_process_clone_event_data *event_data
 
 	/* Set child TLS variables */
 	uk_thread_uktls_var(child, cl_status.is_cloned) = true;
-	uk_thread_uktls_var(child, cl_status.cl_flags)  = cl_args->flags;
+	uk_thread_uktls_var(child, cl_status.cl_flags) = cl_args->flags;
 
 	return 0;
 }
@@ -85,8 +87,7 @@ int cl_flags_handled_set(struct uk_init_ctx *ctx __unused)
 {
 	const struct posix_process_clonetab_entry *itr;
 
-	posix_process_clonetab_foreach(itr)
-		cl_flags_handled |= itr->flags_mask;
+	posix_process_clonetab_foreach(itr) cl_flags_handled |= itr->flags_mask;
 
 	return 0;
 }
@@ -109,6 +110,20 @@ static void pprocess_clear_clone_tls(struct uk_thread *child __maybe_unused)
 }
 
 UK_THREAD_INIT_PRIO(0x0, pprocess_clear_clone_tls, UK_PRIO_LATEST);
+
+/*
+ * End of the migration-forbidden window: this runs on the thread's
+ * first run, on whatever CPU picked it, after its TLS is live. From
+ * here on the thread carries no CPU-bound setup state, so work
+ * stealing may migrate it. [Ticket 8921c68fee]
+ */
+static void pprocess_allow_steal(struct uk_thread *thread)
+{
+	UK_ASSERT(thread);
+	thread->no_steal = 0;
+}
+
+UK_THREAD_INIT_PRIO(0x0, pprocess_allow_steal, UK_PRIO_LATEST);
 
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE
 /*

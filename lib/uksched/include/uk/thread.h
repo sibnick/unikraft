@@ -92,7 +92,15 @@ struct uk_thread {
 	 *  One of UK_THREAD_QUEUED_*.
 	 */
 	uint8_t queued;
-	uint8_t _aff_pad[5];
+	/** Never hand this thread to another CPU via work stealing.
+	 *  Set for POSIX process threads and the boot main thread:
+	 *  the elfloader/posix-process context (pthread_self TLS slot,
+	 *  clone first-run events, exec in progress) is bound to the
+	 *  creating CPU and is not safe to migrate from the scheduler.
+	 *  [Ticket 8921c68fee]
+	 */
+	uint8_t no_steal;
+	uint8_t _aff_pad[4];
 
 	struct {
 		struct uk_alloc *t_a;
