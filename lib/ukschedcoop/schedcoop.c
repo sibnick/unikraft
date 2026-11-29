@@ -609,7 +609,7 @@ static __noreturn void idle_thread_fn(void *argp)
 	struct schedcoop *c = (struct schedcoop *)argp;
 	__nsec now, wake_up_time;
 	struct uk_thread *first;
-	unsigned long flags;
+	unsigned long flags, ifq;
 
 	UK_ASSERT(c);
 
@@ -626,10 +626,23 @@ static __noreturn void idle_thread_fn(void *argp)
 		 *	  thread.
 		 * NOTE:  This idle thread must be non-blocking so that the
 		 *        scheduler has always something to schedule.
+		 * Lock discipline [Ticket 8921c68fee]: the idle loop is
+		 * the only queue-lock user that reaches it with
+		 * interrupts live. Interrupt handlers wake threads
+		 * through the global migration lock and then take this
+		 * scheduler's queue lock; an interrupt landing here
+		 * while the idle thread holds the queue lock would
+		 * spin on locks held by the very code it interrupted,
+		 * and a second CPU's handler waiting for this queue
+		 * lock closes the cycle: a permanent four-CPU
+		 * lockup. Mask interrupts across the section, matching
+		 * every other queue-lock user.
 		 */
+		ifq = uk_lcpu_save_irqf();
 		ukarch_spin_lock(&c->qlock);
 		first = UK_TAILQ_FIRST(&c->run_queue);
 		ukarch_spin_unlock(&c->qlock);
+		uk_lcpu_restore_irqf(ifq);
 
 		if (uk_sched_thread_gc(&c->sched) > 0 || first ||
 		    uk_load_n(&c->mbox)) {
