@@ -323,6 +323,28 @@ int uk_sched_thread_rehome(struct uk_thread *thread)
 	return rc;
 }
 
+int uk_sched_thread_steal_to(struct uk_thread *thread, struct uk_sched *dst)
+{
+	UK_ASSERT(thread);
+	UK_ASSERT(dst);
+	UK_ASSERT(uk_lcpu_irqs_disabled());
+	/* Contract (see the header): the caller holds the migration
+	 * lock across its dequeue of `thread` from the source queues
+	 * and this move, so no wake can relink the thread in between,
+	 * and the thread is runnable and owns no queue link. That makes
+	 * the destination `thread_add()` inside `move_thread()`
+	 * deterministic: it is the only enqueuer while we hold the
+	 * window shut.
+	 */
+	UK_ASSERT(uk_thread_is_runnable(thread));
+	UK_ASSERT(thread->queued == UK_THREAD_QUEUED_NONE);
+
+	if (!thread->sched || thread->sched == dst)
+		return 1;
+
+	return move_thread(thread, dst, true);
+}
+
 int uk_sched_thread_migrate_handoff(struct uk_thread *thread)
 {
 	struct uk_sched *src;

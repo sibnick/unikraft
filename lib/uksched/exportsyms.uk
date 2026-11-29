@@ -50,3 +50,4 @@ sched_yield
 sched_getaffinity
 sched_setaffinity
 uk_sched_head
+uk_sched_thread_steal_to
