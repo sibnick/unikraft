@@ -233,7 +233,7 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	{
 		if (!uk_thread_is_runnable(t) || uk_thread_is_exited(t) ||
 		    uk_thread_is_executing(t) || t->migrate_pending ||
-		    t->posix_only ||
+		    t->posix_only != UK_THREAD_POSIX_LIVE ||
 		    (t->name && strcmp(t->name, "init") == 0) ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
@@ -257,7 +257,7 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	{
 		if (!t->wakeup_time || t->wakeup_time > now ||
 		    uk_thread_is_exited(t) || t->migrate_pending ||
-		    t->posix_only ||
+		    t->posix_only != UK_THREAD_POSIX_LIVE ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
 		pick = t;

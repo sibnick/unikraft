@@ -832,11 +832,11 @@ void uk_boot_entry(void)
 	if (unlikely(!m || PTRISERR(m)))
 		UK_CRASH("Failed to launch application's main()\n");
 
-	/* The main thread carries the application's process context
-	 * (elfloader/posix bind it to this CPU during exec): never let
-	 * work stealing hand it to another scheduler. [Ticket 8921c68fee]
+	/* The main thread stays UK_THREAD_POSIX_NONE: the elfloader
+	 * builds the application's process context on it after thread
+	 * init, so work stealing must never hand it to another
+	 * scheduler. [Ticket 8921c68fee]
 	 */
-	m->posix_only = 1;
 
 	ictx.tmain = m;
 #endif /* CONFIG_LIBUKBOOT_MAINTHREAD */
