@@ -563,6 +563,7 @@ static struct uk_alloc *heap_init()
 	__vaddr_t heap_base;
 #ifdef CONFIG_LIBUKVMEM
 	__vaddr_t vaddr;
+	__sz eager_pages;
 #endif /* CONFIG_LIBUKVMEM */
 	int rc;
 #else /* CONFIG_LIBUKBOOT_HEAP_BASE */
@@ -592,14 +593,34 @@ static struct uk_alloc *heap_init()
 	 * mappings and then create the VMA on top. Afterwards, we add the
 	 * remainder of the VMA to the allocator.
 	 */
+	/* [Ticket 8921c68fee] Map half of the free memory eagerly
+	 * (largest page size automatically) and cap the heap allocator to
+	 * it, instead of only the initial 16 pages. On-demand heap paging
+	 * means any first touch of new heap memory faults - including
+	 * inside the buddy allocator while it holds its IRQ-masked leaf
+	 * lock. The fault handler then waits for the VAS lock, while a
+	 * remote VAS critical section allocates and waits for the same
+	 * buddy lock: circular wait, and demand faults inside paging
+	 * sections mutate state under in-flight operations. The remainder
+	 * of the frames stays with the frame allocator for demand-backed
+	 * user mappings. With the heap present from boot, kernel-mode
+	 * faults - and the cycle - cannot happen.
+	 */
+	free_pages  = pt->fa->free_memory >> UK_PAGING_PAGE_SHIFT;
+	alloc_pages = free_pages - UK_PAGING_PT_PAGES(free_pages);
+	eager_pages = (alloc_pages / 2) & ~(__sz)511;
+	if (eager_pages < 1024)
+		eager_pages = alloc_pages - UK_PAGING_PT_PAGES(alloc_pages);
+
 	rc = uk_paging_page_map(pt, heap_base, UK_PAGING_PADDR_ANY,
-				HEAP_INITIAL_PAGES, UK_PAGING_PAGE_ATTR_PROT_RW,
-				0);
+				eager_pages + HEAP_INITIAL_PAGES,
+				UK_PAGING_PAGE_ATTR_PROT_RW, 0);
 	if (unlikely(rc))
 		return NULL;
 
 	a = uk_alloc_init_default((void *)heap_base,
-				  HEAP_INITIAL_PAGES << UK_PAGING_PAGE_SHIFT);
+				  (eager_pages + HEAP_INITIAL_PAGES) <<
+				  UK_PAGING_PAGE_SHIFT);
 	if (unlikely(!a))
 		return NULL;
 
@@ -611,9 +632,6 @@ static struct uk_alloc *heap_init()
 	if (unlikely(rc))
 		return NULL;
 
-	free_pages  = pt->fa->free_memory >> UK_PAGING_PAGE_SHIFT;
-	alloc_pages = free_pages - UK_PAGING_PT_PAGES(free_pages);
-
 	vaddr = heap_base;
 	rc = uk_vma_map_anon(&kernel_vas, &vaddr,
 			     (alloc_pages + HEAP_INITIAL_PAGES) << UK_PAGING_PAGE_SHIFT,
@@ -623,10 +641,6 @@ static struct uk_alloc *heap_init()
 	if (unlikely(rc))
 		return NULL;
 
-	rc = uk_alloc_addmem(a, (void *)(heap_base + HEAP_INITIAL_LEN),
-			     (alloc_pages - HEAP_INITIAL_PAGES) << UK_PAGING_PAGE_SHIFT);
-	if (unlikely(rc))
-		return NULL;
 #else /* CONFIG_LIBUKVMEM */
 	free_pages  = pt->fa->free_memory >> UK_PAGING_PAGE_SHIFT;
 	alloc_pages = free_pages - UK_PAGING_PT_PAGES(free_pages);

@@ -9,6 +9,8 @@
 #include <uk/plat/config.h>
 #include <uk/prio.h>
 #include <uk/process.h>
+#include <uk/sched.h>
+#include <uk/lcpu.h>
 #include <uk/syscall.h>
 
 #include "process.h"
@@ -180,8 +182,22 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 
 	signum = sig->siginfo.si_signo;
 
-	/* Execute the default action if a signal handler is not defined */
-	if (KERN_SIGACTION(pproc, signum)->ks_handler == SIG_DFL) {
+	/* Snapshot the process-shared action under the signal
+	 * lock: a concurrent rt_sigaction() RMW (startup signal
+	 * installation storm) must never be observed torn here -
+	 * ks_handler is used below as a code pointer. It is also
+	 * copied for handle_self(), which runs without the lock.
+	 * [Ticket 8921c68fee]
+	 */
+	{
+		struct kern_sigaction act;
+		unsigned long lflags = posix_signal_lock_acquire();
+
+		memcpy(&act, KERN_SIGACTION(pproc, signum), sizeof(act));
+		posix_signal_lock_release(lflags);
+
+		/* Execute the default action if a signal handler is not defined */
+		if (act.ks_handler == SIG_DFL) {
 		/* Standard signals: Invoke signal-specific default action */
 		if (signum < SIGRTMIN) {
 			if (UK_BIT(signum) & SIGACT_CORE_MASK)
@@ -204,23 +220,23 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 	}
 
 	/* Save original mask and apply mask from sigaction */
-	saved_mask = pthread->signal->mask;
-	uk_sigorset(&pthread->signal->mask,
-		    &KERN_SIGACTION(pproc, signum)->ks_mask);
+		saved_mask = pthread->signal->mask;
+		uk_sigorset(&pthread->signal->mask, &act.ks_mask);
 
-	/* Also add this signal to masked signals */
-	if (!(KERN_SIGACTION(pproc, signum)->ks_flags & SA_NODEFER))
-		SET_MASKED(pthread, signum);
+		/* Also add this signal to masked signals */
+		if (!(act.ks_flags & SA_NODEFER))
+			SET_MASKED(pthread, signum);
 
-	/* Execute handler */
-	handle_self(sig, KERN_SIGACTION(pproc, signum), execenv);
+		/* Execute handler */
+		handle_self(sig, &act, execenv);
 
-	/* Restore original mask */
-	pthread->signal->mask = saved_mask;
+		/* Restore original mask */
+		pthread->signal->mask = saved_mask;
 
-	/* If SA_RESETHAND flag is set, restore the default handler */
-	if (KERN_SIGACTION(pproc, signum)->ks_flags & SA_RESETHAND)
-		pprocess_signal_sigaction_clear(KERN_SIGACTION(pproc, signum));
+		/* If SA_RESETHAND flag is set, restore the default handler */
+		if (act.ks_flags & SA_RESETHAND)
+			pprocess_signal_sigaction_clear(KERN_SIGACTION(pproc, signum));
+	}
 }
 
 /* Deliver pending signals of a given process. We deliver each
@@ -258,6 +274,9 @@ static int deliver_pending_proc(struct posix_process *proc,
 		 * 1. No other thread has that signal unblocked
 		 * 2. No other thread is in sigwait() for that signal (TODO)
 		 */
+		{
+		unsigned long tlflags = uk_pprocess_threads_lock(proc);
+
 		uk_pprocess_foreach_pthread(proc, thread, threadn) {
 			if (thread->tid == this_thread->tid)
 				continue;
@@ -273,6 +292,8 @@ static int deliver_pending_proc(struct posix_process *proc,
 				handled_cnt++;
 			}
 			break;
+		}
+		uk_pprocess_threads_unlock(proc, tlflags);
 		}
 
 		/* Try to deliver to this thread */

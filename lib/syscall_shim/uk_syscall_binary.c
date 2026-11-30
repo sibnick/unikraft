@@ -36,6 +36,7 @@
  */
 
 #include <uk/syscall.h>
+#include <uk/paging.h>
 #include <uk/plat/syscall.h>
 #include <uk/arch/ctx.h>
 #include <uk/assert.h>
@@ -97,6 +98,14 @@ void ukplat_syscall_handler(struct uk_syscall_ctx *usc)
 	UK_ASSERT(t->uktlsp == ukarch_auxspcb_get_uktlsp(auxspcb));
 #endif /* CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS */
 
+	/* [Ticket 8921c68fee] Syscall arguments and buffers are read
+	 * through this CPU's TLB: it may hold stale entries for
+	 * ranges another CPU unmapped or protected while our IRQs
+	 * were masked elsewhere. Fence before touching anything
+	 * user-provided.
+	 */
+	uk_paging_tlb_self_fence();
+
 	uk_syscall_nested_depth++;
 	uk_syscall_enter_ctx_init(&enter_ctx,
 				  execenv, uk_syscall_nested_depth,
@@ -111,6 +120,14 @@ void ukplat_syscall_handler(struct uk_syscall_ctx *usc)
 				 UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL);
 	uk_syscall_exittab_run(&exit_ctx);
 	uk_syscall_nested_depth--;
+
+	/* [Ticket 8921c68fee] The scheduler is cooperative: after a
+	 * slow syscall the caller may run user code for an unbounded
+	 * time without another safe point. Its TLB aged across the
+	 * whole call while other CPUs unmapped ranges and recycled
+	 * their frames: fence on the way back to user mode.
+	 */
+	uk_paging_tlb_self_fence();
 
 #if CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS
 	t->tlsp = uk_lcpu_sysctx_get(execenv->sysctx, TLSP);

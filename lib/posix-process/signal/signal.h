@@ -96,6 +96,36 @@
 #define pprocess_stdsig_foreach(_sn)					\
 	for ((_sn) = 1; (__sz)(_sn) < SIGRTMIN; (_sn)++)
 
+/* Process-wide signal lock. The per-process sigaction table and the
+ * per-process/per-thread pending queues are shared by all threads.
+ * Before cross-CPU thread execution they were serialized by the
+ * cooperative boot-CPU-only schedule; now rt_sigaction (writer, e.g.
+ * the JVM's signal-installation storm at startup) and signal
+ * delivery (reader, on the faulting thread's CPU) run in parallel,
+ * and a torn ks_handler read gets called as a code pointer. Hold for
+ * sigaction-table RMW + snapshot and for queue link mutations.
+ * Leaf lock: no allocation, no scheduler call under it.
+ * [Ticket 8921c68fee]
+ */
+#include <uk/arch/spinlock.h>
+#include <uk/lcpu.h>
+
+extern __spinlock posix_signal_lock;
+
+static inline unsigned long posix_signal_lock_acquire(void)
+{
+	unsigned long flags = uk_lcpu_save_irqf();
+
+	ukarch_spin_lock(&posix_signal_lock);
+	return flags;
+}
+
+static inline void posix_signal_lock_release(unsigned long flags)
+{
+	ukarch_spin_unlock(&posix_signal_lock);
+	uk_lcpu_restore_irqf(flags);
+}
+
 /* Kernel version of `struct sigaction` passed to rt_sigaction(). The order
  * of the elements of this struct is different of the `struct sigaction`
  * passed to the sigaction() glibc wrapper.

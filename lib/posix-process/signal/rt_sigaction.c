@@ -36,12 +36,19 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 	proc = uk_pprocess_current();
 	UK_ASSERT(proc);
 
-	if (oldact)
-		memcpy(oldact, KERN_SIGACTION(proc, signum),
-		       sizeof(struct kern_sigaction));
+	{
+		struct kern_sigaction *ksa;
+		int ignored;
+		unsigned long lflags = posix_signal_lock_acquire();
 
-	if (!act)
-		return 0;
+		ksa = KERN_SIGACTION(proc, signum);
+		if (oldact)
+			memcpy(oldact, ksa, sizeof(struct kern_sigaction));
+
+		if (!act) {
+			posix_signal_lock_release(lflags);
+			return 0;
+		}
 
 	if (act->ks_flags & SA_NOCLDSTOP)
 		uk_pr_warn("ks_flags: SA_NOCLDSTOP not supported, ignoring\n");
@@ -51,14 +58,18 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 
 	/* TODO Don't update sigaction while executing a signal handler */
 
-	memcpy(KERN_SIGACTION(proc, signum), act,
-	       sizeof(struct kern_sigaction));
+		memcpy(ksa, act, sizeof(struct kern_sigaction));
 
-	/* Clear pending signals if the action has been changed to SIG_IGN */
-	if (IS_IGNORED(proc, signum))
-		pprocess_signal_clear_pending(proc, signum);
+		/* Clear pending signals if the action has been
+		 * changed to SIG_IGN */
+		ignored = (ksa->ks_handler == SIG_IGN);
+		posix_signal_lock_release(lflags);
 
-	return 0;
+		if (ignored)
+			pprocess_signal_clear_pending(proc, signum);
+
+		return 0;
+	}
 }
 #else /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,

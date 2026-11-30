@@ -63,6 +63,12 @@ struct posix_process {
 	struct uk_list_head children; /* child processes */
 	struct uk_list_head child_list_entry;
 	struct uk_list_head threads;
+	/* [Ticket 8921c68fee] exited pthreads parked here until process
+	 * release: signal delivery on other CPUs may still be walking
+	 * the live list or hold a tid2pthread() reference.
+	 */
+	struct uk_list_head dead_threads;
+	__spinlock threads_lock; /* guards threads + dead_threads */
 	struct uk_alloc *_a;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
@@ -82,6 +88,32 @@ struct posix_process {
 
 	/* TODO: Mutex */
 };
+
+/* Thread-list lock [Ticket 8921c68fee]: pprocess_release_pthread()
+ * used to unlink and free a pthread while a remote CPU was mid-iteration
+ * of process->threads (signal delivery walks it on every process-targeted
+ * signal, including kernel-generated SIGSEGV/SIGFPE), and the freed
+ * object was immediately recycled. All list mutations and signal-path
+ * iterations hold this lock; order: threads_lock -> posix_signal_lock.
+ */
+#include <uk/arch/spinlock.h>
+#include <uk/lcpu.h>
+
+static inline unsigned long uk_pprocess_threads_lock(
+			struct posix_process *pprocess)
+{
+	unsigned long flags = uk_lcpu_save_irqf();
+
+	ukarch_spin_lock(&pprocess->threads_lock);
+	return flags;
+}
+
+static inline void uk_pprocess_threads_unlock(struct posix_process *pprocess,
+					     unsigned long flags)
+{
+	ukarch_spin_unlock(&pprocess->threads_lock);
+	uk_lcpu_restore_irqf(flags);
+}
 
 struct posix_thread {
 	pid_t tid;
