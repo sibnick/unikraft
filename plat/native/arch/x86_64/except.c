@@ -280,12 +280,37 @@ static struct uk_event *trap_event_table[] = {
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_SECURITY),
 };
 
+/*
+ * [Ticket 8921c68fee] Shootdown fence hook.
+ *
+ * A remote CPU running with interrupts masked cannot take the fixed
+ * shootdown IPI, so a TLB invalidation could go unacknowledged for as
+ * long as that CPU stays inside a long kernel section (this scheduler
+ * is cooperative: no preemption point exists there). The NMI vector
+ * ignores IF, so it reaches every CPU at any instruction boundary;
+ * the paging hook performs the flush at that exact interrupted point
+ * and acknowledges, which bounds the shootdown fence by hardware.
+ */
+__weak void uk_tlbi_nmi_hook(void)
+{
+}
+
 void uk_plat_native_except_err_handler(int trapnr,
 				       struct uk_plat_native_regs *regs,
 				       __u64 error_code)
 {
 	struct uk_plat_native_except_err_ctx ctx;
 	int rc;
+
+	/*
+	 * [Ticket 8921c68fee] The shootdown fence NMI must return
+	 * transparently; do not raise the event, whose unhandled path
+	 * would halt the machine.
+	 */
+	if (trapnr == UK_ARCH_X86_64_TRAPNUM_NMI) {
+		uk_tlbi_nmi_hook();
+		return;
+	}
 
 	ctx = (struct uk_plat_native_except_err_ctx){
 		.regs = regs,
@@ -724,6 +749,19 @@ static inline void apic_send_ipi(__u32 irqno, __u64 dest)
 int uk_plat_native_except_send_ipi(__u64 id, __u32 irq)
 {
 	apic_send_ipi(irq, id);
+	return 0;
+}
+
+/*
+ * [Ticket 8921c68fee] Send a non-maskable interrupt to CPU `id` for
+ * the TLB-shootdown fence. NMI delivery mode is 0b100 in ICR bits
+ * 10:8; NMIs need no EOI and land regardless of the target's IF.
+ */
+int uk_plat_native_except_send_nmi(__u64 id)
+{
+	volatile __u32 *icr_lo = (volatile __u32 *)(apic_base_addr + 0x300);
+
+	*icr_lo = 2U | ((__u32)(id & 0xffU) << 24) | (1U << 10);
 	return 0;
 }
 #endif /* CONFIG_HAVE_SMP */

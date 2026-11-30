@@ -8,6 +8,8 @@
 #include <errno.h>
 
 #include "vmem.h"
+#include <uk/thread.h>
+#include <string.h>
 
 #include <uk/essentials.h>
 #include <uk/arch/limits.h>
@@ -56,6 +58,14 @@ static unsigned long vmem_vas_lock(struct uk_vas *vas)
 
 	flags = uk_lcpu_save_irqf();
 	ukarch_spin_lock(&vas->lock);
+	/* [Ticket 8921c68fee] We may have spun here while another CPU
+	 * held the lock across slow work (demand faults do disk I/O
+	 * under this lock), and meanwhile remote CPUs unmapped ranges
+	 * and recycled frames. Fence before this section touches any
+	 * translation: fault paths below walk user pointers through
+	 * our TLB immediately.
+	 */
+	uk_paging_tlb_self_fence();
 	vas->lock_owner = me;
 	vas->lock_nest = 1;
 	return flags;
