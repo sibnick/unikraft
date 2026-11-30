@@ -1050,12 +1050,6 @@ TOO_BIG:
 		UK_ASSERT(UK_PAL_PAGE_Lx_ALIGNED(
 		    UK_PAL_PT_Lx_PTE_PADDR(pte, lvl), lvl));
 
-		/* Redirecting a live mapping: no CPU may keep a
-		 * translation for the old frame once we write.
-		 */
-		if (UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl))
-			pg_sd_sync_pt(pt);
-
 		rc = uk_pt_pte_write_at(&pt->pt, pt_vaddr, lvl, pte_idx,
 					UK_PAL_VADDR_INV, pte);
 		if (unlikely(rc)) {
@@ -1071,8 +1065,12 @@ TOO_BIG:
 			pt->nr_lx_pages[lvl]++;
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
-		/* Only a mapping that we replaced can be cached in the TLB
-		 * - on any CPU that executes this page table.
+		/* [Ticket 8921c68fee] Shootdown strictly AFTER the
+		 * write: any remote flush triggered by it reloads the
+		 * NEW mapping, so no CPU can keep (or re-cache) a
+		 * translation for the replaced mapping afterwards.
+		 * The old frame is owned by the caller, which frees
+		 * it through the unmap path once this returns.
 		 */
 		if (UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl))
 			uk_paging_tlb_shootdown(pt);
@@ -1798,12 +1796,18 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	unsigned int to_lvl = UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flags);
 	unsigned int plvl, lvl = level;
 
-	/* Tear-down is only safe once no CPU holds the old
-	 * translations: sync BEFORE clearing PTEs, so a stale writer
-	 * can neither hit the frame after free nor miss the new
-	 * mapping after remap. [Ticket 8921c68fee]
+	/* [Ticket 8921c68fee] Do NOT shootdown/sync here: a sync that
+	 * lands BEFORE the PTEs are cleared opens a fatal window - a
+	 * remote CPU acknowledges the epoch, resumes running, and
+	 * lazily re-caches this still-present mapping before the
+	 * clearer reaches this PTE; the epoch gate then sees it acked
+	 * and recycles the frame under its live TLB entry (the boot
+	 * buddy-corruption class: stale write into a reused frame).
+	 * Correct ordering is clear-first: pg_unmap_drain() below
+	 * shoots down only AFTER every PTE of the batch is cleared,
+	 * so no flush-then-reload can ever resurrect a dead mapping,
+	 * and release waits for those post-clear acks.
 	 */
-	pg_sd_sync_pt(pt);
 	__vaddr_t pt_vaddr_cache[UK_PAL_PT_LEVELS];
 	__pte_t pte, new_pte;
 	__sz page_size;
@@ -2104,10 +2108,6 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	unsigned int to_lvl = UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flags);
 	unsigned int lvl = level;
 
-	/* Remote stale entries must be gone before attribute
-	 * changes take effect (GC PROT_NONE traps rely on it).
-	 */
-	pg_sd_sync_pt(pt);
 	__vaddr_t pt_vaddr_cache[UK_PAL_PT_LEVELS];
 	__pte_t pte;
 	__sz page_size;
@@ -2242,7 +2242,14 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 	} while (1);
 
-	if (vaddr == UK_PAL_VADDR_INV && uk_pt_isactive(&pt->pt))
+	/* [Ticket 8921c68fee] Shootdown strictly AFTER the attribute
+	 * writes, never before: the old pre-write sync let a remote CPU
+	 * acknowledge the epoch, resume, and re-cache the OLD-attribute
+	 * entry through the still-unwritten PTE, leaving it writable
+	 * across the PROT_NONE transition the JVM GC traps rely on.
+	 * After the write, any flush reloads the NEW attributes.
+	 */
+	if (uk_pt_isactive(&pt->pt))
 		uk_paging_tlb_shootdown(pt);
 
 	return 0;
