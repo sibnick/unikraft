@@ -27,10 +27,13 @@
  * Setting pthread to NULL signifies that the signal
  * targets the process.
  */
+__spinlock posix_signal_lock = UKARCH_SPINLOCK_INITIALIZER();
+
 static int pprocess_signal_enqueue(struct posix_process *pproc,
 				   struct posix_thread *pthread,
 				   struct uk_signal *sig)
 {
+	unsigned long lflags;
 	int signum;
 
 	UK_ASSERT(sig);
@@ -39,15 +42,21 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 	if (pthread)
 		UK_ASSERT(pthread->process == pproc);
 
-	if (unlikely(pproc->signal->queued_count >= pproc->signal->queued_max))
+	lflags = posix_signal_lock_acquire();
+
+	if (unlikely(pproc->signal->queued_count >= pproc->signal->queued_max)) {
+		posix_signal_lock_release(lflags);
 		return -EAGAIN;
+	}
 
 	signum = sig->siginfo.si_signo;
 
 	if (pthread) {
 		/* Standard signals can be queued once */
-		if (signum < SIGRTMIN && IS_PENDING(pthread->signal->sigqueue, signum))
+		if (signum < SIGRTMIN && IS_PENDING(pthread->signal->sigqueue, signum)) {
+			posix_signal_lock_release(lflags);
 			return 0;
+		}
 
 		uk_pr_debug("Queueing signal %d for tid %d (pid %d)\n",
 			    signum, pthread->tid, pproc->pid);
@@ -57,8 +66,10 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 		SET_PENDING(pproc->signal->sigqueue, signum);
 	} else {
 		/* Standard signals can be queued once */
-		if (signum < SIGRTMIN && IS_PENDING(pproc->signal->sigqueue, signum))
+		if (signum < SIGRTMIN && IS_PENDING(pproc->signal->sigqueue, signum)) {
+			posix_signal_lock_release(lflags);
 			return 0;
+		}
 
 		uk_pr_debug("Queueing signal %d for pid %d\n",
 			    signum, pproc->pid);
@@ -70,6 +81,7 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 
 	pproc->signal->queued_count++;
 
+	posix_signal_lock_release(lflags);
 	return 0;
 }
 
@@ -79,8 +91,11 @@ struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
 {
 	struct uk_signal_queue *sigqueue;
 	struct uk_signal *sig;
+	unsigned long lflags;
 
 	UK_ASSERT(pproc);
+
+	lflags = posix_signal_lock_acquire();
 
 	if (pthread) {
 		UK_ASSERT(pthread->process == pproc);
@@ -92,8 +107,10 @@ struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
 	sig = uk_list_first_entry_or_null(&sigqueue->list_head[signum],
 					  struct uk_signal,
 					  list_head);
-	if (!sig)
+	if (!sig) {
+		posix_signal_lock_release(lflags);
 		return sig;
+	}
 
 	uk_list_del(&sig->list_head);
 
@@ -107,6 +124,7 @@ struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
 
 	pproc->signal->queued_count--;
 
+	posix_signal_lock_release(lflags);
 	return sig;
 }
 
@@ -135,26 +153,33 @@ void pprocess_signal_clear_pending(struct posix_process *proc, int signum)
 {
 	struct posix_thread *thread, *threadn;
 	struct uk_signal *sig;
+	unsigned long lflags;
 
 	if (IS_PENDING(proc->signal->sigqueue, signum)) {
 		while ((sig = pprocess_signal_dequeue(proc, NULL, signum)))
 			uk_signal_free(proc->_a, sig);
 	}
 
+	lflags = uk_pprocess_threads_lock(proc);
 	uk_pprocess_foreach_pthread(proc, thread, threadn) {
 		if (!IS_PENDING(thread->signal->sigqueue, signum))
 			continue;
 		while ((sig = pprocess_signal_dequeue(proc, thread, signum)))
 			uk_signal_free(thread->_a, sig);
 	}
+	uk_pprocess_threads_unlock(proc, lflags);
 }
 
 void pprocess_signal_sigaction_clear(struct kern_sigaction *ks)
 {
+	unsigned long lflags;
+
+	lflags = posix_signal_lock_acquire();
 	ks->ks_handler = SIG_DFL;
 	ks->ks_flags = 0;
 	ks->ks_restorer = NULL;
 	uk_sigemptyset(&ks->ks_mask);
+	posix_signal_lock_release(lflags);
 }
 
 int pprocess_signal_sigaction_new(struct uk_alloc *alloc, struct uk_signal_pdesc *pd)
@@ -266,9 +291,15 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 		return rc;
 
 	/* Wake up any threads that may be paused */
-	uk_pprocess_foreach_pthread(pproc, thread, threadn) {
-		if (thread->state == POSIX_THREAD_BLOCKED_SIGNAL)
-			uk_semaphore_up(&thread->signal->deliver_semaphore);
+	{
+		unsigned long lflags = uk_pprocess_threads_lock(pproc);
+
+		uk_pprocess_foreach_pthread(pproc, thread, threadn) {
+			if (thread->state == POSIX_THREAD_BLOCKED_SIGNAL)
+				uk_semaphore_up(
+					&thread->signal->deliver_semaphore);
+		}
+		uk_pprocess_threads_unlock(pproc, lflags);
 	}
 
 	return 0;

@@ -181,7 +181,13 @@ struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 	tid_thread[tid] = pthread;
 
 	/* Add to parent's list of threads */
-	uk_list_add_tail(&pthread->thread_list_entry, &pprocess->threads);
+	{
+		unsigned long lflags = uk_pprocess_threads_lock(pprocess);
+
+		uk_list_add_tail(&pthread->thread_list_entry,
+				 &pprocess->threads);
+		uk_pprocess_threads_unlock(pprocess, lflags);
+	}
 
 	uk_pr_debug("Process PID %d: New thread TID %d\n",
 		    (int) pprocess->pid, (int) pthread->tid);
@@ -203,24 +209,32 @@ void pprocess_release_pthread(struct posix_thread *pthread)
 	UK_ASSERT(pthread->_a);
 	UK_ASSERT(pthread->process);
 
+	struct posix_process *pprocess = pthread->process;
+	unsigned long lflags;
+
 	uk_pr_debug("pid %d: Release tid %d\n",
 		    pthread->process->pid, pthread->tid);
 
-#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
-	pprocess_signal_tdesc_free(pthread);
-#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
-
 	uk_thread_uktls_var(pthread->thread, pthread_self) = NULL;
 
-	/* remove from process' thread list */
-	uk_list_del_init(&pthread->thread_list_entry);
+	/* Unlink from the process' thread list under the list lock and
+	 * park the pthread (with its signal descriptor) on dead_threads
+	 * instead of freeing it: a remote CPU may be mid-iteration of
+	 * the thread list or hold a stale tid2pthread() pointer. Both
+	 * are reaped in pprocess_release(). [Ticket 8921c68fee]
+	 */
+	{
+		unsigned long lflags = uk_pprocess_threads_lock(pprocess);
+
+		uk_list_del_init(&pthread->thread_list_entry);
+		uk_list_add_tail(&pthread->thread_list_entry,
+				 &pprocess->dead_threads);
+		uk_pprocess_threads_unlock(pprocess, lflags);
+	}
 
 	/* release TID */
 	release_tid(pthread->tid);
 	tid_thread[pthread->tid] = NULL;
-
-	/* release memory */
-	uk_free(pthread->_a, pthread);
 }
 
 int uk_posix_process_create_pthread(struct uk_thread *thread)
@@ -275,6 +289,9 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	}
 	pprocess->_a = a;
 	UK_INIT_LIST_HEAD(&pprocess->threads);
+	UK_INIT_LIST_HEAD(&pprocess->dead_threads);
+	pprocess->threads_lock =
+		(__spinlock)UKARCH_SPINLOCK_INITIALIZER();
 	UK_INIT_LIST_HEAD(&pprocess->children);
 
 	pprocess->state = POSIX_PROCESS_RUNNING;
@@ -512,6 +529,24 @@ void pprocess_release(struct posix_process *pprocess)
 	UK_ASSERT(pprocess);
 	UK_ASSERT(uk_list_empty(&pprocess->threads));
 	UK_ASSERT(uk_list_empty(&pprocess->children));
+
+	/* Reap the pthreads parked on dead_threads (kept alive past
+	 * thread exit so racing signal walks could not hit freed
+	 * memory). [Ticket 8921c68fee]
+	 */
+	{
+		struct posix_thread *pt, *ptn;
+
+		uk_list_for_each_entry_safe(pt, ptn,
+					  &pprocess->dead_threads,
+					  thread_list_entry) {
+			uk_list_del(&pt->thread_list_entry);
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+			pprocess_signal_tdesc_free(pt);
+#endif
+			uk_free(pt->_a, pt);
+		}
+	}
 
 	/* Unlink this process from its parent */
 	if (pprocess->parent)
