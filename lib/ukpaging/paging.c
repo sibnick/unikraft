@@ -168,14 +168,27 @@ static __u64 *pg_sd_my_slot(void)
 static int pg_sd_ipi_rx(void *args __maybe_unused)
 {
 	__u64 *acked;
+	__u64 g;
 
 	pg_sd_ipi_rxcnt++;
-	uk_pal_tlb_flush();
-	uk_arch_rmb();
 
+	/* [Ticket 8921c68fee] Sample the generation BEFORE the flush and
+	 * ack exactly that value. Reading pg_sd_gen after the flush would
+	 * over-ack: a concurrent shootdown on another CPU can bump the
+	 * generation (its PTE clear is already visible or about to be)
+	 * between our flush and our read. Acking that newer generation
+	 * with no flush covering its PTE clear satisfies the epoch gate
+	 * (min_ack >= g) and recycles the frame while this CPU still
+	 * holds - and reloads - stale leaf entries, writing through
+	 * them into a frame the buddy already relinked onto its free
+	 * list. That is the boot-time heap-arena corruption class.
+	 */
 	acked = pg_sd_my_slot();
+	g = pg_sd_gen; /* volatile read: value before flush */
+	uk_pal_tlb_flush();
+	uk_arch_wmb();
 	if (acked)
-		*acked = pg_sd_gen; /* volatile read */
+		*acked = g;
 
 	return 0;
 }
