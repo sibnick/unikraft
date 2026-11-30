@@ -26,6 +26,8 @@ struct schedcoop {
 	 * into the affinity layer. Lock order: the affinity migration
 	 * lock nests outside `qlock`, never the other way round.
 	 */
+	struct uk_thread *last_evicted; /* ctx commit pending, see
+					 * uk_thread::ctx_dirty */
 	__spinlock qlock;
 	struct uk_thread_list run_queue;
 	struct uk_thread_list sleep_queue;

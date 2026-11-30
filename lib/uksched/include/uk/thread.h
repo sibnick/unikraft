@@ -115,6 +115,19 @@ struct uk_thread {
 	uint8_t posix_only;
 #define UK_THREAD_POSIX_NONE 0
 #define UK_THREAD_POSIX_LIVE 1
+
+	/** Work-stealing hand-off guard. Set (owner CPU, under its queue
+	 * lock) whenever the thread leaves the CPU - eviction in
+	 * `schedule()` or entry to the sleep path - while its registers
+	 * may still be live on that CPU; cleared on the same CPU once
+	 * the context switch has provably committed its context. A
+	 * thread with this marker set must never be picked by a foreign
+	 * CPU: its saved context is a snapshot taken after the marker,
+	 * so resuming it elsewhere runs a stale (or duplicated)
+	 * execution state. [Ticket 8921c68fee]
+	 */
+	uint8_t ctx_dirty;
+	uint8_t started;	/* DBG: has run at least once */
 	uint8_t _aff_pad[4];
 
 	struct {
