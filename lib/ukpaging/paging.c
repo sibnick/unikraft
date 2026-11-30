@@ -1522,7 +1522,7 @@ static __attribute__((noinline)) void pg_sd_sync_timeout(__u64 g)
 	}
 }
 
-static void pg_sd_sync(__u64 g)
+static void __maybe_unused pg_sd_sync(__u64 g)
 {
 	unsigned long spins;
 	unsigned int ti;
@@ -1556,9 +1556,12 @@ static void pg_sd_sync(__u64 g)
 }
 
 /* Invalidate the whole active table and wait for every CPU to pass
- * the new epoch. Call before mutating PTEs that are already present.
+ * the new epoch. Currently unused: every caller that once pre-synced
+ * (unmap, remap, set_attr) proved that syncing BEFORE the PTE write
+ * opens the reload window - kept for future callers that need a
+ * strict barrier with no subsequent write to race against.
  */
-static void pg_sd_sync_pt(struct uk_pagetable *pt)
+static void __maybe_unused pg_sd_sync_pt(struct uk_pagetable *pt)
 {
 #if CONFIG_HAVE_SMP
 	pg_sd_sync(uk_paging_tlb_shootdown(pt));
