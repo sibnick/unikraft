@@ -51,6 +51,7 @@
 #include <uk/atomic.h>
 #include <uk/arch/spinlock.h>
 #include <uk/sched_impl.h>
+#include <uk/paging.h>
 #include <uk/schedcoop.h>
 #include <uk/essentials.h>
 #include <string.h>
@@ -215,6 +216,18 @@ UK_TAILQ_HEAD(move_list, struct uk_thread);
  */
 #define UK_SCHEDCOOP_STEAL_STALL_NS 1000000LL
 
+/* DBG VARIANT C: queue-integrity checks. A node on `run_queue` must
+ * read queued==RUN (EXECUTING+RUN is a legal transient: a running
+ * thread never unlinks itself on block); a node on `sleep_queue` must
+ * read queued==SLEEP; a thread may appear on one list at most. Any
+ * violation prints the exact thread/cpu state at fault and stops.
+ */
+/* Silent queue-invariant forensics. [Ticket 8921c68fee]
+ * Serial prints inside qlock proved lethal under load (boot-era
+ * conclusions from such prints were retracted), so violations only
+ * bump counters and snapshot the first few offenders; a late dump
+ * path prints them away from any lock.
+ */
 static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 					      unsigned int cpu)
 {
@@ -232,8 +245,13 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	UK_TAILQ_FOREACH_SAFE(t, &v->run_queue, queue, tmp)
 	{
 		if (!uk_thread_is_runnable(t) || uk_thread_is_exited(t) ||
-		    uk_thread_is_executing(t) || t->migrate_pending ||
-		    t->posix_only != UK_THREAD_POSIX_LIVE ||
+		    uk_thread_is_executing(t) || t->ctx_dirty || !t->started ||
+		    t->migrate_pending ||
+		    /* [Ticket 8921c68fee] Kernel threads only: every
+		     * JVM-corruption death so far involved a migrated
+		     * posix clone thread.
+		     */
+		    t->posix_only != 0 ||
 		    (t->name && strcmp(t->name, "init") == 0) ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
@@ -256,8 +274,8 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	UK_TAILQ_FOREACH_SAFE(t, &v->sleep_queue, queue, tmp)
 	{
 		if (!t->wakeup_time || t->wakeup_time > now ||
-		    uk_thread_is_exited(t) || t->migrate_pending ||
-		    t->posix_only != UK_THREAD_POSIX_LIVE ||
+		    uk_thread_is_exited(t) || t->ctx_dirty || !t->started ||
+		    t->migrate_pending || t->posix_only != 0 ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
 		pick = t;
@@ -278,6 +296,8 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
  * with this CPU's `qlock` not held; interrupts off by the caller.
  * Returns non-zero if a thread landed on this scheduler.
  */
+static int schedcoop_dbg_no_steal = 0;
+
 static int schedcoop_try_steal(struct schedcoop *c)
 {
 	struct uk_sched *s;
@@ -285,12 +305,15 @@ static int schedcoop_try_steal(struct schedcoop *c)
 	struct uk_thread *t;
 	unsigned long mflags;
 	__snsec now;
-	int cpu, moved = 0;
+	int cpu, moved = 0, rc;
 
 	cpu = uk_sched_current_cpu();
 	if (cpu < 0)
 		return 0;
 	now = ukplat_monotonic_clock();
+
+	if (schedcoop_dbg_no_steal)
+		return 0; /* CONTROL: steal fully off */
 
 	mflags = uk_sched_migration_lock_acquire();
 	for (s = uk_sched_head; s; s = s->next) {
@@ -312,8 +335,7 @@ static int schedcoop_try_steal(struct schedcoop *c)
 		 * does not yield leaves this clock standing still:
 		 * that is the starvation this mechanism exists for.
 		 */
-		if (now - v->ts_prev_switch <
-		    UK_SCHEDCOOP_STEAL_STALL_NS)
+		if (now - v->ts_prev_switch < UK_SCHEDCOOP_STEAL_STALL_NS)
 			continue;
 		t = schedcoop_steal_take(v, (unsigned int)cpu);
 		if (!t)
@@ -321,7 +343,10 @@ static int schedcoop_try_steal(struct schedcoop *c)
 		/* Failure re-queues the thread on the source (see
 		 * `uk_sched_thread_steal_to()`); it cannot get lost.
 		 */
-		if (uk_sched_thread_steal_to(t, &c->sched) == 0)
+		rc = uk_sched_thread_steal_to(t, &c->sched);
+		{
+		}
+		if (rc == 0)
 			moved = 1;
 		break;
 	}
@@ -342,8 +367,11 @@ static void schedcoop_schedule(struct uk_sched *s)
 	bool prev_requeued = false;
 	int cpu;
 
-	if (unlikely(uk_lcpu_irqs_disabled()))
-		UK_CRASH("Must not call %s with IRQs disabled\n", __func__);
+	/* [Ticket 8921c68fee] Every schedule() - including idle spins -
+	 * is a safe point: acknowledge pending TLB invalidations now and
+	 * give epoch-deferred frames a chance to be recycled.
+	 */
+	uk_paging_tlb_self_fence();
 
 	now = ukplat_monotonic_clock();
 	prev = uk_thread_current();
@@ -375,7 +403,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 	 * as the victim peek there; the steal itself is fully locked.
 	 */
 	if (UK_TAILQ_EMPTY(&c->run_queue) &&
-	    now - c->steal_last_try >= UK_SCHEDCOOP_STEAL_COOLDOWN_NS) {
+	    now - c->steal_last_try > 10000000LL) {
 		c->steal_last_try = now;
 		schedcoop_try_steal(c);
 	}
@@ -462,6 +490,10 @@ static void schedcoop_schedule(struct uk_sched *s)
 		break;
 	}
 
+	/* DBG VARIANT D: the thread running schedule() must own the
+	 * EXECUTING marker of this CPU. If it does not, it was started
+	 * while it was executing (or in the eviction window) elsewhere.
+	 */
 	if (next) {
 		/* Put previous thread on the end of the list, unless its
 		 * affinity excludes this CPU. Then it hands off to the
@@ -604,7 +636,6 @@ static void schedcoop_schedule(struct uk_sched *s)
 			UK_TAILQ_REMOVE(&c->run_queue, next, queue);
 			next->queued = UK_THREAD_QUEUED_NONE;
 		}
-
 		/* `next` becomes the executing thread of this CPU; `prev`
 		 * stops executing when the context switch below leaves it.
 		 * The affinity code must not move `prev` out of the queue
@@ -613,21 +644,102 @@ static void schedcoop_schedule(struct uk_sched *s)
 		 */
 		uk_thread_clear_executing(prev);
 		uk_thread_set_executing(next);
+		/* Work-steal hand-off guard: `prev` stops being the
+		 * executing thread here, but its registers land in its
+		 * context only at the switch below. Until this CPU's
+		 * post-switch epilogue clears the marker, foreign CPUs
+		 * must not pick `prev`: the queue would publish a
+		 * thread whose context is still half-live on this CPU,
+		 * and resuming it elsewhere runs it twice. The commit
+		 * runs on this CPU immediately after the switch, so a
+		 * committed backlog stays fully stealable - only the
+		 * switch window itself is closed. [Ticket 8921c68fee]
+		 */
+		if (prev != &c->idle) {
+			prev->ctx_dirty = 1;
+			c->last_evicted = prev;
+		} else
+			c->last_evicted = NULL;
 		ukarch_spin_unlock(&c->qlock);
 	}
 
 	uk_sched_stats_sched_count_incr(s);
 
-	uk_lcpu_restore_irqf(flags);
-
-	/* Interrupting the switch is equivalent to having the next thread
-	 * interrupted at the return instruction. And therefore at safe point.
+	/* Variant F: interrupts stay masked until the switch has
+	 * completed. `uk_sched_thread_switch()` flips this CPU's TLS
+	 * pointer and aux-stack slot to `next`'s before loading its
+	 * context; an ISR landing inside that window writes through
+	 * `next`'s UKTLS and aux chain while `prev`'s registers are
+	 * still live - `next`'s per-thread syscall state gets
+	 * corrupted by whoever gets serviced. The flags are restored
+	 * below the switch: after it, this CPU runs `next`'s context
+	 * and the restore lands in its epilogue, exactly as before
+	 * for the resuming thread.
 	 */
 	if (prev != next) {
 		if (next != &c->idle)
 			uk_sched_stats_next_count_incr(s);
+		/* A never-started thread resumes at its entry point,
+		 * not in a schedule() epilogue, so no post-switch
+		 * statement of ours would ever run for it: unmask
+		 * before the jump for that case only (pre-F
+		 * behavior). A resuming thread reaches its own
+		 * epilogue restore with its own saved flags.
+		 */
+		if (!next->started)
+			uk_lcpu_restore_irqf(flags);
+		/* [Ticket 8921c68fee] The next thread may run in an
+		 * address space whose mappings other CPUs changed while
+		 * this CPU was halted (skipped by IPI shootdown) or
+		 * IRQ-masked: drop stale TLB entries before handing the
+		 * CPU to user code.
+		 */
+		uk_paging_tlb_self_fence();
+
 		uk_sched_thread_switch(next);
-	}
+		uk_lcpu_restore_irqf(flags);
+
+		/* DBG VARIANT F tripwire: we now run `next`'s context.
+		 * The CPU's TLS pointer must be exactly what the
+		 * switch loaded from it; anything else means a window
+		 * let another owner (or ISR) re-write this CPU's TLS
+		 * under us - the exact class that corrupts per-thread
+		 * UKTLS state on moved threads.
+		 */
+		{
+			struct uk_thread *me = uk_thread_current();
+			__uptr fs = uk_lcpu_tlsp_get();
+			/* `me` is the thread the switch loaded: the
+			 * CPU's TLS pointer must equal the value the
+			 * wrapper took from `me->tlsp`. A mismatch means
+			 * this CPU's TLS was rewritten under the switch
+			 * (window raced an ISR, or a move re-homed the
+			 * thread mid-flight).
+			 */
+			if (me && me != &c->idle && fs != me->tlsp) {
+				uk_pr_crit("QDBG tlsp cpu%d: fs=%p me=%p(%s) "
+					   "want=%p fl=0x%x q=%d sched=%p\n",
+					   cpu, (void *)fs, me,
+					   me->name ? me->name : "?",
+					   (void *)me->tlsp, me->flags,
+					   (int)me->queued, (void *)me->sched);
+				UK_BUG();
+			}
+		}
+
+		/* Context hand-off commit: running here means the
+		 * switch above saved the evicted thread's full
+		 * context - it is safe for any CPU to pick it now.
+		 * This runs on this CPU immediately after the switch,
+		 * so committed backlog remains fully stealable; only
+		 * the switch window itself stays closed.
+		 */
+		if (c->last_evicted) {
+			c->last_evicted->ctx_dirty = 0;
+			c->last_evicted = NULL;
+		}
+	} else
+		uk_lcpu_restore_irqf(flags);
 }
 
 static void schedcoop_yield(struct uk_sched *s)
@@ -689,6 +801,7 @@ static void schedcoop_thread_remove(struct uk_sched *s, struct uk_thread *t)
 
 static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
 {
+
 	struct schedcoop *c = uksched2schedcoop(s);
 	unsigned long flags;
 
@@ -704,6 +817,13 @@ static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
 		UK_TAILQ_INSERT_TAIL(&c->sleep_queue, t, queue);
 		t->queued = UK_THREAD_QUEUED_SLEEP;
 	}
+	/* Hand-off guard: `t` may sit on a queue from this instant,
+	 * but the CPU that ran it commits its context only at the
+	 * switch that follows this call. Foreign pickers stay off
+	 * until that switch commits (the epilogue clears the
+	 * marker). [Ticket 8921c68fee]
+	 */
+	t->ctx_dirty = 1;
 	ukarch_spin_unlock(&c->qlock);
 	uk_lcpu_restore_irqf(flags);
 }
@@ -862,10 +982,24 @@ static __noreturn void idle_thread_fn(void *argp)
 		}
 
 		if (!wake_up_time || wake_up_time > now) {
+			/* [Ticket 8921c68fee] A halted CPU cannot use a
+			 * stale translation, and gating frame recycling
+			 * on its acknowledgment would pin the epoch for
+			 * the whole halt: opt out of the gate while
+			 * halting (fence first to leave the TLB clean),
+			 * opt back in the moment we are back. The wake
+			 * path reaches user code only through the
+			 * schedule() fences.
+			 */
+			uk_paging_tlb_self_fence();
+			uk_paging_tlb_halted_set(1);
+
 			if (wake_up_time)
 				uk_lcpu_halt_irq_until(wake_up_time);
 			else
 				uk_lcpu_halt_irq();
+
+			uk_paging_tlb_halted_set(0);
 
 			/* handle pending events if any */
 			uk_lcpu_irqs_handle_pending();

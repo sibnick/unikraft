@@ -60,6 +60,9 @@ static int setaffinity_apply(pid_t pid, const struct uk_cpumask *m)
 		if (!pproc || pproc->state != POSIX_PROCESS_RUNNING)
 			return -ESRCH;
 
+		{
+		unsigned long tlflags = uk_pprocess_threads_lock(pproc);
+
 		uk_pprocess_foreach_pthread(pproc, iter, tmp)
 		{
 			if (iter->state == POSIX_THREAD_EXITED ||
@@ -73,6 +76,8 @@ static int setaffinity_apply(pid_t pid, const struct uk_cpumask *m)
 			if (unlikely(rc) && !ret)
 				ret = rc;
 		}
+		uk_pprocess_threads_unlock(pproc, tlflags);
+	}
 
 		return found ? ret : -ESRCH;
 	}

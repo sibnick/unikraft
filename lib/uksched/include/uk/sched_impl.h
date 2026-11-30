@@ -109,6 +109,8 @@ static inline void uk_sched_thread_switch(struct uk_thread *next)
 
 	uk_pcpuvar_current_set(__uk_sched_thread_current, next);
 
+	prev->started = 1;
+
 	prev->tlsp = uk_lcpu_tlsp_get();
 
 	/* Load next TLS and extended registers before context switch.
