@@ -38,21 +38,21 @@ extern "C" {
 #endif
 
 /* Page attributes */
-#define UK_PAGING_PAGE_ATTR_PROT_NONE	UK_PAL_PAGE_ATTR_PROT_NONE
-#define UK_PAGING_PAGE_ATTR_PROT_READ	UK_PAL_PAGE_ATTR_PROT_READ
-#define UK_PAGING_PAGE_ATTR_PROT_WRITE	UK_PAL_PAGE_ATTR_PROT_WRITE
-#define UK_PAGING_PAGE_ATTR_PROT_EXEC	UK_PAL_PAGE_ATTR_PROT_EXEC
+#define UK_PAGING_PAGE_ATTR_PROT_NONE UK_PAL_PAGE_ATTR_PROT_NONE
+#define UK_PAGING_PAGE_ATTR_PROT_READ UK_PAL_PAGE_ATTR_PROT_READ
+#define UK_PAGING_PAGE_ATTR_PROT_WRITE UK_PAL_PAGE_ATTR_PROT_WRITE
+#define UK_PAGING_PAGE_ATTR_PROT_EXEC UK_PAL_PAGE_ATTR_PROT_EXEC
 
-#define UK_PAGING_PAGE_ATTR_PROT_RW			    \
+#define UK_PAGING_PAGE_ATTR_PROT_RW                                            \
 	(UK_PAGING_PAGE_ATTR_PROT_READ | UK_PAGING_PAGE_ATTR_PROT_WRITE)
-#define UK_PAGING_PAGE_ATTR_PROT_RWX			    \
+#define UK_PAGING_PAGE_ATTR_PROT_RWX                                           \
 	(UK_PAGING_PAGE_ATTR_PROT_RW | UK_PAGING_PAGE_ATTR_PROT_EXEC)
 
 /**
  * UK_PAGING_PT_LEVELS definition
  * Number of page table levels (e.g., 4 for 4-level page tables). Must be > 0.
  */
-#define UK_PAGING_PT_LEVELS		UK_PAL_PT_LEVELS
+#define UK_PAGING_PT_LEVELS UK_PAL_PT_LEVELS
 
 /**
  * UK_PAGING_PAGE_Lx_SHIFT(lvl)
@@ -65,7 +65,7 @@ extern "C" {
  *    appropriate order even if the architecture does not support configuring
  *    a page at this level
  */
-#define UK_PAGING_PAGE_Lx_SHIFT		UK_PAL_PAGE_Lx_SHIFT
+#define UK_PAGING_PAGE_Lx_SHIFT UK_PAL_PAGE_Lx_SHIFT
 
 /**
  * UK_PAGING_PAGE_SHIFT_Lx(shift)
@@ -77,7 +77,7 @@ extern "C" {
  * @return the page table level [0..UK_PAGING_PT_LEVELS - 1] corresponding
  *	to the given page size order
  */
-#define UK_PAGING_PAGE_SHIFT_Lx		UK_PAL_PAGE_SHIFT_Lx
+#define UK_PAGING_PAGE_SHIFT_Lx UK_PAL_PAGE_SHIFT_Lx
 
 /**
  * UK_PAGING_PAGE_Lx_SIZE(lvl)
@@ -88,7 +88,7 @@ extern "C" {
  *    appropriate size even if the architecture does not support configuring
  *    a page at this level
  */
-#define UK_PAGING_PAGE_Lx_SIZE		UK_PAL_PAGE_Lx_SIZE
+#define UK_PAGING_PAGE_Lx_SIZE UK_PAL_PAGE_Lx_SIZE
 
 /**
  * UK_PAGING_PAGE_Lx_MASK(lvl)
@@ -99,7 +99,7 @@ extern "C" {
  *    any bits within the page size. Must return the appropriate mask even if
  *    the architecture does not support configuring a page at this level
  */
-#define UK_PAGING_PAGE_Lx_MASK(lvl)	UK_PAL_PAGE_Lx_MASK(lvl)
+#define UK_PAGING_PAGE_Lx_MASK(lvl) UK_PAL_PAGE_Lx_MASK(lvl)
 
 /**
  * UK_PAGING_PAGE_Lx_ALIGN_UP(val, lvl)
@@ -109,8 +109,7 @@ extern "C" {
  *
  * @return the value aligned up to the next page at the given level
  */
-#define UK_PAGING_PAGE_Lx_ALIGN_UP(val, lvl)		    \
-	UK_PAL_PAGE_Lx_ALIGN_UP(val, lvl)
+#define UK_PAGING_PAGE_Lx_ALIGN_UP(val, lvl) UK_PAL_PAGE_Lx_ALIGN_UP(val, lvl)
 
 /**
  * UK_PAGING_PAGE_Lx_ALIGN_DOWN(val, lvl)
@@ -120,7 +119,7 @@ extern "C" {
  *
  * @return the value aligned down to the current page at the given level
  */
-#define UK_PAGING_PAGE_Lx_ALIGN_DOWN(val, lvl)		    \
+#define UK_PAGING_PAGE_Lx_ALIGN_DOWN(val, lvl)                                 \
 	UK_PAL_PAGE_Lx_ALIGN_DOWN(val, lvl)
 
 /**
@@ -132,8 +131,7 @@ extern "C" {
  * @return a non-zero value if the passed value is aligned to the page size at
  *    the given level, 0 otherwise
  */
-#define UK_PAGING_PAGE_Lx_ALIGNED(val, lvl)		    \
-	UK_PAL_PAGE_Lx_ALIGNED(val, lvl)
+#define UK_PAGING_PAGE_Lx_ALIGNED(val, lvl) UK_PAL_PAGE_Lx_ALIGNED(val, lvl)
 
 /** UK_PAGING_PAGE_COUNT(len) macro
  *
@@ -144,45 +142,35 @@ extern "C" {
  *
  * @return number of pages required to map an area of a given length
  */
-#define UK_PAGING_PAGE_COUNT(len)				    \
-	DIV_ROUND_UP((len), UK_PAL_PAGE_SIZE)
+#define UK_PAGING_PAGE_COUNT(len) DIV_ROUND_UP((len), UK_PAL_PAGE_SIZE)
 
 /* Some helper macros for the smallest page size */
-#define UK_PAGING_PAGE_LEVEL			UK_PAL_PAGE_LEVEL
-#define UK_PAGING_PAGE_SHIFT			UK_PAL_PAGE_SHIFT
-#define UK_PAGING_PAGE_SIZE			UK_PAL_PAGE_SIZE
-#define UK_PAGING_PAGE_MASK			UK_PAL_PAGE_MASK
+#define UK_PAGING_PAGE_LEVEL UK_PAL_PAGE_LEVEL
+#define UK_PAGING_PAGE_SHIFT UK_PAL_PAGE_SHIFT
+#define UK_PAGING_PAGE_SIZE UK_PAL_PAGE_SIZE
+#define UK_PAGING_PAGE_MASK UK_PAL_PAGE_MASK
 
-#define UK_PAGING_PAGE_ALIGN_UP(val)		\
-	UK_PAL_PAGE_ALIGN_UP(val)
-#define UK_PAGING_PAGE_ALIGN_DOWN(val)		\
-	UK_PAL_PAGE_ALIGN_DOWN(val)
-#define UK_PAGING_PAGE_ALIGNED(val)		\
-	UK_PAL_PAGE_ALIGNED(val)
+#define UK_PAGING_PAGE_ALIGN_UP(val) UK_PAL_PAGE_ALIGN_UP(val)
+#define UK_PAGING_PAGE_ALIGN_DOWN(val) UK_PAL_PAGE_ALIGN_DOWN(val)
+#define UK_PAGING_PAGE_ALIGNED(val) UK_PAL_PAGE_ALIGNED(val)
 
-#define UK_PAGING_PAGE_LARGE_LEVEL		UK_PAL_PAGE_LARGE_LEVEL
-#define UK_PAGING_PAGE_LARGE_SHIFT		UK_PAL_PAGE_LARGE_SHIFT
-#define UK_PAGING_PAGE_LARGE_SIZE		UK_PAL_PAGE_LARGE_SIZE
-#define UK_PAGING_PAGE_LARGE_MASK		UK_PAL_PAGE_LARGE_MASK
+#define UK_PAGING_PAGE_LARGE_LEVEL UK_PAL_PAGE_LARGE_LEVEL
+#define UK_PAGING_PAGE_LARGE_SHIFT UK_PAL_PAGE_LARGE_SHIFT
+#define UK_PAGING_PAGE_LARGE_SIZE UK_PAL_PAGE_LARGE_SIZE
+#define UK_PAGING_PAGE_LARGE_MASK UK_PAL_PAGE_LARGE_MASK
 
-#define UK_PAGING_PAGE_LARGE_ALIGN_UP(val)	\
-	UK_PAL_PAGE_LARGE_ALIGN_UP(val)
-#define UK_PAGING_PAGE_LARGE_ALIGN_DOWN(val)	\
-	UK_PAL_PAGE_LARGE_ALIGN_DOWN(val)
-#define UK_PAGING_PAGE_LARGE_ALIGNED(val)	\
-	UK_PAL_PAGE_LARGE_ALIGNED(val)
+#define UK_PAGING_PAGE_LARGE_ALIGN_UP(val) UK_PAL_PAGE_LARGE_ALIGN_UP(val)
+#define UK_PAGING_PAGE_LARGE_ALIGN_DOWN(val) UK_PAL_PAGE_LARGE_ALIGN_DOWN(val)
+#define UK_PAGING_PAGE_LARGE_ALIGNED(val) UK_PAL_PAGE_LARGE_ALIGNED(val)
 
-#define UK_PAGING_PAGE_HUGE_LEVEL		UK_PAL_PAGE_HUGE_LEVEL
-#define UK_PAGING_PAGE_HUGE_SHIFT		UK_PAL_PAGE_HUGE_SHIFT
-#define UK_PAGING_PAGE_HUGE_SIZE		UK_PAL_PAGE_HUGE_SIZE
-#define UK_PAGING_PAGE_HUGE_MASK		UK_PAL_PAGE_HUGE_MASK
+#define UK_PAGING_PAGE_HUGE_LEVEL UK_PAL_PAGE_HUGE_LEVEL
+#define UK_PAGING_PAGE_HUGE_SHIFT UK_PAL_PAGE_HUGE_SHIFT
+#define UK_PAGING_PAGE_HUGE_SIZE UK_PAL_PAGE_HUGE_SIZE
+#define UK_PAGING_PAGE_HUGE_MASK UK_PAL_PAGE_HUGE_MASK
 
-#define UK_PAGING_PAGE_HUGE_ALIGN_UP(val)	\
-	UK_PAL_PAGE_HUGE_ALIGN_UP(val)
-#define UK_PAGING_PAGE_HUGE_ALIGN_DOWN(val)	\
-	UK_PAL_PAGE_HUGE_ALIGN_DOWN(val)
-#define UK_PAGING_PAGE_HUGE_ALIGNED(val)	\
-	UK_PAL_PAGE_HUGE_ALIGNED(val)
+#define UK_PAGING_PAGE_HUGE_ALIGN_UP(val) UK_PAL_PAGE_HUGE_ALIGN_UP(val)
+#define UK_PAGING_PAGE_HUGE_ALIGN_DOWN(val) UK_PAL_PAGE_HUGE_ALIGN_DOWN(val)
+#define UK_PAGING_PAGE_HUGE_ALIGNED(val) UK_PAL_PAGE_HUGE_ALIGNED(val)
 
 #if !__ASSEMBLY__
 
@@ -194,12 +182,12 @@ extern "C" {
  * Note: The value must be aligned to the largest supported page size!
  */
 
-#define UK_PAGING_VADDR_INV			UK_PAL_VADDR_INV
-#define UK_PAGING_PADDR_INV			UK_PAL_PADDR_INV
+#define UK_PAGING_VADDR_INV UK_PAL_VADDR_INV
+#define UK_PAGING_PADDR_INV UK_PAL_PADDR_INV
 
 /* Just an alias to express an arbitrary virtual / physical address */
-#define UK_PAGING_VADDR_ANY			UK_PAGING_VADDR_INV
-#define UK_PAGING_PADDR_ANY			UK_PAGING_PADDR_INV
+#define UK_PAGING_VADDR_ANY UK_PAGING_VADDR_INV
+#define UK_PAGING_PADDR_ANY UK_PAGING_PADDR_INV
 
 /**
  * UK_PAGING_PT_Lx_IDX(vaddr, lvl)
@@ -210,8 +198,7 @@ extern "C" {
  * @return the index of the page table entry (starting from 0) in the page
  *    table at the given level that is used to translate the virtual address
  */
-#define UK_PAGING_PT_Lx_IDX(vaddr, lvl)		    \
-	UK_PAL_PT_Lx_IDX(vaddr, lvl)
+#define UK_PAGING_PT_Lx_IDX(vaddr, lvl) UK_PAL_PT_Lx_IDX(vaddr, lvl)
 
 /**
  * UK_PAGING_PT_Lx_PTES(lvl) macro
@@ -222,8 +209,7 @@ extern "C" {
  *
  * @return the number of page table entries per page table at the given level
  */
-#define UK_PAGING_PT_Lx_PTES(lvl)			    \
-	UK_PAL_PT_Lx_PTES(lvl)
+#define UK_PAGING_PT_Lx_PTES(lvl) UK_PAL_PT_Lx_PTES(lvl)
 
 /**
  * UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl)
@@ -235,8 +221,7 @@ extern "C" {
  *    would use it for address translation. The function must return 0 for
  *    UK_PAGING_PT_Lx_PTE_INVALID(lvl).
  */
-#define UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl)		    \
-	UK_PAL_PT_Lx_PTE_PRESENT(pte, lvl)
+#define UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl) UK_PAL_PT_Lx_PTE_PRESENT(pte, lvl)
 
 /**
  * UK_PAGING_PT_Lx_PTE_CLEAR_PRESENT(pte, lvl)
@@ -248,7 +233,7 @@ extern "C" {
  *    PTE for address translation. Any bits ignored by the HW in this invalid
  *    state should remain untouched.
  */
-#define UK_PAGING_PT_Lx_PTE_CLEAR_PRESENT(pte, lvl)		\
+#define UK_PAGING_PT_Lx_PTE_CLEAR_PRESENT(pte, lvl)                            \
 	UK_PAL_PT_Lx_PTE_CLEAR_PRESENT(pte, lvl)
 
 /**
@@ -260,8 +245,7 @@ extern "C" {
  *    given level where the HW will not use the page table entry to translate
  *    a virtual address.
  */
-#define UK_PAGING_PT_Lx_PTE_INVALID(lvl)				\
-		UK_PAL_PT_Lx_PTE_INVALID(lvl)
+#define UK_PAGING_PT_Lx_PTE_INVALID(lvl) UK_PAL_PT_Lx_PTE_INVALID(lvl)
 
 /**
  * UK_PAGING_PT_Lx_PTE_PADDR(pte, lvl)
@@ -271,8 +255,7 @@ extern "C" {
  *
  * @return the physical address to which the given page table entry points
  */
-#define UK_PAGING_PT_Lx_PTE_PADDR(pte, lvl)		\
-	UK_PAL_PT_Lx_PTE_PADDR(pte, lvl)
+#define UK_PAGING_PT_Lx_PTE_PADDR(pte, lvl) UK_PAL_PT_Lx_PTE_PADDR(pte, lvl)
 
 /**
  * UK_PAGING_PT_Lx_PTE_SET_PADDR(pte, lvl, paddr)
@@ -283,7 +266,7 @@ extern "C" {
  *
  * @return the PTE with the updated physical address
  */
-#define UK_PAGING_PT_Lx_PTE_SET_PADDR(pte, lvl, paddr)		    \
+#define UK_PAGING_PT_Lx_PTE_SET_PADDR(pte, lvl, paddr)                         \
 	UK_PAL_PT_Lx_PTE_SET_PADDR(pte, lvl, paddr)
 
 /**
@@ -295,8 +278,7 @@ extern "C" {
  *    the given level, 0 otherwise. For example, x86 can map pages at levels
  *    0 (small = 4 KiB), 1 (large = 2 MiB), and 2 (huge = 1 GiB)
  */
-#define UK_PAGING_PAGE_Lx_HAS(lvl)		\
-	UK_PAL_PAGE_Lx_HAS(lvl)
+#define UK_PAGING_PAGE_Lx_HAS(lvl) UK_PAL_PAGE_Lx_HAS(lvl)
 
 /**
  * UK_PAGING_PAGE_Lx_IS(pte, lvl)
@@ -308,8 +290,7 @@ extern "C" {
  *    0 otherwise. The return value is undefined if
  *    !UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl)
  */
-#define UK_PAGING_PAGE_Lx_IS(pte, lvl)		    \
-	UK_PAL_PAGE_Lx_IS(pte, lvl)
+#define UK_PAGING_PAGE_Lx_IS(pte, lvl) UK_PAL_PAGE_Lx_IS(pte, lvl)
 
 #if CONFIG_LIBUKPAGING
 
@@ -329,26 +310,27 @@ struct uk_pagetable {
 };
 
 /* Page operation flags */
-#define UK_PAGING_PAGE_FLAG_KEEP_PTES	0x01 /* Preserve PTEs on map/unmap */
-#define UK_PAGING_PAGE_FLAG_KEEP_FRAMES	0x02 /* Preserve frames on unmap */
-#define UK_PAGING_PAGE_FLAG_FORCE_SIZE	0x04 /* Force the page size specified
-					      *	with UK_PAGING_PAGE_FLAG_SIZE()
-					      */
-#define UK_PAGING_PAGE_FLAG_SIZE_SHIFT	4
-#define UK_PAGING_PAGE_FLAG_SIZE_BITS	4
-#define UK_PAGING_PAGE_FLAG_SIZE_MASK	\
+#define UK_PAGING_PAGE_FLAG_KEEP_PTES 0x01   /* Preserve PTEs on map/unmap */
+#define UK_PAGING_PAGE_FLAG_KEEP_FRAMES 0x02 /* Preserve frames on unmap */
+#define UK_PAGING_PAGE_FLAG_FORCE_SIZE                                         \
+	0x04 /* Force the page size specified                                  \
+	      *	with UK_PAGING_PAGE_FLAG_SIZE()                                \
+	      */
+#define UK_PAGING_PAGE_FLAG_SIZE_SHIFT 4
+#define UK_PAGING_PAGE_FLAG_SIZE_BITS 4
+#define UK_PAGING_PAGE_FLAG_SIZE_MASK                                          \
 	((1UL << UK_PAGING_PAGE_FLAG_SIZE_BITS) - 1)
 
-#define UK_PAGING_PAGE_FLAG_SIZE(lvl)				\
-	(((lvl) & UK_PAGING_PAGE_FLAG_SIZE_MASK) <<		\
-	 UK_PAGING_PAGE_FLAG_SIZE_SHIFT)
+#define UK_PAGING_PAGE_FLAG_SIZE(lvl)                                          \
+	(((lvl) & UK_PAGING_PAGE_FLAG_SIZE_MASK)                               \
+	 << UK_PAGING_PAGE_FLAG_SIZE_SHIFT)
 
-#define UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flag)			\
-	(((flag) >> UK_PAGING_PAGE_FLAG_SIZE_SHIFT) &		\
+#define UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flag)                                \
+	(((flag) >> UK_PAGING_PAGE_FLAG_SIZE_SHIFT) &                          \
 	 UK_PAGING_PAGE_FLAG_SIZE_MASK)
 
 /* Page table clone flags */
-#define UK_PAGING_PAGE_FLAG_CLONE_NEW	0x01 /* Create an empty page table */
+#define UK_PAGING_PAGE_FLAG_CLONE_NEW 0x01 /* Create an empty page table */
 
 /**
  * UK_PAGING_PT_Lx_PT_PAGES(lvl, pages) macro
@@ -361,7 +343,7 @@ struct uk_pagetable {
  *
  * @return the number of page table pages required
  */
-#define UK_PAGING_PT_Lx_PT_PAGES(lvl, pages)			\
+#define UK_PAGING_PT_Lx_PT_PAGES(lvl, pages)                                   \
 	(DIV_ROUND_UP((pages), UK_PAL_PT_Lx_PTES(lvl)))
 
 /**
@@ -376,83 +358,72 @@ struct uk_pagetable {
  * @return number of page table pages required to map the pages considering
  *    the whole page table hierarchy
  */
-#define _PT_L1_PT_PAGES(pages)						\
-	(UK_PAGING_PT_Lx_PT_PAGES(0, pages))
-#define _PT_L2_PT_PAGES(pages)						\
-	(UK_PAGING_PT_Lx_PT_PAGES(1, pages) +				\
+#define _PT_L1_PT_PAGES(pages) (UK_PAGING_PT_Lx_PT_PAGES(0, pages))
+#define _PT_L2_PT_PAGES(pages)                                                 \
+	(UK_PAGING_PT_Lx_PT_PAGES(1, pages) +                                  \
 	 _PT_L1_PT_PAGES(UK_PAGING_PT_Lx_PT_PAGES(1, pages)))
-#define _PT_L3_PT_PAGES(pages)						\
-	(UK_PAGING_PT_Lx_PT_PAGES(2, pages) +				\
+#define _PT_L3_PT_PAGES(pages)                                                 \
+	(UK_PAGING_PT_Lx_PT_PAGES(2, pages) +                                  \
 	 _PT_L2_PT_PAGES(UK_PAGING_PT_Lx_PT_PAGES(2, pages)))
-#define _PT_L4_PT_PAGES(pages)						\
-	(UK_PAGING_PT_Lx_PT_PAGES(3, pages) +				\
+#define _PT_L4_PT_PAGES(pages)                                                 \
+	(UK_PAGING_PT_Lx_PT_PAGES(3, pages) +                                  \
 	 _PT_L3_PT_PAGES(UK_PAGING_PT_Lx_PT_PAGES(3, pages)))
-#define _PT_L5_PT_PAGES(pages)						\
-	(UK_PAGING_PT_Lx_PT_PAGES(4, pages) +				\
+#define _PT_L5_PT_PAGES(pages)                                                 \
+	(UK_PAGING_PT_Lx_PT_PAGES(4, pages) +                                  \
 	 _PT_L4_PT_PAGES(UK_PAGING_PT_Lx_PT_PAGES(4, pages)))
 
-#define __PT_PAGES(lvls, pages)		_PT_L##lvls##_PT_PAGES(pages)
-#define _PT_PAGES(lvls, pages)		__PT_PAGES(lvls, pages)
-#define UK_PAGING_PT_PAGES(pages)	_PT_PAGES(UK_PAL_PT_LEVELS, pages)
+#define __PT_PAGES(lvls, pages) _PT_L##lvls##_PT_PAGES(pages)
+#define _PT_PAGES(lvls, pages) __PT_PAGES(lvls, pages)
+#define UK_PAGING_PT_PAGES(pages) _PT_PAGES(UK_PAL_PT_LEVELS, pages)
 
-static inline
-int uk_paging_paddr_isvalid(__paddr_t addr)
+static inline int uk_paging_paddr_isvalid(__paddr_t addr)
 {
 	return uk_pal_paddr_isvalid(addr);
 }
 
-static inline
-int uk_paging_paddr_range_isvalid(__paddr_t start, __sz len)
+static inline int uk_paging_paddr_range_isvalid(__paddr_t start, __sz len)
 {
 	return uk_pal_paddr_range_isvalid(start, len);
 }
 
-static inline
-int uk_paging_vaddr_isvalid(__vaddr_t addr)
+static inline int uk_paging_vaddr_isvalid(__vaddr_t addr)
 {
 	return uk_pal_vaddr_isvalid(addr);
 }
 
-static inline
-int uk_paging_vaddr_range_isvalid(__vaddr_t start, __sz len)
+static inline int uk_paging_vaddr_range_isvalid(__vaddr_t start, __sz len)
 {
 	return uk_pal_vaddr_range_isvalid(start, len);
 }
 
-static inline
-int uk_paging_pte_read(__vaddr_t pt_vaddr, unsigned int lvl,
-		       unsigned int idx, __pte_t *pte)
+static inline int uk_paging_pte_read(__vaddr_t pt_vaddr, unsigned int lvl,
+				     unsigned int idx, __pte_t *pte)
 {
 	return uk_pal_pte_read(pt_vaddr, lvl, idx, pte);
 }
 
-static inline int
-uk_paging_pte_write(__vaddr_t pt_vaddr, unsigned int lvl,
-		    unsigned int idx, __pte_t pte)
+static inline int uk_paging_pte_write(__vaddr_t pt_vaddr, unsigned int lvl,
+				      unsigned int idx, __pte_t pte)
 {
 	return uk_pal_pte_write(pt_vaddr, lvl, idx, pte);
 }
 
-static inline
-__paddr_t uk_paging_pt_read_base(void)
+static inline __paddr_t uk_paging_pt_read_base(void)
 {
 	return uk_pal_pt_read_base();
 }
 
-static inline
-int uk_paging_pt_write_base(__paddr_t pt_paddr)
+static inline int uk_paging_pt_write_base(__paddr_t pt_paddr)
 {
 	return uk_pal_pt_write_base(pt_paddr);
 }
 
-static inline
-void uk_paging_tlb_flush_entry(__vaddr_t vaddr)
+static inline void uk_paging_tlb_flush_entry(__vaddr_t vaddr)
 {
 	uk_pal_tlb_flush_entry(vaddr);
 }
 
-static inline
-void uk_paging_tlb_flush(void)
+static inline void uk_paging_tlb_flush(void)
 {
 	uk_pal_tlb_flush();
 }
@@ -618,8 +589,8 @@ typedef int (*uk_paging_page_mapx_func_t)(struct uk_pagetable *pt,
 					  void *ctx);
 
 /* Page mapper function return codes */
-#define UK_PAGING_PAGE_MAPX_ESKIP	1 /* Skip the current PTE */
-#define UK_PAGING_PAGE_MAPX_ETOOBIG	2 /* Retry with smaller page */
+#define UK_PAGING_PAGE_MAPX_ESKIP 1   /* Skip the current PTE */
+#define UK_PAGING_PAGE_MAPX_ETOOBIG 2 /* Retry with smaller page */
 
 struct uk_paging_page_mapx {
 	/** Handler called before updating the PTE in the page table */
@@ -697,7 +668,7 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 			unsigned long attr, unsigned long flags,
 			struct uk_paging_page_mapx *mapx);
 
-#define uk_paging_page_map(pt, va, pa, pages, attr, flags)		\
+#define uk_paging_page_map(pt, va, pa, pages, attr, flags)                     \
 	uk_paging_page_mapx(pt, va, pa, pages, attr, flags, __NULL)
 
 /**
@@ -840,8 +811,7 @@ int uk_paging_init(void);
 
 #else /* !CONFIG_LIBUKPAGING */
 
-static inline
-__paddr_t uk_paging_virt_to_phys(__vaddr_t address)
+static inline __paddr_t uk_paging_virt_to_phys(__vaddr_t address)
 {
 	return (__paddr_t)address;
 }
@@ -852,4 +822,18 @@ __paddr_t uk_paging_virt_to_phys(__vaddr_t address)
 #ifdef __cplusplus
 }
 #endif
+
+/* [Ticket 8921c68fee] If any CPU invalidated mappings in an active
+ * address space since this CPU's last flush, reload this CPU's TLB
+ * now. Call before executing code that may depend on fresh
+ * translations: returning a thread to execution, syscall entry, or
+ * page-table operations. Cheap when up to date; IRQ-mask-safe.
+ */
+#if !__ASSEMBLY__
+void uk_paging_tlb_self_fence(void);
+void uk_paging_sd_stats(__u64 *sent, __u64 *rx, __u64 *err, __u64 *gen,
+			__u64 *acks, unsigned int n);
+void uk_paging_tlb_halted_set(int halted);
+#endif /* !__ASSEMBLY__ */
+
 #endif /* __UK_PAGING_H__ */

@@ -20,6 +20,12 @@ config LIBUKLCPU_WAKEUP_IRQ
 	default 14 if ARCH_X86_64
 	depends on HAVE_SMP
 
+config LIBUKLCPU_SHOOTDOWN_IRQ
+	int "TLB shootdown IRQ#"
+	default 7 if ARCH_ARM_64
+	default 15 if ARCH_X86_64
+	depends on HAVE_SMP
+
 endif
 
 endif

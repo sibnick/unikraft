@@ -186,6 +186,14 @@ static inline int uk_pal_except_send_ipi(__u64 id, __u32 irq)
 {
 	return uk_plat_native_except_send_ipi(id, irq);
 }
+
+/* [Ticket 8921c68fee] NMI for the TLB-shootdown fence. */
+int uk_plat_native_except_send_nmi(__u64 id);
+
+static inline int uk_pal_except_send_nmi(__u64 id)
+{
+	return uk_plat_native_except_send_nmi(id);
+}
 #endif /* CONFIG_HAVE_SMP */
 
 #ifdef __cplusplus

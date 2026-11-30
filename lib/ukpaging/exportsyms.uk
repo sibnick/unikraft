@@ -13,3 +13,6 @@ uk_paging_pt_init
 uk_paging_pt_set_active
 uk_paging_pt_walk
 uk_paging_virt_to_phys
+uk_paging_tlb_self_fence
+uk_paging_tlb_halted_set
+uk_paging_sd_stats
