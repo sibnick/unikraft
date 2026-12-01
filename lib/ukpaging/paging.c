@@ -433,7 +433,12 @@ static inline int pg_pt_alloc(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
 	return 0;
 
 EXIT_FREE:
-	pg_ffree(pt, new_pt_paddr, level);
+	/* The allocation above was always one 4K frame
+	 * (UK_PAL_PAGE_LEVEL): free it as such. Using 'level' here
+	 * released 2^(9*level) frames into the buddy freelist,
+	 * corrupting it.
+	 */
+	pg_ffree(pt, new_pt_paddr, UK_PAL_PAGE_LEVEL);
 	return -ENOMEM;
 }
 
