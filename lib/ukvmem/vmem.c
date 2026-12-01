@@ -22,6 +22,9 @@
 #include <uk/config.h>
 #include <uk/arch/spinlock.h>
 #include <uk/lcpu.h>
+#include <uk/print.h>
+#include <uk/crash.h>
+#include <uk/sched.h>
 
 /*
  * Pointer to currently active virtual address space.
@@ -29,57 +32,92 @@
  */
 static struct uk_vas *vmem_active_vas;
 
-/* Per-VAS critical section: IRQs off + spinlock, so the tree is protected
- * against page-fault handling and concurrent map/unmap from other CPUs.
- * The lock is recursive on the owning CPU: guarded sections allocate VMA
- * structs and call uk_vma_ops callbacks that allocate from the heap, and
- * the heap is demand-paged through the same address space, so such an
- * allocation can fault and re-enter vmem_pagefault() on the same CPU with
- * the lock held. A plain spinlock would self-deadlock there. lock_owner
- * and lock_nest track that nesting: only the outermost lock() takes the
- * spinlock and masks IRQs, only the outermost unlock() releases them.
- * A page fault on another CPU while the owner holds the lock blocks on
- * the spinlock; that is safe because only the owner mutates the tree and
- * it does not release until its outermost section finishes. The guarded
- * sections call only static vmem_vma_* tree helpers, uk_vma_ops callbacks
- * and ukpaging/ukfallocbuddy functions (downward in the lock order);
- * nothing below ukvmem calls back into ukvmem holding a lower-layer lock.
- * [Ticket f05cbd814a]
+/* Per-VAS critical section protected by one spinlock per address
+ * space. IRQs are NOT masked. The cooperative scheduler refuses to
+ * switch threads while the lcpu IRQ counter is raised, so an IRQ mask
+ * around this section would make it non-sleepable - and it sleeps:
+ * guarded sections allocate VMA structs and call uk_vma_ops callbacks
+ * that allocate from the heap, and the heap is demand-paged through
+ * this same VAS, so such an allocation can fault and re-enter
+ * vmem_pagefault() in the same thread, or wait for a page and yield.
+ * The mask also buys no re-entry safety: an exception on the owner's
+ * own thread re-enters through the recursion token regardless of the
+ * mask, and no other thread can run on this CPU while the owner stays
+ * in its section without a scheduler switch. Cross-CPU callers are
+ * serialized by the spinlock. [Ticket f05cbd814a]
+ *
+ * The recursion token is the owning thread (uk_thread_current),
+ * falling back to the physical lcpu before the scheduler owns a
+ * current thread. A per-CPU token is wrong once several threads share
+ * a CPU, which dynamic-glibc guests always do: any second thread on
+ * the owner's CPU passed the old owner check, nested, and could clear
+ * the token while the real holder was still inside its section. The
+ * holder may sleep inside a section and the cooperative scheduler can
+ * migrate it at wake; a thread token survives both. A contended
+ * acquirer in thread context yields first when this CPU holds no IRQ
+ * mask of its own, so a holder runnable here or woken by an IPI can
+ * progress; a masked or thread-less acquirer spins. lock_nest tracks
+ * nesting: only the outermost lock() takes the spinlock, only the
+ * outermost unlock() releases it. The guarded sections call only
+ * static vmem_vma_* tree helpers, uk_vma_ops callbacks and
+ * ukpaging/ukfallocbuddy functions (downward in the lock order);
+ * nothing below ukvmem calls back into ukvmem holding a lower-layer
+ * lock. [Ticket 0b5fc23821]
  */
+static void *vmem_lock_token(void)
+{
+	struct uk_thread *t = uk_thread_current();
+
+	return t ? (void *)t : (void *)uk_lcpu_get_current();
+}
+
 static unsigned long vmem_vas_lock(struct uk_vas *vas)
 {
-	struct uk_lcpu *me = uk_lcpu_get_current();
-	unsigned long flags;
+	void *me = vmem_lock_token();
 
-	if (vas->lock_owner == me) {
-		vas->lock_nest++;
-		return uk_lcpu_save_irqf();
-	}
-
-	flags = uk_lcpu_save_irqf();
-	ukarch_spin_lock(&vas->lock);
-	/* [Ticket 8921c68fee] We may have spun here while another CPU
-	 * held the lock across slow work (demand faults do disk I/O
-	 * under this lock), and meanwhile remote CPUs unmapped ranges
-	 * and recycled frames. Fence before this section touches any
-	 * translation: fault paths below walk user pointers through
-	 * our TLB immediately.
+	/* lock_owner can only be cleared by this very thread when it
+	 * is the owner, so the token check outside the spinlock is
+	 * race-free; a match means we are already inside.
 	 */
-	uk_paging_tlb_self_fence();
-	vas->lock_owner = me;
-	vas->lock_nest = 1;
-	return flags;
+	while (vas->lock_owner != me) {
+		if (ukarch_spin_trylock(&vas->lock)) {
+			vas->lock_owner = me;
+			vas->lock_nest = 1;
+#ifdef CONFIG_LIBUKPAGING
+			/* [Ticket 8921c68fee] We may have spun or yielded
+			 * here while another CPU held the lock across slow
+			 * work (demand faults do disk I/O under this lock),
+			 * and meanwhile remote CPUs unmapped ranges and
+			 * recycled frames. Fence before this section touches
+			 * any translation: paths below walk user pointers
+			 * through our TLB immediately.
+			 */
+			uk_paging_tlb_self_fence();
+#endif /* CONFIG_LIBUKPAGING */
+			return 0;
+		}
+		if (uk_thread_current() != NULL && !uk_lcpu_irqs_disabled())
+			uk_sched_yield();
+	}
+	vas->lock_nest++;
+	return 0;
 }
 
 static void vmem_vas_unlock(struct uk_vas *vas, unsigned long flags)
 {
-	UK_ASSERT(vas->lock_owner == uk_lcpu_get_current());
+	void *me = vmem_lock_token();
+
+	(void)flags;
+	if (unlikely(vas->lock_owner != me || vas->lock_nest == 0)) {
+		uk_pr_crit("vmem: unlock mismatch vas=%p owner=%p cur=%p nest=%u\n",
+			   vas, vas->lock_owner, me, vas->lock_nest);
+		UK_CRASH("vmem: per-VAS lock ownership lost\n");
+	}
 
 	if (--vas->lock_nest > 0)
 		return;
 	vas->lock_owner = NULL;
 	ukarch_spin_unlock(&vas->lock);
-	uk_lcpu_restore_irqf(flags);
 }
 
 /* Forward declarations */
