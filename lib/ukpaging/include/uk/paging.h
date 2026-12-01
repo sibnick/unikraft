@@ -830,10 +830,12 @@ static inline __paddr_t uk_paging_virt_to_phys(__vaddr_t address)
  * page-table operations. Cheap when up to date; IRQ-mask-safe.
  */
 #if !__ASSEMBLY__
+#if CONFIG_LIBUKPAGING
 void uk_paging_tlb_self_fence(void);
 void uk_paging_sd_stats(__u64 *sent, __u64 *rx, __u64 *err, __u64 *gen,
 			__u64 *acks, unsigned int n);
 void uk_paging_tlb_halted_set(int halted);
+#endif /* CONFIG_LIBUKPAGING */
 #endif /* !__ASSEMBLY__ */
 
 #endif /* __UK_PAGING_H__ */
