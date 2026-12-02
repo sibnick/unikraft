@@ -43,6 +43,12 @@
 #include <uk/list.h>
 #include <string.h>
 #include <errno.h>
+#if CONFIG_HAVE_SMP
+#include <uk/arch.h>
+#include <uk/arch/spinlock.h>
+#include <uk/lcpu/except.h>
+#include <uk/pcpuvar.h>
+#endif /* CONFIG_HAVE_SMP */
 
 /*
  * POOL: MEMORY LAYOUT
@@ -63,6 +69,37 @@
  *          v                       v
  */
 
+/*
+ * SMP USE MODEL: PER-QUEUE (SINGLE-OWNER) POOLS
+ *
+ * The pool is intended to serve as a per-netdev-queue fixed-size
+ * object allocator on SMP. Steady-state object retrieval and same-CPU
+ * return are plain LIFO list operations and take no locks at all.
+ *
+ * Contract:
+ *   - Objects must only be taken on the CPU that owns the pool (the
+ *     CPU that created it, or the CPU bound through
+ *     uk_allocpool_set_owner()). The main free list and the arena bump
+ *     cursor are owner-private and are not protected. With
+ *     CONFIG_LIBUKALLOCPOOL_SANITY, retrieval on a foreign CPU is
+ *     caught by an assert instead of silently damaging the pool.
+ *   - Objects may be returned from any CPU. A return from a foreign
+ *     CPU is staged on a lock-protected ingress list (interrupts off
+ *     around the lock, following the allocator locking convention) and
+ *     is drained into the owner's free list the next time the owner
+ *     takes an object. This makes uk_free() on the pool's uk_alloc
+ *     interface - e.g. uk_netbuf_free_single() releasing a buffer that
+ *     an RX queue on another CPU allocated - correct without the owner
+ *     ever paying for a lock on its fast path.
+ *   - With CONFIG_LIBUKALLOCPOOL_SANITY, returning an object that does
+ *     not belong to the pool's arena is asserted instead of corrupting
+ *     the receiving pool's free lists.
+ *
+ * TODO(684061b6f5): replace the ingress spinlock handoff with the
+ * lock-free per-CPU SPSC ring once `uk_xcpu` lands.
+ * [Ticket 30f5e4b2de]
+ */
+
 #define MIN_OBJ_ALIGN sizeof(void *)
 #define MIN_OBJ_LEN   sizeof(struct uk_list_head)
 
@@ -80,6 +117,23 @@ struct uk_allocpool {
 	void *base;
 
 	void *free_pool_pos;
+
+#if CONFIG_HAVE_SMP
+	/* Owner CPU index (single-owner discipline, see above). The
+	 * creating CPU owns the pool by default.
+	 */
+	unsigned int owner_id;
+
+	/* Ingress list for cross-CPU object returns: foreign CPUs
+	 * enqueue here under xcpu_lock (IRQs off); only the owner pops
+	 * it, so the main free list stays lock-free. Starts on its own
+	 * cache line to keep the hot owner fields private.
+	 */
+	volatile unsigned int xcpu_count
+		__align(UK_ARCH_CACHE_LINE_SIZE);
+	struct uk_list_head xcpu_free;
+	struct __spinlock xcpu_lock;
+#endif /* CONFIG_HAVE_SMP */
 };
 
 #define POOL_END(p)							\
@@ -119,11 +173,140 @@ static inline void _prepend_free_obj(struct uk_allocpool *p, void *obj)
 	p->free_obj_count++;
 }
 
+#if CONFIG_HAVE_SMP
+/* Index of the CPU executing this function. Same source of truth as
+ * uk_sched_current_cpu().
+ */
+static inline unsigned int _pool_current_cpu(void)
+{
+	return (unsigned int)uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+}
+#else /* !CONFIG_HAVE_SMP */
+static inline unsigned int _pool_current_cpu(void)
+{
+	return 0;
+}
+#endif /* CONFIG_HAVE_SMP */
+
+/* Number of objects available for retrieval: on the owner's free list
+ * or still staged on the cross-CPU ingress list.
+ */
+static inline unsigned int _pool_avail_count(struct uk_allocpool *p)
+{
+#if CONFIG_HAVE_SMP
+	return p->free_obj_count + p->xcpu_count;
+#else /* !CONFIG_HAVE_SMP */
+	return p->free_obj_count;
+#endif /* !CONFIG_HAVE_SMP */
+}
+
+#if CONFIG_LIBUKALLOCPOOL_SANITY
+/* Catch returns of objects that do not belong to this pool's arena
+ * (freed into the wrong per-queue pool) early, instead of silently
+ * corrupting the receiving pool's free lists. [Ticket 30f5e4b2de]
+ */
+static void _assert_obj_in_arena(struct uk_allocpool *p, void *obj)
+{
+	UK_ASSERT((__uptr)obj >= (__uptr)p->base);
+	UK_ASSERT((__uptr)obj + p->obj_len <= (__uptr)POOL_END(p));
+	UK_ASSERT(IS_ALIGNED((__sz)obj, p->obj_align));
+}
+#else /* !CONFIG_LIBUKALLOCPOOL_SANITY */
+static inline void _assert_obj_in_arena(struct uk_allocpool *p __maybe_unused,
+					void *obj __maybe_unused)
+{
+}
+#endif /* CONFIG_LIBUKALLOCPOOL_SANITY */
+
+#if CONFIG_HAVE_SMP
+/* Move objects returned by foreign CPUs onto the owner's free list.
+ * Only the owner CPU calls this; the drain is the single place where
+ * the owner touches xcpu_lock. Free stats are counted here so the
+ * pool's uk_alloc counters stay single-writer (owner CPU only).
+ * [Ticket 30f5e4b2de]
+ */
+static void _xcpu_drain(struct uk_allocpool *p)
+{
+	struct uk_list_head drained;
+	struct uk_list_head *entry, *tmp;
+	unsigned long flags;
+
+	UK_ASSERT(_pool_current_cpu() == p->owner_id);
+
+	if (p->xcpu_count == 0)
+		return;
+
+	UK_INIT_LIST_HEAD(&drained);
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&p->xcpu_lock);
+	if (p->xcpu_count != 0) {
+		uk_list_splice_init(&p->xcpu_free, &drained);
+		p->xcpu_count = 0;
+	}
+	ukarch_spin_unlock(&p->xcpu_lock);
+	uk_lcpu_restore_irqf(flags);
+
+	/* Owner-only bookkeeping: the main list is private to this CPU */
+	uk_list_for_each_safe(entry, tmp, &drained) {
+		void *obj = uk_list_entry(entry, struct free_obj, list);
+
+		_prepend_free_obj(p, obj);
+		uk_alloc_stats_count_free(allocpool2ukalloc(p), obj,
+					  p->obj_len);
+	}
+}
+#endif /* CONFIG_HAVE_SMP */
+
+/* Route a returned object: same-CPU returns go straight onto the
+ * owner's LIFO free list; returns from a foreign CPU are staged on the
+ * ingress list and picked up by the owner on its next take(). This
+ * makes uk_free() through the pool's uk_alloc interface safe from any
+ * CPU while keeping the owner's steady-state path lock-free.
+ * [Ticket 30f5e4b2de]
+ */
+static void _return_obj(struct uk_allocpool *p, void *obj)
+{
+	UK_ASSERT(p);
+	UK_ASSERT(obj);
+	_assert_obj_in_arena(p, obj);
+
+#if CONFIG_HAVE_SMP
+	if (unlikely(_pool_current_cpu() != p->owner_id)) {
+		struct uk_list_head *entry;
+		unsigned long flags;
+
+		flags = uk_lcpu_save_irqf();
+		ukarch_spin_lock(&p->xcpu_lock);
+		entry = &((struct free_obj *)obj)->list;
+		uk_list_add(entry, &p->xcpu_free);
+		p->xcpu_count++;
+		ukarch_spin_unlock(&p->xcpu_lock);
+		uk_lcpu_restore_irqf(flags);
+		return;
+	}
+#endif /* CONFIG_HAVE_SMP */
+
+	_prepend_free_obj(p, obj);
+	uk_alloc_stats_count_free(allocpool2ukalloc(p), obj, p->obj_len);
+}
+
 static inline void *_try_take_free_obj(struct uk_allocpool *p)
 {
 	struct free_obj *obj;
 
 	UK_ASSERT(p);
+
+#if CONFIG_HAVE_SMP
+#if CONFIG_LIBUKALLOCPOOL_SANITY
+	/* Single-owner discipline: only the bound CPU may pop the main
+	 * free list or advance the arena bump cursor. Without SANITY,
+	 * retrieval on a foreign CPU is undefined, as it always was.
+	 */
+	UK_ASSERT(_pool_current_cpu() == p->owner_id);
+#endif /* CONFIG_LIBUKALLOCPOOL_SANITY */
+	if (unlikely(p->xcpu_count != 0))
+		_xcpu_drain(p);
+#endif /* CONFIG_HAVE_SMP */
 
 	if (uk_list_empty(&p->free_obj)) {
 		/* The free list is empty. Check if there is still unused pool
@@ -155,10 +338,8 @@ static void pool_free(struct uk_alloc *a, void *ptr)
 {
 	struct uk_allocpool *p = ukalloc2pool(a);
 
-	if (likely(ptr)) {
-		_prepend_free_obj(p, ptr);
-		uk_alloc_stats_count_free(a, ptr, p->obj_len);
-	}
+	if (likely(ptr))
+		_return_obj(p, ptr);
 }
 
 static void *pool_malloc(struct uk_alloc *a, __sz size __maybe_unused)
@@ -220,11 +401,7 @@ unsigned int uk_allocpool_take_batch(struct uk_allocpool *p,
 
 void uk_allocpool_return(struct uk_allocpool *p, void *obj)
 {
-	UK_ASSERT(p);
-
-	_prepend_free_obj(p, obj);
-	uk_alloc_stats_count_free(allocpool2ukalloc(p),
-				  obj, p->obj_len);
+	_return_obj(p, obj);
 }
 
 void uk_allocpool_return_batch(struct uk_allocpool *p,
@@ -235,18 +412,15 @@ void uk_allocpool_return_batch(struct uk_allocpool *p,
 	UK_ASSERT(p);
 	UK_ASSERT(obj);
 
-	for (i = 0; i < count; ++i) {
-		_prepend_free_obj(p, obj[i]);
-		uk_alloc_stats_count_free(allocpool2ukalloc(p),
-					  obj[i], p->obj_len);
-	}
+	for (i = 0; i < count; ++i)
+		_return_obj(p, obj[i]);
 }
 
 static __ssz pool_availmem(struct uk_alloc *a)
 {
 	struct uk_allocpool *p = ukalloc2pool(a);
 
-	return (__ssz)(p->free_obj_count * p->obj_len);
+	return (__ssz)(_pool_avail_count(p) * p->obj_len);
 }
 
 static __ssz pool_maxalloc(struct uk_alloc *a)
@@ -273,7 +447,7 @@ __sz uk_allocpool_reqmem(unsigned int obj_count, __sz obj_len,
 
 unsigned int uk_allocpool_availcount(struct uk_allocpool *p)
 {
-	return p->free_obj_count;
+	return _pool_avail_count(p);
 }
 
 unsigned int uk_allocpool_maxcount(struct uk_allocpool *p)
@@ -334,6 +508,17 @@ struct uk_allocpool *uk_allocpool_init(void *base, __sz len,
 	p->free_pool_pos   = obj_ptr;
 	p->parent          = NULL;
 
+#if CONFIG_HAVE_SMP
+	/* The creating CPU owns the pool by default. Re-bind with
+	 * uk_allocpool_set_owner() when the queue is serviced on
+	 * another CPU.
+	 */
+	p->owner_id     = _pool_current_cpu();
+	p->xcpu_count   = 0;
+	UK_INIT_LIST_HEAD(&p->xcpu_free);
+	ukarch_spin_init(&p->xcpu_lock);
+#endif /* CONFIG_HAVE_SMP */
+
 	uk_alloc_init_malloc(a,
 			     pool_malloc,
 			     uk_calloc_compat,
@@ -374,6 +559,71 @@ struct uk_allocpool *uk_allocpool_alloc(struct uk_alloc *parent,
 	return p;
 }
 
+struct uk_allocpool *uk_allocpool_alloc_aligned(struct uk_alloc *parent,
+						unsigned int obj_count,
+						__sz obj_len, __sz obj_align,
+						__sz arena_align)
+{
+	struct uk_allocpool *p;
+	void *base;
+	__sz len;
+
+	UK_ASSERT(parent);
+	UK_ASSERT(POWER_OF_2(arena_align));
+
+	/* uk_allocpool_reqmem computes minimum requirement */
+	len = uk_allocpool_reqmem(obj_count, obj_len, obj_align);
+	/* Back the pool with a single contiguous arena aligned to
+	 * arena_align (typically UK_ALLOCPOOL_ARENA_ALIGN_2MB so the
+	 * span stays mergeable into huge PTEs once Phase 2.3 huge-page
+	 * backing lands). uk_free() on a pointer obtained from
+	 * uk_memalign() of the same allocator is the supported pairing
+	 * (the same one uk_netbuf_alloc_buf() relies on).
+	 * [Ticket 30f5e4b2de]
+	 */
+	base = uk_memalign(parent, MAX(arena_align, MIN_OBJ_ALIGN), len);
+	if (unlikely(!base))
+		return NULL;
+
+	p = uk_allocpool_init(base, len, obj_len, obj_align);
+	if (unlikely(!p)) {
+		uk_free(parent, base);
+		return NULL;
+	}
+
+	p->parent = parent;
+	return p;
+}
+
+int uk_allocpool_set_owner(struct uk_allocpool *p, unsigned int cpu)
+{
+	UK_ASSERT(p);
+
+#if CONFIG_HAVE_SMP
+	/* Re-bind the pool to the CPU that will run the queue. Objects
+	 * already handed out still return correctly: a return compares
+	 * the freeing CPU against the owner value at free time.
+	 */
+	p->owner_id = cpu;
+#else /* !CONFIG_HAVE_SMP */
+	/* Single CPU: CPU 0 always owns every pool */
+	(void)cpu;
+#endif /* !CONFIG_HAVE_SMP */
+
+	return 0;
+}
+
+unsigned int uk_allocpool_owner(struct uk_allocpool *p)
+{
+	UK_ASSERT(p);
+
+#if CONFIG_HAVE_SMP
+	return p->owner_id;
+#else /* !CONFIG_HAVE_SMP */
+	return 0;
+#endif /* CONFIG_HAVE_SMP */
+}
+
 void uk_allocpool_free(struct uk_allocpool *p)
 {
 	/* If we do not have a parent, this pool was created with
@@ -381,6 +631,11 @@ void uk_allocpool_free(struct uk_allocpool *p)
 	 * this function since we are not the owner of the allocation
 	 */
 	UK_ASSERT(p->parent);
+
+#if CONFIG_HAVE_SMP
+	/* Bring foreign-CPU returns home before checking */
+	_xcpu_drain(p);
+#endif /* CONFIG_HAVE_SMP */
 
 	/* Make sure we got all objects back */
 	UK_ASSERT(p->free_obj_count == p->obj_count);

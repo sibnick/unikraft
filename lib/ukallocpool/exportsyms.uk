@@ -1,4 +1,7 @@
 uk_allocpool_alloc
+uk_allocpool_alloc_aligned
+uk_allocpool_set_owner
+uk_allocpool_owner
 uk_allocpool_free
 uk_allocpool_init
 uk_allocpool_reqmem
