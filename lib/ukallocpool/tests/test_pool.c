@@ -1,0 +1,283 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
+/*
+ * Copyright (c) 2026, Unikraft GmbH and The Unikraft Authors.
+ * Licensed under the BSD-3-Clause License (the "License").
+ * You may not use this file except in compliance with the License.
+ */
+
+/*
+ * Unit tests for lib/ukallocpool: arena initialization, the lock-free
+ * LIFO fast path, batch take/return, the uk_alloc interface, 2 MiB
+ * aligned arena backing, the cross-CPU return ingress path and a small
+ * alloc/free churn micro-benchmark against the default allocator.
+ * [Ticket 30f5e4b2de]
+ */
+
+#include <errno.h>
+
+#include <uk/alloc.h>
+#include <uk/allocpool.h>
+#include <uk/essentials.h>
+#include <uk/plat/time.h>
+#include <uk/print.h>
+#include <uk/test.h>
+
+#define TEST_OBJ_LEN          256
+#define TEST_OBJ_ALIGN        64
+#define TEST_ARENA_LEN        16384
+static char test_arena[TEST_ARENA_LEN] __align(4096);
+
+UK_TESTCASE(ukallocpool, test_init_fail)
+{
+	struct uk_allocpool *p;
+
+	/* NULL base and too-short ranges are rejected */
+	p = uk_allocpool_init(NULL, TEST_ARENA_LEN,
+			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NULL(p);
+
+	p = uk_allocpool_init(test_arena, 16, TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NULL(p);
+}
+
+UK_TESTCASE(ukallocpool, test_lifo_and_exhaustion)
+{
+	struct uk_allocpool *p;
+	unsigned int i, max;
+	void *first;
+
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN,
+			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+
+	max = uk_allocpool_maxcount(p);
+	UK_TEST_EXPECT_SNUM_GT((long)max, 0);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p), (long)max);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_objlen(p),
+			       (long)ALIGN_UP(TEST_OBJ_LEN, TEST_OBJ_ALIGN));
+
+	first = uk_allocpool_take(p);
+	UK_TEST_EXPECT_NOT_NULL(first);
+	UK_TEST_EXPECT(IS_ALIGNED((__sz)first, TEST_OBJ_ALIGN));
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)(max - 1));
+
+	/* Drain the pool */
+	for (i = 1; i < max; i++)
+		UK_TEST_EXPECT_NOT_NULL(uk_allocpool_take(p));
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p), 0);
+
+	/* The next take fails with ENOMEM */
+	errno = 0;
+	UK_TEST_EXPECT_NULL(uk_allocpool_take(p));
+	UK_TEST_EXPECT_SNUM_EQ(errno, ENOMEM);
+
+	/* Returning makes one object available again; LIFO order */
+	uk_allocpool_return(p, first);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p), 1);
+	UK_TEST_EXPECT_PTR_EQ(uk_allocpool_take(p), first);
+}
+
+UK_TESTCASE(ukallocpool, test_batch)
+{
+	struct uk_allocpool *p;
+	void *objs[8];
+	unsigned int taken;
+
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN,
+			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+
+	taken = uk_allocpool_take_batch(p, objs, 8);
+	UK_TEST_EXPECT_SNUM_EQ((long)taken, 8);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)(uk_allocpool_maxcount(p) - 8));
+
+	uk_allocpool_return_batch(p, objs, taken);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)uk_allocpool_maxcount(p));
+}
+
+UK_TESTCASE(ukallocpool, test_ukalloc_iface)
+{
+	struct uk_allocpool *p;
+	struct uk_alloc *a;
+	void *obj, *obj2, *mem;
+
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN,
+			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+	a = uk_allocpool2ukalloc(p);
+
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_alloc_maxalloc(a),
+			       (long)uk_allocpool_objlen(p));
+
+	obj = uk_malloc(a, TEST_OBJ_LEN);
+	UK_TEST_EXPECT_NOT_NULL(obj);
+	obj2 = uk_malloc(a, TEST_OBJ_LEN);
+	UK_TEST_EXPECT_NOT_NULL(obj2);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)(uk_allocpool_maxcount(p) - 2));
+
+	/* netbuf-style path: uk_memalign() + uk_free() on the pool */
+	UK_TEST_EXPECT_SNUM_EQ(uk_posix_memalign(a, &mem, 16, 64), 0);
+	UK_TEST_EXPECT_NOT_NULL(mem);
+
+	uk_free(a, obj);
+	uk_free(a, obj2);
+	uk_free(a, mem);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)uk_allocpool_maxcount(p));
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_alloc_availmem(a),
+		(long)uk_allocpool_maxcount(p) *
+		(long)uk_allocpool_objlen(p));
+}
+
+UK_TESTCASE(ukallocpool, test_arena_2mb)
+{
+	struct uk_alloc *da = uk_alloc_get_default();
+	struct uk_alloc *a;
+	struct uk_allocpool *p;
+	void *mem;
+
+	p = uk_allocpool_alloc_aligned(da, 256, 2048, TEST_OBJ_ALIGN,
+				       UK_ALLOCPOOL_ARENA_ALIGN_2MB);
+	if (!p) {
+		/* A small or fragmented default heap may not have a
+		 * 2 MiB aligned span; not a test failure.
+		 */
+		uk_pr_info("ukallocpool: 2 MiB arena test skipped (no aligned span)\n");
+		return;
+	}
+
+	/* The pool header sits at the arena base: the arena alignment
+	 * contract is observable on the pool pointer itself.
+	 */
+	UK_TEST_EXPECT(IS_ALIGNED((__sz)p, UK_ALLOCPOOL_ARENA_ALIGN_2MB));
+	UK_TEST_EXPECT_SNUM_GE((long)uk_allocpool_maxcount(p), 256);
+	a = uk_allocpool2ukalloc(p);
+
+	/* uk_netbuf_alloc_buf() style: uk_memalign() of a fixed size,
+	 * uk_free() to hand it back: neither touches a shared allocator
+	 * lock on the pool's fast path.
+	 */
+	mem = uk_memalign(a, TEST_OBJ_ALIGN, 2048);
+	UK_TEST_EXPECT_NOT_NULL(mem);
+	UK_TEST_EXPECT(IS_ALIGNED((__sz)mem, TEST_OBJ_ALIGN));
+	uk_free(a, mem);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)uk_allocpool_maxcount(p));
+	/* Note: parented pools cannot be released yet (uk_allocpool_free()
+	 * is not implemented upstream), so the arena intentionally leaks
+	 * in this test.
+	 */
+}
+
+#if CONFIG_HAVE_SMP
+/* Sentinel owner: a CPU index no real CPU can ever have (CPU_MAXCOUNT
+ * is tiny), so returns always take the cross-CPU ingress path and the
+ * test can exercise the handoff without a second running CPU.
+ */
+#define FAKE_REMOTE_OWNER       0x80000000U
+
+UK_TESTCASE(ukallocpool, test_xcpu_return)
+{
+	struct uk_allocpool *p;
+	struct uk_alloc *a;
+	unsigned int self;
+	void *obj;
+
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN,
+			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+	a = uk_allocpool2ukalloc(p);
+
+	/* A freshly created pool is owned by the creating CPU */
+	self = uk_allocpool_owner(p);
+	UK_TEST_EXPECT_SNUM_EQ(uk_allocpool_set_owner(p, self), 0);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_owner(p), (long)self);
+
+	/* Take an object while this CPU is the owner */
+	obj = uk_allocpool_take(p);
+	UK_TEST_EXPECT_NOT_NULL(obj);
+
+	/* Re-bind to a foreign owner and release through the uk_alloc
+	 * interface, simulating uk_netbuf_free_single() on a queue's
+	 * poller CPU releasing a buffer another queue allocated.
+	 */
+	UK_TEST_EXPECT_SNUM_EQ(uk_allocpool_set_owner(p,
+						      FAKE_REMOTE_OWNER), 0);
+	uk_free(a, obj);
+
+	/* The object is staged on the ingress list: still counted as
+	 * available to the pool.
+	 */
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)uk_allocpool_maxcount(p));
+
+	/* Re-bind to this CPU: the next take() drains the ingress list
+	 * and hands the object back LIFO.
+	 */
+	UK_TEST_EXPECT_SNUM_EQ(uk_allocpool_set_owner(p, self), 0);
+	UK_TEST_EXPECT_PTR_EQ(uk_allocpool_take(p), obj);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)(uk_allocpool_maxcount(p) - 1));
+}
+#endif /* CONFIG_HAVE_SMP */
+
+#define CHURN_OBJS              32
+#define CHURN_OBJ_LEN           2048
+static char churn_arena[CHURN_OBJS * CHURN_OBJ_LEN + 4096] __align(4096);
+
+UK_TESTCASE(ukallocpool, test_churn_bench)
+{
+	struct uk_allocpool *p;
+	struct uk_alloc *da;
+	__nsec pool_ns, def_ns;
+	unsigned long i;
+	void *obj;
+
+	p = uk_allocpool_init(churn_arena, sizeof(churn_arena),
+			      CHURN_OBJ_LEN, TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+
+	/* Warm up both allocators */
+	obj = uk_allocpool_take(p);
+	UK_TEST_EXPECT_NOT_NULL(obj);
+	uk_allocpool_return(p, obj);
+	da = uk_alloc_get_default();
+	obj = uk_malloc(da, CHURN_OBJ_LEN);
+	UK_TEST_EXPECT_NOT_NULL(obj);
+	uk_free(da, obj);
+
+	obj = uk_allocpool_take(p);
+	UK_TEST_EXPECT_NOT_NULL(obj);
+	pool_ns = ukplat_monotonic_clock();
+	for (i = 0; i < 100000; i++) {
+		obj = uk_allocpool_take(p);
+		uk_allocpool_return(p, obj);
+	}
+	pool_ns = ukplat_monotonic_clock() - pool_ns;
+
+	obj = uk_malloc(da, CHURN_OBJ_LEN);
+	UK_TEST_EXPECT_NOT_NULL(obj);
+	def_ns = ukplat_monotonic_clock();
+	for (i = 0; i < 100000; i++) {
+		uk_free(da, obj);
+		obj = uk_malloc(da, CHURN_OBJ_LEN);
+		UK_ASSERT(obj);
+	}
+	def_ns = ukplat_monotonic_clock() - def_ns;
+	uk_free(da, obj);
+
+	uk_pr_info("ukallocpool churn: 100000 alloc+free pairs: pool %"__PRInsec" ns, default allocator %"__PRInsec" ns\n",
+		   pool_ns, def_ns);
+
+	/* The per-queue pool fast path must be cheaper than the shared
+	 * default allocator. The gap is large enough to be robust on
+	 * QEMU.
+	 */
+	UK_TEST_EXPECT_SNUM_LT((long)pool_ns, (long)def_ns);
+}
+
+uk_testsuite_register(ukallocpool, NULL);
