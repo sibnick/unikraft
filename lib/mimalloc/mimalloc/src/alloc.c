@@ -553,7 +553,12 @@ static size_t mi_path_max(void) {
 
 char* mi_heap_realpath(mi_heap_t* heap, const char* fname, char* resolved_name) mi_attr_noexcept {
   if (resolved_name != NULL) {
+#if defined(MI_UNIKRAFT)
+    errno = ENOSYS;  // no filesystem path resolution in the unikernel
+    return NULL;
+#else
     return realpath(fname,resolved_name);
+#endif
   }
   else {
   /*
@@ -570,7 +575,11 @@ char* mi_heap_realpath(mi_heap_t* heap, const char* fname, char* resolved_name) 
       errno = ENOMEM;
       return NULL;
     }
+#if defined(MI_UNIKRAFT)
+    char* rname = NULL;  // no filesystem path resolution in the unikernel
+#else
     char* rname  = realpath(fname,buf);
+#endif
     char* result = mi_heap_strndup(heap,rname,n); // ok if `rname==NULL`
     mi_free(buf);
     return result;

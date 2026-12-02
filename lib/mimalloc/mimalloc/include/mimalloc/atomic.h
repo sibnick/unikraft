@@ -16,7 +16,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #include <windows.h>
 #endif
 #if !defined(MI_USE_PTHREADS)
-#if !defined(_WIN32) && !defined(__wasi__) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(MI_UNIKRAFT) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
 #define MI_USE_PTHREADS  1
 #else
 #define MI_USE_PTHREADS  0
@@ -414,6 +414,14 @@ typedef _Atomic(uintptr_t) mi_atomic_guard_t;
 static inline void mi_atomic_yield(void) {
   YieldProcessor();  // see issue #1215 and #1225 why this is preferred over __yield or SwitchToThread
 }
+#elif defined(MI_UNIKRAFT)
+static inline void mi_atomic_yield(void) {
+#if defined(__x86_64__) || defined(__i386__)
+  __asm__ volatile ("pause" ::: "memory");
+#else
+  __asm__ volatile ("nop" ::: "memory");
+#endif
+}
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 static inline void mi_atomic_yield(void) {
@@ -489,6 +497,10 @@ static inline void mi_atomic_yield(void) {
 #if defined(_WIN32)
 static inline void mi_sleep0(void) {
   Sleep(0);
+}
+#elif defined(MI_UNIKRAFT)
+static inline void mi_sleep0(void) {
+  mi_atomic_yield();
 }
 #else
 #include <unistd.h>

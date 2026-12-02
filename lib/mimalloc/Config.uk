@@ -1,0 +1,20 @@
+menuconfig LIBMIMALLOC
+	bool "mimalloc: scalable general small-object heap (uk_alloc)"
+	default n
+	select LIBUKALLOC
+	select LIBUKDEBUG
+	help
+	  Integrates mimalloc (library mode) as the primary uk_alloc for
+	  threads/POSIX/apps. The early heap (ukallocbbuddy) stays in
+	  charge of boot, ISRs, page-granular (palloc) traffic and serves
+	  the coarse segments mimalloc carves its per-thread heaps from.
+	  ISRs must not use the default allocator while this is enabled.
+
+if LIBMIMALLOC
+
+config LIBMIMALLOC_TEST
+	bool "Enable tests"
+	default n
+	select LIBUKTEST
+
+endif
