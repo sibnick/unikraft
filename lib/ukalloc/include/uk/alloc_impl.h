@@ -47,6 +47,8 @@ extern "C" {
 
 int uk_alloc_register(struct uk_alloc *a);
 
+int uk_alloc_set_default(struct uk_alloc *a);
+
 /**
  * Compatibility functions that can be used by allocator implementations to
  * fill out callback functions in `struct uk_alloc` when just a subset of the

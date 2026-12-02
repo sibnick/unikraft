@@ -95,6 +95,38 @@ int uk_alloc_register(struct uk_alloc *a)
 	return 0;
 }
 
+/*
+ * Make `a` the default allocator (the head of the registry). Allocators
+ * created after the boot heap - such as the mimalloc general heap -
+ * reach the uk_alloc_get_default() position through this call instead
+ * of re-ordering the registry by hand. [Ticket 26eb5c4d50]
+ */
+int uk_alloc_set_default(struct uk_alloc *a)
+{
+	struct uk_alloc *this, *prev = __NULL;
+
+	if (!a)
+		return -EINVAL;
+
+	for (this = _uk_alloc_head; this; prev = this, this = this->next)
+		if (this == a)
+			break;
+	if (!this) {
+		/* not registered yet: prepend */
+		a->next = _uk_alloc_head;
+		_uk_alloc_head = a;
+		return 0;
+	}
+	if (!prev)
+		return 0;	/* already the default */
+
+	/* unlink from its current position, prepend */
+	prev->next = a->next;
+	a->next = _uk_alloc_head;
+	_uk_alloc_head = a;
+	return 0;
+}
+
 #ifdef CONFIG_HAVE_MEMTAG
 #define __align_metadata_ifpages __align(MEMTAG_GRANULE)
 #else
