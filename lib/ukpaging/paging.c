@@ -40,6 +40,7 @@ static int uk_paging_page_set_attr_inner(struct uk_pagetable *pt,
 					 unsigned long new_attr,
 					 unsigned long flags);
 #include <uk/plat/memory.h>
+#include <uk/plat/time.h>
 #include <uk/print.h>
 #include <uk/pcpuvar.h>
 #include <uk/intctlr.h>
@@ -362,6 +363,7 @@ static __u64 uk_paging_tlb_shootdown(struct uk_pagetable *pt)
 }
 
 void uk_paging_tlb_self_fence(void) {}
+void uk_paging_tlb_halted_set(int halted __unused) {}
 #endif /* CONFIG_HAVE_SMP */
 
 /* Forward declarations */
@@ -374,7 +376,9 @@ static inline void pg_pt_free(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 static int pg_page_split(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			 __vaddr_t vaddr, unsigned int level);
 
+#if CONFIG_HAVE_SMP
 static void pg_sd_sync_pt(struct uk_pagetable *pt);
+#endif /* CONFIG_HAVE_SMP */
 
 static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			unsigned int level, __vaddr_t vaddr, __paddr_t paddr,
@@ -1187,7 +1191,6 @@ static __spinlock paging_lock = UKARCH_SPINLOCK_INITIALIZER();
 static unsigned long paging_lock_acquire(void)
 {
 	unsigned long flags = uk_lcpu_save_irqf();
-	struct uk_thread *ct_snapshot = uk_thread_current();
 #if CONFIG_HAVE_SMP
 	unsigned int i;
 	unsigned int me_cpu = 0xffff;
@@ -1266,6 +1269,7 @@ static unsigned long paging_lock_acquire(void)
 
 static void paging_lock_release(unsigned long flags)
 {
+#if CONFIG_HAVE_SMP
 	pglock_rel++;
 	pglock_owner_cpu = 0xffff;
 	pglock_owner_name[0] = 0;
@@ -1284,6 +1288,7 @@ static void paging_lock_release(unsigned long flags)
 	}
 	pglock_held = 0;
 	pglock_held_ns = ukplat_monotonic_clock() - pglock_t0;
+#endif /* CONFIG_HAVE_SMP */
 	ukarch_spin_unlock(&paging_lock);
 	uk_lcpu_restore_irqf(flags);
 }
@@ -1310,6 +1315,7 @@ static volatile unsigned long pg_nested_mapx;
 
 static int pglock_held_by_self(void)
 {
+#if CONFIG_HAVE_SMP
 	struct uk_lcpu *me = uk_lcpu_get_current();
 	unsigned int i;
 
@@ -1319,6 +1325,7 @@ static int pglock_held_by_self(void)
 		if (pg_sd_ack[i].cpu == me)
 			return pglock_owner_cpu ==
 			       (unsigned int)pg_sd_ack[i].cpuid;
+#endif /* CONFIG_HAVE_SMP */
 	return 0;
 }
 
@@ -1471,7 +1478,7 @@ struct pg_pend_block {
 
 #define PG_PEND_POOL 512
 
-static struct pg_pend_block pg_pend_pool[PG_PEND_POOL];
+static struct pg_pend_block pg_pend_pool[PG_PEND_POOL] __maybe_unused;
 static struct pg_pend_block *pg_pend_head __maybe_unused;
 static struct pg_pend_block *pg_pend_free __maybe_unused;
 static __spinlock pg_pend_lock __maybe_unused = UKARCH_SPINLOCK_INITIALIZER();
@@ -1524,12 +1531,12 @@ static __u64 pg_pend_min_ack(void)
  * right after acquisition. Fails loudly on timeout.
  */
 
-static unsigned long pg_pend_leaked_dbg(void)
+static unsigned long __maybe_unused pg_pend_leaked_dbg(void)
 {
 	return pg_pend_forced;
 }
 
-static __attribute__((noinline)) void pg_sd_sync_timeout(__u64 g)
+static __attribute__((noinline)) void pg_sd_sync_timeout(__u64 g __unused)
 {
 	{
 		static unsigned long pg_sd_sync_to;
@@ -1795,7 +1802,7 @@ static void pg_unmap_drain(struct uk_pagetable *pt, struct pg_free_item *fl,
 	*n = 0;
 }
 #else  /* !CONFIG_HAVE_SMP */
-static void pg_pend_try_release(void) {}
+static void __maybe_unused pg_pend_try_release(void) {}
 
 static void pg_unmap_drain(struct uk_pagetable *pt, struct pg_free_item *fl,
 			   unsigned int *n)
