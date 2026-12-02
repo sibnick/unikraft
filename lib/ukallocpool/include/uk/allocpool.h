@@ -45,6 +45,29 @@ extern "C" {
 
 struct uk_allocpool;
 
+/* Arena alignment for pools intended to sit on a single 2 MiB aligned,
+ * contiguous span - the per-queue NetKraft uk_netbuf RX/TX pools. Huge
+ * PTE mapping of such arenas is Phase 2.3 (ticket 3dd0a856b0); this
+ * alignment is what makes the span mergeable later on.
+ * [Ticket 30f5e4b2de]
+ */
+#define UK_ALLOCPOOL_ARENA_ALIGN_2MB	((__sz)(2 * 1024 * 1024))
+
+/**
+ * SMP USE MODEL - per-queue (single-owner) pools:
+ *  - Objects must only be taken on the CPU that owns the pool (the CPU
+ *    that created it, or the CPU bound with uk_allocpool_set_owner()).
+ *    With CONFIG_LIBUKALLOCPOOL_SANITY, retrieval on a foreign CPU is
+ *    caught by an assert.
+ *  - Objects may be returned from any CPU: foreign returns are staged
+ *    on a lock-protected ingress list and drained by the owner on its
+ *    next take(), so the owner's steady-state path takes no locks.
+ *  - With CONFIG_LIBUKALLOCPOOL_SANITY, returning an object that does
+ *    not belong to the pool's arena is asserted instead of corrupting
+ *    the receiving pool.
+ * [Ticket 30f5e4b2de]
+ */
+
 /**
  * Computes the required memory for a pool allocation.
  *
@@ -78,6 +101,32 @@ __sz uk_allocpool_reqmem(unsigned int obj_count, __sz obj_len,
 struct uk_allocpool *uk_allocpool_alloc(struct uk_alloc *parent,
 					unsigned int obj_count,
 					__sz obj_len, __sz obj_align);
+
+/**
+ * Allocates a memory pool on a parent allocator, backed by a single
+ * contiguous arena aligned to `arena_align` bytes.
+ *
+ * Use this for per-queue object pools that should sit on a 2 MiB
+ * aligned span (UK_ALLOCPOOL_ARENA_ALIGN_2MB).
+ *
+ * @param parent
+ *  Allocator the arena is taken from (must support uk_memalign()).
+ * @param obj_count
+ *  Number of objects that are allocated with the pool.
+ * @param obj_len
+ *  Size of one object (bytes).
+ * @param obj_align
+ *  Alignment requirement for each pool object.
+ * @param arena_align
+ *  Power-of-2 alignment requirement for the arena base address.
+ * @return
+ *  - (NULL): If allocation failed (e.g., ENOMEM).
+ *  - pointer to allocated pool.
+ */
+struct uk_allocpool *uk_allocpool_alloc_aligned(struct uk_alloc *parent,
+						unsigned int obj_count,
+						__sz obj_len, __sz obj_align,
+						__sz arena_align);
 
 /**
  * Frees a memory pool that was allocated with
@@ -207,6 +256,33 @@ void uk_allocpool_return(struct uk_allocpool *p, void *obj);
  */
 void uk_allocpool_return_batch(struct uk_allocpool *p,
 			       void *obj[], unsigned int count);
+
+/**
+ * Bind a pool to the CPU that will run the queue using it. Steady-state
+ * object retrieval must happen on that CPU; returns from other CPUs
+ * remain safe because they are staged for the owner.
+ * Note: binding to an offline CPU starves the pool (nothing drains the
+ * cross-CPU ingress list), so `cpu` must be an online CPU index.
+ *
+ * @param p
+ *  Pointer to memory pool.
+ * @param cpu
+ *  CPU index that will own the pool.
+ * @return
+ *  - 0: Success.
+ */
+int uk_allocpool_set_owner(struct uk_allocpool *p, unsigned int cpu);
+
+/**
+ * Return the CPU index currently bound as owner of the pool
+ * (always 0 on non-SMP builds).
+ *
+ * @param p
+ *  Pointer to memory pool.
+ * @return
+ *  Owner CPU index.
+ */
+unsigned int uk_allocpool_owner(struct uk_allocpool *p);
 
 #ifdef __cplusplus
 }
