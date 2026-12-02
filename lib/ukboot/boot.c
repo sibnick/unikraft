@@ -71,6 +71,11 @@
 #ifndef uk_alloc_init_default
 #define uk_alloc_init_default uk_alloc_init
 #endif
+#if CONFIG_LIBMIMALLOC
+/* Heap-init split: general-purpose mimalloc heap layered on top of the
+ * early heap. [Ticket 26eb5c4d50] */
+#include <uk/mimalloc.h>
+#endif /* CONFIG_LIBMIMALLOC */
 #if CONFIG_LIBUKBOOT_ALLOCSTACK
 #include <uk/allocstack.h>
 #if CONFIG_LIBUKBOOT_ALLOCSTACK_PREMAP_ORDER
@@ -811,6 +816,19 @@ void uk_boot_entry(void)
 	/* On most platforms the timer depend on an initialized IRQ subsystem */
 	uk_pr_info("Initialize platform time...\n");
 	ukplat_time_init();
+
+#if CONFIG_LIBMIMALLOC
+	/* Heap-init split [Ticket 26eb5c4d50]: the early heap (bbuddy)
+	 * served every boot allocation so far and keeps owning the
+	 * page interface, ISR traffic and ukvmem metadata. Now that
+	 * TLS is active and the clock runs, layer mimalloc on top of
+	 * it and make mimalloc the default uk_alloc: threads, POSIX
+	 * and application paths switch to per-thread heaps, while ISRs
+	 * must keep allocating from the early heap directly. Failure
+	 * is not fatal: the early heap stays the default then. */
+	if (uk_mimalloc_switch_default(a) != 0)
+		uk_pr_warn("ukboot: mimalloc: falling back to the early heap\n");
+#endif /* CONFIG_LIBMIMALLOC */
 
 #if CONFIG_LIBUKBOOT_INITSCHED
 	uk_pr_info("Initialize scheduling...\n");
