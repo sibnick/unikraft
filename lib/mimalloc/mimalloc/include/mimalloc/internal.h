@@ -1114,7 +1114,9 @@ size_t _mi_popcount_generic(size_t x);
 static inline size_t mi_popcount(size_t x) {
   if (x<=1) return x;
   if (x==SIZE_MAX) return MI_SIZE_BITS;
-  #if defined(__GNUC__)
+  #if defined(MI_UNIKRAFT)
+    return _mi_popcount_generic(x);  // no libgcc in the kernel link
+  #elif defined(__GNUC__)
     #if (SIZE_MAX == ULONG_MAX)
       return __builtin_popcountl(x);
     #else

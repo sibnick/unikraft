@@ -148,6 +148,10 @@ mi_decl_nodiscard mi_decl_restrict unsigned char* mi_mbsdup(const unsigned char*
 int mi_dupenv_s(char** buf, size_t* size, const char* name) mi_attr_noexcept {
   if (size != NULL) *size = 0;
   if (buf==NULL || name==NULL) return EINVAL;
+#if defined(MI_UNIKRAFT)
+  *buf = NULL;  // no libc environment in the unikernel
+  return 0;
+#else
   char* p = getenv(name);
   if (p==NULL) {
     *buf = NULL;
@@ -158,6 +162,7 @@ int mi_dupenv_s(char** buf, size_t* size, const char* name) mi_attr_noexcept {
     if (size != NULL) { *size = _mi_strlen(p) + 1; }    // cannot overflow as mi_strdup is limited to PTRDIFF_MAX
   }
   return 0;
+#endif
 }
 
 int mi_wdupenv_s(wchar_t** buf, size_t* size, const wchar_t* name) mi_attr_noexcept {

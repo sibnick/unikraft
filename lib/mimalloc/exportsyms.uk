@@ -1,0 +1,6 @@
+uk_mimalloc_create
+uk_mimalloc_switch_default
+uk_mimalloc_get
+uk_mimalloc_early_heap
+uk_mimalloc_isr_malloc
+uk_mimalloc_isr_free
