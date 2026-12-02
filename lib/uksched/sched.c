@@ -41,6 +41,7 @@
 #include <uk/alloc.h>
 #include <uk/lcpu.h>
 #include <uk/sched.h>
+#include <uk/sched_impl.h>
 #include <uk/syscall.h>
 #include <uk/wait.h>
 #include <uk/pcpuvar.h>

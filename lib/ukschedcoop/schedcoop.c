@@ -51,7 +51,9 @@
 #include <uk/atomic.h>
 #include <uk/arch/spinlock.h>
 #include <uk/sched_impl.h>
+#if CONFIG_LIBUKPAGING
 #include <uk/paging.h>
+#endif /* CONFIG_LIBUKPAGING */
 #include <uk/schedcoop.h>
 #include <uk/essentials.h>
 #include <string.h>
@@ -371,7 +373,9 @@ static void schedcoop_schedule(struct uk_sched *s)
 	 * is a safe point: acknowledge pending TLB invalidations now and
 	 * give epoch-deferred frames a chance to be recycled.
 	 */
+#if CONFIG_LIBUKPAGING
 	uk_paging_tlb_self_fence();
+#endif /* CONFIG_LIBUKPAGING */
 
 	now = ukplat_monotonic_clock();
 	prev = uk_thread_current();
@@ -694,7 +698,9 @@ static void schedcoop_schedule(struct uk_sched *s)
 		 * IRQ-masked: drop stale TLB entries before handing the
 		 * CPU to user code.
 		 */
+#if CONFIG_LIBUKPAGING
 		uk_paging_tlb_self_fence();
+#endif /* CONFIG_LIBUKPAGING */
 
 		uk_sched_thread_switch(next);
 		uk_lcpu_restore_irqf(flags);
@@ -991,15 +997,19 @@ static __noreturn void idle_thread_fn(void *argp)
 			 * path reaches user code only through the
 			 * schedule() fences.
 			 */
+#if CONFIG_LIBUKPAGING
 			uk_paging_tlb_self_fence();
 			uk_paging_tlb_halted_set(1);
+#endif /* CONFIG_LIBUKPAGING */
 
 			if (wake_up_time)
 				uk_lcpu_halt_irq_until(wake_up_time);
 			else
 				uk_lcpu_halt_irq();
 
+#if CONFIG_LIBUKPAGING
 			uk_paging_tlb_halted_set(0);
+#endif /* CONFIG_LIBUKPAGING */
 
 			/* handle pending events if any */
 			uk_lcpu_irqs_handle_pending();
