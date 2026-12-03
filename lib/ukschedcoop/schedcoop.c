@@ -175,12 +175,7 @@ static void schedcoop_runq_requeue(struct schedcoop *c, struct uk_thread *t)
 	 * queue, so its contention is the sched wake-contention signal.
 	 * [Ticket afeafc9837]
 	 */
-	{
-		__u64 ls_t0 = uk_lockstat_tsc();
-
-		ukarch_spin_lock(&c->qlock);
-		uk_lockstat_record_spin(UK_LS_SCHED_QLOCK, ls_t0);
-	}
+	uk_lockstat_spin_lock(&c->qlock, UK_LS_SCHED_QLOCK);
 #else
 	ukarch_spin_lock(&c->qlock);
 #endif
@@ -433,12 +428,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 	/* Representative qlock site: the per-CPU schedule() pick region.
 	 * [Ticket afeafc9837]
 	 */
-	{
-		__u64 ls_t0 = uk_lockstat_tsc();
-
-		ukarch_spin_lock(&c->qlock);
-		uk_lockstat_record_spin(UK_LS_SCHED_QLOCK, ls_t0);
-	}
+	uk_lockstat_spin_lock(&c->qlock, UK_LS_SCHED_QLOCK);
 #else
 	ukarch_spin_lock(&c->qlock);
 #endif

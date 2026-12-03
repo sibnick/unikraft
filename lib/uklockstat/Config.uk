@@ -3,16 +3,16 @@ menuconfig LIBUKLOCKSTAT
 	depends on HAVE_SMP
 	default n
 	help
-	  Opt-in per-lock contention counters (acquisitions, contended
-	  acquisitions, and blocked wait time in TSC cycles) for the
-	  kernel-wide locks the SMP workloads contend on: ukallocbbuddy
-	  b->lock, ukfallocbuddy bfa->lock, the ukvmem per-VAS vma-tree
-	  lock, ukpaging paging_lock, the schedcoop per-CPU qlock, the
-	  uksched affinity migration lock, and the ukmpi mailbox ring
-	  lock. The counters live in the locks' existing IRQ-off
-	  wrappers, so measurement does not change lock ordering or
-	  semantics, and the whole instrumentation compiles out to zero
-	  code when this option is off. [Ticket afeafc9837]
+	  Opt-in per-family counters for sampled lock acquisitions,
+	  observed failed attempts and acquire-path TSC cycles. Different
+	  lock instances share lock-free atomic counters. For opaque spin
+	  locks an initial trylock is added; this perturbs timing and a
+	  failed try is not an exact uninstrumented contention measure.
+	  Live snapshots are not transactional. The VAS lock can yield,
+	  and not all scheduler qlock sites are instrumented. TSC timing
+	  includes non-wait work at some sites and returns zero on non-x86.
+	  Lock order and IRQ discipline remain unchanged. Instrumentation
+	  compiles out when disabled. [Ticket afeafc9837]
 
 if LIBUKLOCKSTAT
 	config LIBUKLOCKSTAT_DUMP

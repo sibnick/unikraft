@@ -1,2 +1,3 @@
 uk_lockstat_add
+uk_lockstat_read
 uk_lockstat_dump
