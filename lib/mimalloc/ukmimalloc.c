@@ -93,8 +93,11 @@ void *_uk_mimalloc_segment_alloc(__sz size, __sz alignment)
 
 	num_pages = ALIGN_UP(size, (__sz)__PAGE_SIZE) >> __PAGE_SHIFT;
 	p = uk_palloc(mi_back, num_pages);
-	if (unlikely(!p))
+	if (unlikely(!p)) {
+		uk_pr_info("mi_dbg: segment_alloc(%zu B, %zu p) FAILED\n",
+			   (size_t)size, (size_t)num_pages);
 		return __NULL;
+	}
 
 	if (unlikely(alignment > (__sz)__PAGE_SIZE &&
 		     ((__uptr)p & (alignment - 1)) != 0)) {
@@ -452,6 +455,13 @@ struct uk_alloc *uk_mimalloc_create(struct uk_alloc *back)
 	 * overcommit, no decommit/purge (there is nothing to give
 	 * back), no large/huge OS pages, no arenas. [Ticket 26eb5c4d50] */
 	mi_option_set(mi_option_eager_commit, 1);
+	/* Nothing is lazy on a physically-backed heap: without this,
+	 * segments for the first allocations of every non-first thread
+	 * are requested with commit=false (eager_commit_delay default
+	 * 2), the prim answers ENOTSUP for !commit, and mi_malloc()
+	 * silently returns NULL on exactly the short-lived worker
+	 * threads this port exists to serve. [Ticket 26eb5c4d50] */
+	mi_option_set(mi_option_eager_commit_delay, 0);
 	mi_option_set(mi_option_arena_eager_commit, 1);
 	mi_option_set(mi_option_purge_decommits, 0);
 	mi_option_set(mi_option_purge_delay, -1);
