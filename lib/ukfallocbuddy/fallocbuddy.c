@@ -1507,14 +1507,7 @@ static inline unsigned long bfa_lock(struct buddy_framealloc *bfa)
 {
 	unsigned long flags = uk_lcpu_save_irqf();
 #if CONFIG_LIBUKLOCKSTAT
-	/* Opaque ukarch_spin_lock: classify a contended acquire by the
-	 * wait-cycle threshold -- an uncontended acquire is a single
-	 * test-and-set. [Ticket afeafc9837]
-	 */
-	__u64 ls_t0 = uk_lockstat_tsc();
-
-	ukarch_spin_lock(&bfa->lock);
-	uk_lockstat_record_spin(UK_LS_FALLOCBUDDY, ls_t0);
+	uk_lockstat_spin_lock(&bfa->lock, UK_LS_FALLOCBUDDY);
 #else
 	ukarch_spin_lock(&bfa->lock);
 #endif

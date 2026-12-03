@@ -48,12 +48,7 @@ static inline void *_do_mbox_recv(struct uk_mbox *m)
 	uk_pr_debug("Receive message from mailbox %p\n", m);
 	irqf = uk_lcpu_save_irqf();
 #if CONFIG_LIBUKLOCKSTAT
-	{
-		__u64 ls_t0 = uk_lockstat_tsc();
-
-		ukarch_spin_lock(&m->lock);
-		uk_lockstat_record_spin(UK_LS_MPI_MBOX, ls_t0);
-	}
+	uk_lockstat_spin_lock(&m->lock, UK_LS_MPI_MBOX);
 #else
 	ukarch_spin_lock(&m->lock);
 #endif
@@ -86,12 +81,7 @@ static inline void _do_mbox_post(struct uk_mbox *m, void *msg)
 
 	irqf = uk_lcpu_save_irqf();
 #if CONFIG_LIBUKLOCKSTAT
-	{
-		__u64 ls_t0 = uk_lockstat_tsc();
-
-		ukarch_spin_lock(&m->lock);
-		uk_lockstat_record_spin(UK_LS_MPI_MBOX, ls_t0);
-	}
+	uk_lockstat_spin_lock(&m->lock, UK_LS_MPI_MBOX);
 #else
 	ukarch_spin_lock(&m->lock);
 #endif

@@ -114,7 +114,7 @@ static unsigned long vmem_vas_lock(struct uk_vas *vas)
 			return 0;
 		}
 #if CONFIG_LIBUKLOCKSTAT
-		ls_spins++;
+		ls_spins = 1;
 #endif
 		if (uk_thread_current() != NULL && !uk_lcpu_irqs_disabled())
 			uk_sched_yield();
