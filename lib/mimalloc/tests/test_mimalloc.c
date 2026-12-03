@@ -20,7 +20,10 @@
 #include <uk/mimalloc.h>
 #include <uk/plat/time.h>
 #include <uk/print.h>
+#include <uk/sched.h>
 #include <uk/test.h>
+#include <uk/thread.h>
+#include <uk/wait.h>
 
 #include <mimalloc.h>
 
@@ -212,5 +215,269 @@ UK_TESTCASE(mimalloc, test_churn_bench)
 		   96u, (long long)(t1 - t0) / (10LL * n * 2));
 }
 #endif /* CONFIG_LIBUKALLOCBBUDDY */
+
+
+/*
+ * Thread-exit heap-growth measurement [Ticket 26eb5c4d50]
+ *
+ * Spawns short-lived threads that do a handful of mixed-size
+ * allocations (mode 1 adds one page through the forwarded page path),
+ * free everything they took, and exit. Whatever the early heap keeps
+ * after each round therefore belongs to the orphaned per-thread
+ * mimalloc heap, not to live objects: with no uk_thread exit hook
+ * wired, _mi_prim_thread_done_auto_done() is a no-op, thread ids are
+ * vended from a monotonic counter and never reused, heaps are never
+ * abandoned, and the segments they pulled from the early heap can
+ * never be reclaimed. The INFO rows are the growth curve; the
+ * exhaustion probe (dedicated build, CONFIG_LIBMIMALLOC_TEST_EXHAUST)
+ * finds the ceiling and the failure mode.
+ */
+
+struct uk_mi_churn_ctx {
+	volatile unsigned long done;	/* worker finished its work */
+	volatile unsigned long reaped;	/* scheduler GC released it */
+	volatile int allocfail;		/* worker-side allocation failure */
+	int mode;			/* 0: objects, 1: objects + palloc */
+	struct uk_waitq wq;		/* worker -> parent hand-off */
+};
+
+/*
+ * Runs on the scheduler's idle thread when the exited worker is
+ * garbage-collected (uk_sched_thread_gc): the point where its stack,
+ * TLS and thread struct are back in the heap. The parent must be
+ * blocked for the idle thread to get scheduled, so the wait below is
+ * a real sleep, not a yield loop.
+ */
+static void uk_mi_churn_gc(struct uk_thread *t, void *argp)
+{
+	struct uk_mi_churn_ctx *ctx = argp;
+
+	__atomic_add_fetch(&ctx->reaped, 1UL, __ATOMIC_RELEASE);
+	uk_waitq_wake_up_one(&ctx->wq);
+}
+
+static void __noreturn uk_mi_churn_worker(void *argp)
+{
+	struct uk_mi_churn_ctx *ctx = argp;
+	struct uk_alloc *a = uk_alloc_get_default();
+	static const __sz szs[4] = { 16, 128, 1024, 4096 };
+	void *p[4];
+	void *pg = __NULL;
+	unsigned int i;
+
+	for (i = 0; i < 4; i++) {
+		p[i] = uk_malloc(a, szs[i]);
+		if (unlikely(!p[i])) {
+			p[i] = __NULL;
+			__atomic_add_fetch(&ctx->allocfail, 1,
+					   __ATOMIC_RELAXED);
+			continue;
+		}
+		memset(p[i], 0x5A, szs[i]);
+	}
+	if (ctx->mode == 1) {
+		pg = uk_palloc(a, 1);
+		if (unlikely(!pg))
+			__atomic_add_fetch(&ctx->allocfail, 1,
+					   __ATOMIC_RELAXED);
+		else
+			memset(pg, 0x3C, __PAGE_SIZE);
+	}
+
+	/* Everything comes back before the thread leaves */
+	if (pg)
+		uk_pfree(a, pg, 1);
+	for (i = 0; i < 4; i++)
+		if (p[i])
+			uk_free(a, p[i]);
+
+	__atomic_add_fetch(&ctx->done, 1UL, __ATOMIC_RELEASE);
+	uk_sched_thread_exit2(uk_mi_churn_gc, ctx);
+}
+
+/*
+ * Spawn one short-lived worker and wait until the scheduler has
+ * released it (dtor ran: stack and TLS are back in the heap). Returns
+ * 0 on a clean exit, 1 if the worker hit allocation failures,
+ * -ENOMEM if the thread could not be created, -ETIMEDOUT otherwise.
+ */
+static int uk_mi_spawn_exit_once(int mode)
+{
+	static struct uk_mi_churn_ctx ctx;
+	struct uk_sched *s = uk_sched_current();
+	struct uk_thread *t;
+	__nsec deadline;
+
+	if (!s)
+		return -ENOTSUP;
+	ctx.done = 0;
+	ctx.reaped = 0;
+	ctx.allocfail = 0;
+	ctx.mode = mode;
+	uk_waitq_init(&ctx.wq);
+
+	t = uk_sched_thread_create_fn1(s, uk_mi_churn_worker, &ctx,
+				       16 * (__sz)__PAGE_SIZE, 0,
+				       false /* uktls */, false /* ectx */,
+				       "mi_churn", &ctx, NULL);
+	if (unlikely(!t))
+		return -ENOMEM;
+
+	/* Absolute deadline: 30 s from now */
+	deadline = ukplat_monotonic_clock() + 30 * (__nsec)1000000000LL;
+	uk_waitq_wait_event_deadline(&ctx.wq,
+		__atomic_load_n(&ctx.reaped, __ATOMIC_ACQUIRE) != 0,
+		deadline);
+	if (__atomic_load_n(&ctx.reaped, __ATOMIC_ACQUIRE) == 0)
+		return -ETIMEDOUT;
+	return ctx.allocfail ? 1 : 0;
+}
+
+#if CONFIG_LIBMIMALLOC_TEST_EXHAUST
+/*
+ * Destructive ceiling probe [Ticket 26eb5c4d50]: churn tiny-object
+ * threads until the early heap can no longer supply segments, record
+ * the first failure and what the kernel can still do afterwards. Run
+ * alone on a dedicated image.
+ */
+UK_TESTCASE(mimalloc, test_thread_exit_exhaust)
+{
+	struct uk_alloc *early = uk_mimalloc_early_heap();
+	struct uk_alloc *a = uk_alloc_get_default();
+	struct uk_mimalloc_stats st;
+	unsigned long long avail0, avail;
+	unsigned int made = 0, failat = 0, fails_after = 0;
+	void *p;
+	int rc;
+
+	UK_TEST_EXPECT(early != __NULL);
+	if (!early)
+		return;
+
+	uk_mimalloc_stats(&st);
+	avail0 = (unsigned long long)uk_alloc_pavailmem(early);
+	uk_pr_info("uktest:mimalloc exhaust: start avail=%lluMiB seg_alloc=%llu (big=%llu) tids=%llu mi_threads=%llu\n",
+		   avail0 >> 8,
+		   (unsigned long long)st.seg_alloc_cnt,
+		   (unsigned long long)st.seg_alloc_big,
+		   (unsigned long long)st.tid_vended,
+		   (unsigned long long)st.mi_threads);
+
+	while (made < 2048) {
+		rc = uk_mi_spawn_exit_once(0);
+		if (rc < 0) {
+			uk_pr_info("uktest:mimalloc exhaust: create/reap rc=%d after %u exits\n",
+				   rc, made);
+			break;
+		}
+		made++;
+		if (rc > 0) {
+			if (!failat) {
+				failat = made;
+				uk_pr_info("uktest:mimalloc exhaust: FIRST worker allocation failure at exit #%u\n",
+					   made);
+			}
+			fails_after++;
+			if (fails_after >= 10)
+				break;
+		}
+		if (made % 10 == 0) {
+			uk_mimalloc_stats(&st);
+			avail = (unsigned long long)uk_alloc_pavailmem(early);
+			uk_pr_info("uktest:mimalloc exhaust: exits=%u avail=%lluMiB tids=%llu mi_threads=%llu\n",
+				   made, avail >> 8,
+				   (unsigned long long)st.tid_vended,
+				   (unsigned long long)st.mi_threads);
+		}
+	}
+	uk_mimalloc_stats(&st);
+	avail = (unsigned long long)uk_alloc_pavailmem(early);
+	uk_pr_info("uktest:mimalloc exhaust: stop exits=%u first_fail_at=%u avail=%lluMiB seg_alloc=%llu (big=%llu) seg_free=%llu tids=%llu mi_threads=%llu\n",
+		   made, failat, avail >> 8,
+		   (unsigned long long)st.seg_alloc_cnt,
+		   (unsigned long long)st.seg_alloc_big,
+		   (unsigned long long)st.seg_free_cnt,
+		   (unsigned long long)st.tid_vended,
+		   (unsigned long long)st.mi_threads);
+
+	/* Post-mortem: is the still-running kernel degraded or dead? */
+	p = uk_malloc(a, 64);
+	uk_pr_info("uktest:mimalloc exhaust: post-exhaustion 64B uk_malloc: %s\n",
+		   p ? "OK" : "FAILED");
+	uk_free(a, p);
+	p = uk_palloc(a, 1);
+	uk_pr_info("uktest:mimalloc exhaust: post-exhaustion 1-page uk_palloc: %s\n",
+		   p ? "OK" : "FAILED");
+	if (p)
+		uk_pfree(a, p, 1);
+	UK_TEST_EXPECT(made > 0);
+}
+#endif /* CONFIG_LIBMIMALLOC_TEST_EXHAUST */
+
+UK_TESTCASE(mimalloc, test_thread_exit_growth)
+{
+	static const unsigned int ladder[] = { 10, 50, 100, 250 };
+	struct uk_alloc *early = uk_mimalloc_early_heap();
+	struct uk_mimalloc_stats st;
+	unsigned long long avail0, avail, seg_pages, seg_mib;
+	unsigned int mode, li, made, prev;
+	int rc;
+
+	UK_TEST_EXPECT(early != __NULL);
+	if (!early)
+		return;
+	UK_TEST_EXPECT(uk_sched_current() != __NULL);
+	if (!uk_sched_current())
+		return;
+
+	uk_mimalloc_stats(&st);
+	avail0 = (unsigned long long)uk_alloc_pavailmem(early);
+	uk_pr_info("uktest:mimalloc growth: baseline avail=%lluMiB seg_alloc=%llu (big=%llu) pages=%llu seg_free=%llu tids=%llu mi_threads=%llu\n",
+		   avail0 >> 8,
+		   (unsigned long long)st.seg_alloc_cnt,
+		   (unsigned long long)st.seg_alloc_big,
+		   (unsigned long long)st.seg_alloc_pages >> 8,
+		   (unsigned long long)st.seg_free_cnt,
+		   (unsigned long long)st.tid_vended,
+		   (unsigned long long)st.mi_threads);
+
+	for (mode = 0; mode < 2; mode++) {
+		made = 0;
+		for (li = 0; li < ARRAY_SIZE(ladder); li++) {
+			prev = made;
+			while (made < ladder[li]) {
+				rc = uk_mi_spawn_exit_once(mode);
+				if (rc < 0) {
+					uk_pr_info("uktest:mimalloc growth: mode=%u spawn/reap failed rc=%d at exit #%u, stopping\n",
+						   mode, rc, made + 1);
+					break;
+				}
+				if (rc > 0) {
+					uk_pr_info("uktest:mimalloc growth: mode=%u worker allocation failure at exit #%u, stopping\n",
+						   mode, made + 1);
+					made++;
+					break;
+				}
+				made++;
+			}
+			uk_mimalloc_stats(&st);
+			avail = (unsigned long long)uk_alloc_pavailmem(early);
+			seg_pages = (unsigned long long)st.seg_alloc_pages;
+			seg_mib = (seg_pages -
+				   (unsigned long long)st.seg_free_pages) >> 8;
+			uk_pr_info("uktest:mimalloc growth: mode=%u exits=%u (this step +%u) avail=%lluMiB (d=%lldMiB) seg_net=%lluMiB tids=%llu mi_threads=%llu\n",
+				   mode, made, made - prev, avail >> 8,
+				   ((long long)avail - (long long)avail0) >> 8,
+				   seg_mib,
+				   (unsigned long long)st.tid_vended,
+				   (unsigned long long)st.mi_threads);
+			if (made < ladder[li])
+				break;	/* stopped early: heap exhausted */
+		}
+	}
+	/* The case measures; it only asserts the plumbing ran. */
+	UK_TEST_EXPECT(made > 0);
+}
+
 
 uk_testsuite_register(mimalloc, NULL);
