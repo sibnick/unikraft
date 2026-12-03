@@ -1056,6 +1056,18 @@ static __noreturn void idle_thread_fn(void *argp)
 #if CONFIG_LIBUKXCPU
 			uk_xcpu_halt_post();
 #endif /* CONFIG_LIBUKXCPU */
+		} else {
+#if CONFIG_LIBUKXCPU
+			/* The halt intent was armed above, but the
+			 * idle deadline left this pass without
+			 * halting: undo the intent now. Left set, it
+			 * is a stale "this CPU is halted" signal and
+			 * senders raise needless coalesced IPIs
+			 * against a CPU that is fully running.
+			 * [Ticket 684061b6f5]
+			 */
+			uk_xcpu_halt_post();
+#endif /* CONFIG_LIBUKXCPU */
 		}
 
 		uk_lcpu_restore_irqf(flags);
@@ -1161,3 +1173,4 @@ err_free_c:
 err_out:
 	return NULL;
 }
+

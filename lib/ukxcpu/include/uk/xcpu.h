@@ -76,11 +76,12 @@ struct uk_xcpu_msg {
 
 /* Monotonic transport counters (relaxed updates; informational). */
 struct uk_xcpu_stats {
-	__u64 sent;         /* messages published into pair rings */
-	__u64 overflowed;   /* messages routed to overflow lists */
-	__u64 drained;      /* callbacks executed */
-	__u64 ipi_sent;     /* coalesced IPIs raised by this image */
-	__u64 ipi_rx;       /* coalesced IPIs taken by this image */
+	__u64 sent;	  /* messages published into pair rings */
+	__u64 overflowed; /* messages routed to overflow lists */
+	__u64 drained;	  /* callbacks executed */
+	__u64 ipi_sent;	  /* coalesced IPIs raised by this image */
+	__u64 ipi_rx;	  /* coalesced IPIs taken by this image */
+	__u64 halts;	  /* halts entered (armed pre-halt passes) */
 };
 
 /*
@@ -101,6 +102,14 @@ int uk_xcpu_init(void);
  * ring (overflow absorbs it, counted).
  */
 int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg);
+
+/* Non-zero while `cpu` has armed its halt intent (between the
+ * pre-halt check and the halt returning). Observation only: the
+ * answer is stale the moment it is returned; the transport itself
+ * never asks the target and keeps the Dekker pairing internally.
+ * Returns 0 for an out-of-range or not-yet-ready cpu.
+ */
+int uk_xcpu_target_halting(unsigned int cpu);
 
 /* Index of the calling CPU ([0, CONFIG_UKPLAT_CPU_MAXCOUNT)). */
 unsigned int uk_xcpu_self(void);

@@ -5,4 +5,5 @@ uk_xcpu_work_pending
 uk_xcpu_drain_self
 uk_xcpu_halt_pre
 uk_xcpu_halt_post
+uk_xcpu_target_halting
 uk_xcpu_get_stats
