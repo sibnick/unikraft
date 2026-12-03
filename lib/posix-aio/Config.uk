@@ -1,0 +1,38 @@
+menuconfig LIBPOSIX_AIO
+	bool "posix-aio: Linux native AIO (io_setup family)"
+	select LIBNOLIBC if !HAVE_LIBC
+	select LIBPOSIX_FDIO
+	select LIBPOSIX_FDTAB
+	select LIBUKALLOC
+	select LIBUKDEBUG
+	select LIBUKLOCK
+	select LIBUKSCHED
+	default n
+	help
+	  Implements the Linux native asynchronous I/O syscalls: io_setup,
+	  io_submit, io_getevents, io_destroy and io_cancel. Operations are
+	  executed synchronously inside io_submit() and their completions
+	  are queued per context for io_getevents(), with optional
+	  IOCB_FLAG_RESFD eventfd notification. Required by the nginx epoll
+	  start-up path (ngx_epoll_aio_init) and its file-AIO read/write
+	  method, which fail with ENOSYS on the syscall-shim stubs.
+	  [Ticket 5c8d6c3f46]
+
+if LIBPOSIX_AIO
+
+config LIBPOSIX_AIO_MAX_CONTEXTS
+	int "Maximum number of live AIO contexts"
+	default 64
+
+config LIBPOSIX_AIO_MAX_EVENTS
+	int "Maximum events accepted per AIO context"
+	default 4096
+
+config LIBPOSIX_AIO_TEST
+	bool "Enable tests"
+	default n
+	select LIBUKTEST
+	select LIBSYSCALL_SHIM
+	select LIBPOSIX_EVENTFD
+
+endif
