@@ -42,6 +42,9 @@ static int uk_paging_page_set_attr_inner(struct uk_pagetable *pt,
 #include <uk/plat/memory.h>
 #include <uk/plat/time.h>
 #include <uk/print.h>
+#if CONFIG_LIBUKLOCKSTAT
+#include <uk/lockstat.h>
+#endif
 #include <uk/pcpuvar.h>
 #include <uk/intctlr.h>
 #include <uk/pal/except.h>
@@ -1191,6 +1194,14 @@ static __spinlock paging_lock = UKARCH_SPINLOCK_INITIALIZER();
 static unsigned long paging_lock_acquire(void)
 {
 	unsigned long flags = uk_lcpu_save_irqf();
+#if CONFIG_LIBUKLOCKSTAT
+	/* Wait is timed across the whole acquire; the SMP wait loop below
+	 * sets ls_cont when it ever spins. Recorded after the lock is
+	 * ours, off the release path. [Ticket afeafc9837]
+	 */
+	__u64 ls_t0 = uk_lockstat_tsc();
+	int ls_cont = 0;
+#endif
 #if CONFIG_HAVE_SMP
 	unsigned int i;
 	unsigned int me_cpu = 0xffff;
@@ -1220,6 +1231,9 @@ static unsigned long paging_lock_acquire(void)
 				    pglock_owner_tid, pglock_owner_name + 1);
 				UK_BUG();
 			}
+#if CONFIG_LIBUKLOCKSTAT
+			ls_cont = 1;
+#endif
 			__asm__ __volatile__("pause");
 		}
 	}
@@ -1264,6 +1278,10 @@ static unsigned long paging_lock_acquire(void)
 	ukarch_spin_lock(&paging_lock);
 	uk_paging_tlb_self_fence();
 #endif /* CONFIG_HAVE_SMP */
+#if CONFIG_LIBUKLOCKSTAT
+	uk_lockstat_add(UK_LS_PAGING, uk_lockstat_tsc() - ls_t0,
+			ls_cont);
+#endif
 	return flags;
 }
 
