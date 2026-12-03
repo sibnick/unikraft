@@ -3,11 +3,11 @@
  * uklockstat implementation: per-lock contention counters plus an
  * optional boot-delayed report thread. [Ticket afeafc9837]
  *
- * The counters are only mutated inside the corresponding lock's
- * critical section (already IRQ-off and mutually exclusive per lock),
- * so plain volatile fields are enough; no atomics are needed on the
- * hot path. The dump thread only reads them, best-effort, once at the
- * configured delay. [Ticket afeafc9837]
+ * Distinct lock instances in the same family can be held concurrently,
+ * and vmem can also yield or be re-entered. Use lock-free atomics, not
+ * another lock, to avoid lost updates and lock-order/IRQ dependencies.
+ * Live dumps are not transactional across the three fields.
+ * [Ticket afeafc9837]
  */
 #include <uk/config.h>
 #include <uk/essentials.h>
@@ -33,14 +33,17 @@ static const char *const lockstat_names[UK_LS_COUNT] = {
 };
 
 struct uk_lockstat_counter {
-	volatile __u64 acq;
-	volatile __u64 contended;
-	volatile __u64 wait_cycles;
+	__u64 acq;
+	__u64 failed;
+	__u64 cycles;
 };
 
+/* A libatomic fallback could sleep or take an unknown lock in IRQ context. */
+_Static_assert(__atomic_always_lock_free(sizeof(__u64), 0),
+	       "uklockstat requires lock-free 64-bit atomics");
 static struct uk_lockstat_counter lockstat_counters[UK_LS_COUNT];
 
-void uk_lockstat_add(int id, __u64 wait_cycles, int contended)
+void uk_lockstat_add(int id, __u64 acquire_cycles, int failed)
 {
 	struct uk_lockstat_counter *ctr;
 
@@ -48,32 +51,41 @@ void uk_lockstat_add(int id, __u64 wait_cycles, int contended)
 		return;
 
 	ctr = &lockstat_counters[id];
-	ctr->acq++;
-	if (contended)
-		ctr->contended++;
-	ctr->wait_cycles += wait_cycles;
+	__atomic_fetch_add(&ctr->acq, 1, __ATOMIC_RELAXED);
+	if (failed)
+		__atomic_fetch_add(&ctr->failed, 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&ctr->cycles, acquire_cycles, __ATOMIC_RELAXED);
 }
 
-/*
- * One WARN line per slot so the table survives any log-level filter;
- * the runner greps the "lockstat:" tag. cont_pct and mean_wait_cy are
- * integer to keep uk_vsnprintf in its plain-%lu path. [Ticket
- * afeafc9837]
- */
+int uk_lockstat_read(int id, struct uk_lockstat_snapshot *out)
+{
+	struct uk_lockstat_counter *ctr;
+
+	if (id < 0 || id >= UK_LS_COUNT || !out)
+		return -1;
+	ctr = &lockstat_counters[id];
+	out->acq = __atomic_load_n(&ctr->acq, __ATOMIC_RELAXED);
+	out->failed = __atomic_load_n(&ctr->failed, __ATOMIC_RELAXED);
+	out->cycles = __atomic_load_n(&ctr->cycles, __ATOMIC_RELAXED);
+	return 0;
+}
+
+/* One WARN line per slot; snapshots while writers run are not coherent. */
 void uk_lockstat_dump(void)
 {
 	int i;
 
-	uk_pr_warn("lockstat: ===== SMP lock-contention baseline [Ticket afeafc9837] =====\n");
+	uk_pr_warn("lockstat: ===== SMP lock-contention baseline [Ticket "
+		   "afeafc9837] =====\n");
+	uk_pr_warn("lockstat: failed=observed failed attempt, cycles=acquire "
+		   "path; live snapshot non-transactional\n");
 	for (i = 0; i < UK_LS_COUNT; i++) {
-		unsigned long acq = (unsigned long)lockstat_counters[i].acq;
-		unsigned long cont = (unsigned long)lockstat_counters[i].contended;
-		unsigned long wait = (unsigned long)lockstat_counters[i].wait_cycles;
+		struct uk_lockstat_snapshot s;
 
-		uk_pr_warn("lockstat: %-26s acq=%lu cont=%lu cont_pct=%lu mean_wait_cy=%lu total_wait_cy=%lu\n",
-			   lockstat_names[i], acq, cont,
-			   acq ? (cont * 100UL) / acq : 0UL,
-			   acq ? wait / acq : 0UL, wait);
+		uk_lockstat_read(i, &s);
+		uk_pr_warn("lockstat: %-26s acq=%lu failed=%lu cycles=%lu\n",
+			   lockstat_names[i], (unsigned long)s.acq,
+			   (unsigned long)s.failed, (unsigned long)s.cycles);
 	}
 	uk_pr_warn("lockstat: ===== end =====\n");
 }

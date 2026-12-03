@@ -1,0 +1,4 @@
+config APPLOCKSTATTEST
+	bool "uklockstat SMP counter test"
+	default y
+	select LIBUKLOCKSTAT

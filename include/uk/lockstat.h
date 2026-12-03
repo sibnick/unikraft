@@ -5,11 +5,11 @@
  * When CONFIG_LIBUKLOCKSTAT is off this header expands to nothing, so
  * every instrumented lock site compiles to the exact same code as the
  * unmodified baseline: zero overhead when the knob is off. When on,
- * each instrumented lock records acquisitions, contended acquisitions,
- * and the blocked wait time (in TSC cycles) spent in the acquire path.
- * The accounting runs while the lock is already held, so the counters
- * need no atomics, and the cycle read only brackets the acquisition; it
- * never reorders or re-scopes the lock itself. [Ticket afeafc9837]
+ * each instrumented site records acquisitions, failed initial attempts,
+ * and elapsed acquire-path TSC cycles. Counters aggregate lock instances
+ * atomically. An initial trylock can perturb timing; its failure is an
+ * observed failed attempt, not an uninstrumented contention oracle.
+ * [Ticket afeafc9837]
  */
 #ifndef __UK_LOCKSTAT_H__
 #define __UK_LOCKSTAT_H__
@@ -19,6 +19,7 @@
 #if CONFIG_LIBUKLOCKSTAT
 
 #include <uk/arch/types.h>
+#include <uk/arch/spinlock.h>
 
 /*
  * Instrumented lock slots. The order MUST match lockstat_names[] in
@@ -36,18 +37,9 @@ enum uk_lockstat_id {
 };
 
 /*
- * Wait cycles above this bound classify an acquisition as contended.
- * An uncontended acquire of these locks is a single test-and-set, well
- * under a hundred cycles; a contended one spins for many thousands. The
- * try-lock sites that already observe their own spin pass an explicit
- * flag instead of relying on this threshold. [Ticket afeafc9837]
- */
-#define UK_LS_CONTENTION_CYCLES 300
-
-/*
- * Read the timestamp counter. rdtsc under IRQ-off is fine on x86. On a
- * non-x86 build it returns 0 so the acq / contended-by-spin counts
- * still work; the Gate G0 matrix is x86_64 only. [Ticket afeafc9837]
+ * Approximate acquire-path ticks: RDTSC is not serialized and a VAS
+ * waiter can yield and migrate, so these are not exact spin cycles.
+ * Non-x86 builds return zero. [Ticket afeafc9837]
  */
 static inline __u64 uk_lockstat_tsc(void)
 {
@@ -61,28 +53,40 @@ static inline __u64 uk_lockstat_tsc(void)
 #endif
 }
 
-/*
- * Explicit record: the caller knows the wait cycles and whether the
- * acquire had to spin. [Ticket afeafc9837]
- */
-void uk_lockstat_add(int id, __u64 wait_cycles, int contended);
+/* Record an acquisition and whether an attempt failed. */
+void uk_lockstat_add(int id, __u64 acquire_cycles, int failed);
 
 /*
- * Convenience for opaque ukarch_spin_lock sites: time t0 to now and
- * classify contended purely by the cycle threshold. [Ticket
- * afeafc9837]
+ * The enabled build probes with trylock once; after a failed attempt it
+ * uses the original blocking primitive. A failed try is observable, but
+ * can include an exclusive-store failure on arm64 and is not an exact
+ * measurement of the uninstrumented lock's behaviour. The caller must
+ * retain the original IRQ discipline and release the lock normally.
  */
-static inline void uk_lockstat_record_spin(int id, __u64 t0)
+static inline void uk_lockstat_spin_finish(__spinlock *lock, int id, __u64 t0,
+					   int failed)
 {
-	__u64 wait = uk_lockstat_tsc() - t0;
-
-	uk_lockstat_add(id, wait, wait > UK_LS_CONTENTION_CYCLES);
+	if (failed)
+		ukarch_spin_lock(lock);
+	uk_lockstat_add(id, uk_lockstat_tsc() - t0, failed);
 }
 
-/*
- * Print every slot (acq, contended %, mean wait cycles) via uk_pr_info.
- * [Ticket afeafc9837]
- */
+static inline void uk_lockstat_spin_lock(__spinlock *lock, int id)
+{
+	__u64 t0 = uk_lockstat_tsc();
+	int failed = !ukarch_spin_trylock(lock);
+
+	uk_lockstat_spin_finish(lock, id, t0, failed);
+}
+
+struct uk_lockstat_snapshot {
+	__u64 acq;
+	__u64 failed;
+	__u64 cycles;
+};
+
+/* Individual fields are atomic; a live snapshot is not transactional. */
+int uk_lockstat_read(int id, struct uk_lockstat_snapshot *out);
 void uk_lockstat_dump(void);
 
 #endif /* CONFIG_LIBUKLOCKSTAT */
