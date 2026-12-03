@@ -187,7 +187,10 @@ static inline int uk_pal_except_send_ipi(__u64 id, __u32 irq)
 	return uk_plat_native_except_send_ipi(id, irq);
 }
 
-/* [Ticket 8921c68fee] NMI for the TLB-shootdown fence. */
+/* [Ticket 8921c68fee] NMI for the TLB-shootdown fence.
+ * Do not call from an NMI handler: xAPIC destination and command are
+ * separate MMIO writes protected against maskable IRQs only.
+ */
 int uk_plat_native_except_send_nmi(__u64 id);
 
 static inline int uk_pal_except_send_nmi(__u64 id)
