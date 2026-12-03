@@ -23,6 +23,9 @@
 #include <uk/arch/spinlock.h>
 #include <uk/lcpu.h>
 #include <uk/print.h>
+#if CONFIG_LIBUKLOCKSTAT
+#include <uk/lockstat.h>
+#endif
 #include <uk/crash.h>
 #include <uk/sched.h>
 
@@ -74,6 +77,15 @@ static void *vmem_lock_token(void)
 static unsigned long vmem_vas_lock(struct uk_vas *vas)
 {
 	void *me = vmem_lock_token();
+#if CONFIG_LIBUKLOCKSTAT
+	/* Only the outermost (non-nested) acquire reaches the trylock
+	 * below, so this records outermost VAS acquires only, as the
+	 * baseline needs. ls_spins counts failed try-locks: >0 means
+	 * another CPU held the vma-tree lock. [Ticket afeafc9837]
+	 */
+	__u64 ls_t0 = uk_lockstat_tsc();
+	int ls_spins = 0;
+#endif
 
 	/* lock_owner can only be cleared by this very thread when it
 	 * is the owner, so the token check outside the spinlock is
@@ -94,8 +106,16 @@ static unsigned long vmem_vas_lock(struct uk_vas *vas)
 			 */
 			uk_paging_tlb_self_fence();
 #endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKLOCKSTAT
+			uk_lockstat_add(UK_LS_VMEM_VAS,
+					uk_lockstat_tsc() - ls_t0,
+					ls_spins > 0);
+#endif
 			return 0;
 		}
+#if CONFIG_LIBUKLOCKSTAT
+		ls_spins++;
+#endif
 		if (uk_thread_current() != NULL && !uk_lcpu_irqs_disabled())
 			uk_sched_yield();
 	}
