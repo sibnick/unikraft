@@ -1,0 +1,145 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/*
+ * Copyright (c) 2026, Unikraft GmbH and The Unikraft Authors.
+ * Licensed under the BSD-3-Clause License (the "License").
+ * You may not use this file except in compliance with the License.
+ */
+
+/*
+ * uk_xcpu: lock-free cross-CPU message transport. [Ticket 684061b6f5]
+ *
+ * SHAPE
+ *   One strictly single-producer/single-consumer ring per ordered CPU
+ *   pair (src -> dst) in statically reserved storage: a producer only
+ *   ever writes `tail` and the slots of its own pair, the consumer
+ *   only ever writes `head`. No CAS and no locks on the fast path. A
+ *   per-target pending bitmask (one bit per producer CPU) marks that
+ *   the target has undrained work. Notification is one coalesced IPI
+ *   vector, raised only while the target CPU has armed its halt
+ *   intent - i.e. it is halted or on the way to halting. A busy
+ *   target is not kicked: it drains at the next scheduler entry and
+ *   at the pre-halt check instead, so one IPI batches everything
+ *   enqueued during a single wake episode.
+ *
+ * CONTRACT (fire-and-forget)
+ *   - `uk_xcpu_send()` never blocks and never waits for the target.
+ *     It must not be called with `dst` naming the calling CPU;
+ *     same-CPU senders act on the message directly.
+ *   - Once sent, the message belongs to the destination. The
+ *     callback runs on the target CPU - in IPI context, at scheduler
+ *     entry, or in the pre-/post-halt path, possibly with interrupts
+ *     masked. It must not sleep or force a reschedule; it may take
+ *     interrupts-disabled spinlocks of its own. When the callback
+ *     returns, the message is dead as far as the producer is
+ *     concerned: only the callback may free or recycle it.
+ *   - Delivery is eventual, never immediate. Enqueue order is FIFO
+ *     per (src, dst) pair - including messages routed through the
+ *     overflow fallback - but the transport implies NO completion:
+ *     completion protocols (e.g. the TLB-shootdown generation/epoch
+ *     ack) stay with their consumers and layer their own ack on top.
+ *   - When a pair's ring is full, the message falls back to a
+ *     per-target overflow list behind a per-target interrupts-off
+ *     spinlock, counted in the stats. While a pair has overflowed
+ *     messages pending, later sends of the same pair also take the
+ *     list, so the per-pair FIFO survives a full ring.
+ */
+
+#ifndef __UK_XCPU_H__
+#define __UK_XCPU_H__
+
+#include <uk/config.h>
+
+#if CONFIG_HAVE_SMP
+
+#include <uk/arch/types.h>
+#include <uk/list.h>
+#include <uk/plat/config.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif /* __cplusplus */
+
+struct uk_xcpu_msg;
+
+/*
+ * A cross-CPU message. The caller fully owns it until `uk_xcpu_send()`
+ * returns: fill in `fn` (required) and `arg` right before sending.
+ * `link` is transport-private (overflow list); never touch the message
+ * again after a successful send.
+ */
+struct uk_xcpu_msg {
+	/* Runs on the destination CPU; see the contract above. */
+	void (*fn)(struct uk_xcpu_msg *msg);
+	void *arg;
+	struct uk_list_head link;
+};
+
+/* Monotonic transport counters (relaxed updates; informational). */
+struct uk_xcpu_stats {
+	__u64 sent;         /* messages published into pair rings */
+	__u64 overflowed;   /* messages routed to overflow lists */
+	__u64 drained;      /* callbacks executed */
+	__u64 ipi_sent;     /* coalesced IPIs raised by this image */
+	__u64 ipi_rx;       /* coalesced IPIs taken by this image */
+};
+
+/*
+ * Bring the transport up on the calling CPU. Idempotent: the first
+ * instance across the image registers the coalesced IPI handler and
+ * initializes the shared statics; later calls are cheap. Safe to call
+ * after `uk_intctlr` is up (per-CPU scheduler creation does it).
+ * Returns 0 on success, negative errno otherwise (with the transport
+ * degraded to its polled drain points).
+ */
+int uk_xcpu_init(void);
+
+/*
+ * Send `msg` to CPU `dst` without waiting. Returns 0 on success
+ * (the message is queued in the pair ring or on the target's
+ * overflow list), -EINVAL on bad arguments, negative errno if the
+ * transport is not functional. Never blocks, never fails on a full
+ * ring (overflow absorbs it, counted).
+ */
+int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg);
+
+/* Index of the calling CPU ([0, CONFIG_UKPLAT_CPU_MAXCOUNT)). */
+unsigned int uk_xcpu_self(void);
+
+/* 1 if this CPU has a pending-bit hint set (cheap scheduler hook
+ * gate); 0 otherwise. A 0 only says "no hint", not a proof of empty
+ * rings: full drains scan the real indices.
+ */
+int uk_xcpu_work_pending(void);
+
+/* Drain this CPU's rings and its overflow list. Bounded work per
+ * call; leftovers wait for the next drain point (schedule entry,
+ * pre-halt check, coalesced IPI). Re-entrant-safe: a nested call
+ * (e.g. an IPI landing mid-drain) returns immediately and the outer
+ * pass picks the work up. No-op before a successful `uk_xcpu_init()`.
+ */
+void uk_xcpu_drain_self(void);
+
+/*
+ * Pre-halt drain + Dekker pairing with `uk_xcpu_send()`. Call with
+ * interrupts masked, right before arming a real halt: publishes this
+ * CPU's halt intent, and either finds and drains pending work
+ * (returns 1: do NOT halt, re-evaluate the run loop) or returns 0 so
+ * the halt may proceed with the intent armed - any sender that
+ * enqueues afterwards sees the intent and raises the coalesced IPI.
+ */
+int uk_xcpu_halt_pre(void);
+
+/* Clear the halt intent after a halt returned and drain anything that
+ * raced in while halted.
+ */
+void uk_xcpu_halt_post(void);
+
+/* Snapshot the transport counters. */
+void uk_xcpu_get_stats(struct uk_xcpu_stats *st);
+
+#ifdef __cplusplus
+}
+#endif /* __cplusplus */
+
+#endif /* CONFIG_HAVE_SMP */
+#endif /* !__UK_XCPU_H__ */
