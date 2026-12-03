@@ -103,8 +103,7 @@ static __u64 rtc_epochoffset;
  * TSC clock specific.
  */
 
-/* Base time values at the last call to tscclock_monotonic(). */
-static __u64 time_base;
+/* Immutable TSC origin, initialized before secondary CPUs are started. */
 static __u64 tsc_base;
 
 /* Multiplier for converting TSC ticks to nsecs. (0.32) fixed point. */
@@ -203,19 +202,19 @@ static __u64 rtc_gettimeofday(void)
  */
 __u64 tscclock_monotonic(void)
 {
-	__u64 tsc_now, tsc_delta;
+	__u64 tsc_now = uk_arch_x86_64_rdtsc();
+	__u64 tsc_delta = tsc_now - tsc_base;
 
 	/*
-	 * Update time_base (monotonic time) and tsc_base (TSC time).
+	 * All CPUs read the same immutable origin. Updating a shared pair of
+	 * base values here races with other CPUs and interrupt handlers and
+	 * can make the clock move backwards. The full-width multiplication
+	 * supports a long-running TSC delta without periodic rebasing.
+	 * As before, this clock assumes a synchronized invariant TSC.
 	 */
-	tsc_now = uk_arch_x86_64_rdtsc();
-	tsc_delta = tsc_now - tsc_base;
 	if (tsc_delta >= UINT64_MAX / 2)
-		tsc_delta = 1;
-	time_base += uk_arch_x86_64_mul64_32(tsc_delta, tsc_mult);
-	tsc_base = tsc_now;
-
-	return time_base;
+		tsc_delta = 0;
+	return uk_arch_x86_64_mul64_32(tsc_delta, tsc_mult);
 }
 
 /*
@@ -269,11 +268,6 @@ int tscclock_init(void)
 	 *
 	 * (0.32) tsc_mult = UKARCH_NSEC_PER_SEC (32.32) / tsc_freq (32.0)
 	 *
-	 * Warning, do not print anything between TSC calibration and the
-	 * setting of tsc_mult: if CONFIG_LIBUKDEBUG_PRINT_TIME is enabled
-	 * this will trigger a reset of tsc_base via tscclock_monotonic
-	 * and delay the clock starting point.
-	 *
 	 * FIXME: this will overflow with small TSC frequencies. We should
 	 * probably calculate the TSC shift dynamically like solo5/hvt does.
 	 */
@@ -286,13 +280,11 @@ int tscclock_init(void)
 	 * Monotonic time begins at tsc_base (first read of TSC before
 	 * calibration).
 	 */
-	tscclock_monotonic();
-
 	/*
-	 * Compute RTC epoch offset by subtracting monotonic time_base from RTC
-	 * time at boot.
+	 * Compute RTC epoch offset by subtracting the elapsed monotonic time
+	 * from the RTC reading taken before calibration.
 	 */
-	rtc_epochoffset = rtc_boot - time_base;
+	rtc_epochoffset = rtc_boot - tscclock_monotonic();
 
 	/*
 	 * Initialise i8254 timer channel 0 to mode 4 (one shot).
