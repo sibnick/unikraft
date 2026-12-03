@@ -69,6 +69,7 @@
 
 UK_CTASSERT(UK_XCPU_NCPUS >= 2);
 UK_CTASSERT(UK_XCPU_NCPUS <= 64);
+UK_CTASSERT(UK_XCPU_RSIZE > 0);
 UK_CTASSERT((UK_XCPU_RSIZE & UK_XCPU_RMASK) == 0);
 
 /*
@@ -193,26 +194,29 @@ int uk_xcpu_init(void)
 			UK_INIT_LIST_HEAD(&uk_xcpu_ovf[i].list);
 			ukarch_spin_init(&uk_xcpu_ovf[i].lock);
 		}
-		/* On registration failure the image still works: the
-		 * vector wakes a halted CPU even with no handler
-		 * installed, so the post-halt drain keeps delivery
-		 * bounded. Degrade with one warning, never crash.
+		/* An unregistered interrupt cannot safely wake a halted CPU.
+		 * Do not publish readiness or accept messages on failure.
 		 */
 		rc = uk_intctlr_irq_register(CONFIG_LIBUKXCPU_IPC_IRQ,
 					     uk_xcpu_ipi_rx, NULL);
-		if (rc)
-			uk_pr_warn("ukxcpu: IPI IRQ %d register failed (%d): "
-				   "wakeup-only delivery\n",
+		if (rc) {
+			uk_pr_warn("ukxcpu: IPI IRQ %d registration failed (%d)\n",
 				   CONFIG_LIBUKXCPU_IPC_IRQ, rc);
-		rc = 0;
+			goto out_unlock;
+		}
 		uk_arch_wmb();
 		uk_store_n(&uk_xcpu_ready, 1);
 	}
+out_unlock:
 	ukarch_spin_unlock(&uk_xcpu_init_lock);
 	uk_lcpu_restore_irqf(flags);
 
 	return rc;
 }
+
+#if CONFIG_LIBUKXCPU_TEST
+extern void uk_xcpu_test_producer_hook(void);
+#endif
 
 /* Publish into the pair ring. Only ever called by the pair's
  * producer; `tail` and the slot write are ours, `head` is a
@@ -223,6 +227,10 @@ static int xcpu_push_ring(struct uk_xcpu_pair *p, struct uk_xcpu_msg *msg)
 	unsigned int tail = uk_load_n(&p->tail);
 	unsigned int head = uk_load_n(&p->head);
 
+	UK_ASSERT(uk_lcpu_irqs_disabled());
+#if CONFIG_LIBUKXCPU_TEST
+	uk_xcpu_test_producer_hook();
+#endif
 	if (tail - head >= UK_XCPU_RSIZE)
 		return 0;
 	p->slots[tail & UK_XCPU_RMASK] = msg;
@@ -243,9 +251,17 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 	if (!msg || !msg->fn)
 		return -EINVAL;
 
+	/* A thread and an interrupt on the same CPU are not two independent
+	 * ring producers: serialize them from source selection through
+	 * publication and notification. This also prevents CPU migration
+	 * while the producer slot is in use. NMI callers are unsupported.
+	 */
+	flags = uk_lcpu_save_irqf();
 	src = uk_xcpu_self();
-	if (src >= UK_XCPU_NCPUS || dst >= UK_XCPU_NCPUS || dst == src)
+	if (src >= UK_XCPU_NCPUS || dst >= UK_XCPU_NCPUS || dst == src) {
+		uk_lcpu_restore_irqf(flags);
 		return -EINVAL;
+	}
 
 	p = &uk_xcpu_pairs[src][dst];
 	if (likely(!uk_load_n(&p->ovf)) && xcpu_push_ring(p, msg)) {
@@ -257,18 +273,16 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 		 * keep the per-pair FIFO rule "while ovf is set, all
 		 * pair traffic flows through the list".
 		 */
-		flags = uk_lcpu_save_irqf();
 		ukarch_spin_lock(&uk_xcpu_ovf[dst].lock);
 		if (!uk_load_n(&p->ovf) && xcpu_push_ring(p, msg)) {
 			ukarch_spin_unlock(&uk_xcpu_ovf[dst].lock);
-			uk_lcpu_restore_irqf(flags);
 			uk_fetch_add_relax(&uk_xcpu_stats.sent, 1);
 		} else {
 			uk_list_add_tail(&msg->link, &uk_xcpu_ovf[dst].list);
-			uk_xcpu_ovf[dst].count++;
+			uk_store_n(&uk_xcpu_ovf[dst].count,
+				   uk_load_n(&uk_xcpu_ovf[dst].count) + 1);
 			uk_store_n(&p->ovf, 1);
 			ukarch_spin_unlock(&uk_xcpu_ovf[dst].lock);
-			uk_lcpu_restore_irqf(flags);
 			uk_fetch_add_relax(&uk_xcpu_stats.overflowed, 1);
 		}
 	}
@@ -293,6 +307,7 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 			uk_fetch_add_relax(&uk_xcpu_stats.ipi_sent, 1);
 	}
 
+	uk_lcpu_restore_irqf(flags);
 	return 0;
 }
 
@@ -343,9 +358,9 @@ static void xcpu_ovf_take(unsigned int dst, struct uk_list_head *batch)
 
 	flags = uk_lcpu_save_irqf();
 	ukarch_spin_lock(&o->lock);
-	if (o->count != 0) {
+	if (uk_load_n(&o->count) != 0) {
 		uk_list_splice_init(&o->list, batch);
-		o->count = 0;
+		uk_store_n(&o->count, 0);
 	}
 	ukarch_spin_unlock(&o->lock);
 	uk_lcpu_restore_irqf(flags);
@@ -381,7 +396,7 @@ static int xcpu_ovf_run(unsigned int dst, struct uk_list_head *batch)
 
 	flags = uk_lcpu_save_irqf();
 	ukarch_spin_lock(&o->lock);
-	if (o->count == 0)
+	if (uk_load_n(&o->count) == 0)
 		for (i = 0; i < UK_XCPU_NCPUS; i++)
 			uk_store_n(&uk_xcpu_pairs[i][dst].ovf, 0);
 	ukarch_spin_unlock(&o->lock);
@@ -428,6 +443,11 @@ static int xcpu_drain_scan(unsigned int me)
 	return work;
 }
 
+#if CONFIG_LIBUKXCPU_TEST
+/* Test-only synchronization at the empty-scan/hint-exchange seam. */
+extern int uk_xcpu_test_empty_hook(unsigned int cpu, unsigned int pass);
+#endif
+
 /* Drain until a scan found nothing and no new hint arrived; `bounded`
  * caps the passes for schedule-entry use.
  */
@@ -440,8 +460,11 @@ static void xcpu_drain_run(unsigned int me, int bounded)
 		int work = xcpu_drain_scan(me);
 
 		if (work) {
-			if (bounded && ++pass >= UK_XCPU_DRAIN_PASSES)
+			if (bounded && ++pass >= UK_XCPU_DRAIN_PASSES) {
+				/* A scan may have missed a concurrent publisher. */
+				uk_or(&uk_xcpu_pending[me].v, ~(__u64)0);
 				break;
+			}
 			continue;
 		}
 		/* A no-work scan may still trail a hint bit: the
@@ -456,10 +479,20 @@ static void xcpu_drain_run(unsigned int me, int bounded)
 		 * round. The atomic RMW is the fence that orders it
 		 * against concurrent publishes.
 		 */
+#if CONFIG_LIBUKXCPU_TEST
+		if (bounded && uk_xcpu_test_empty_hook(me, pass))
+			uk_or(&uk_xcpu_pending[me].v, (__u64)1);
+#endif
 		if (uk_exchange_n(&uk_xcpu_pending[me].v, 0) == 0)
 			break;
-		if (bounded && ++pass >= UK_XCPU_DRAIN_PASSES)
+		if (bounded && ++pass >= UK_XCPU_DRAIN_PASSES) {
+			/* The exchange consumed a hint that may describe a
+			 * message published after our scan. Preserve a hint
+			 * for the next scheduler or pre-halt drain.
+			 */
+			uk_or(&uk_xcpu_pending[me].v, ~(__u64)0);
 			break;
+		}
 	}
 }
 
