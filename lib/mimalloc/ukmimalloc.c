@@ -34,6 +34,7 @@
 #include <uk/mimalloc.h>
 #include <uk/plat/time.h>
 #include <uk/print.h>
+#include <uk/thread.h>
 
 #include <mimalloc.h>
 #include <mimalloc/internal.h>
@@ -69,13 +70,14 @@ static struct uk_alloc mi_fe;
  * mimalloc. [Ticket 26eb5c4d50] */
 static __u64 mi_tid_next;
 
+static __uk_tls __u64 mi_tls_id;
+
 unsigned long uk_mimalloc_thread_id(void)
 {
-	static __uk_tls __u64 tid;
-
-	if (unlikely(!tid))
-		tid = __atomic_add_fetch(&mi_tid_next, 4, __ATOMIC_RELAXED);
-	return (unsigned long)tid;
+	if (unlikely(!mi_tls_id))
+		mi_tls_id =
+		    __atomic_add_fetch(&mi_tid_next, 4, __ATOMIC_RELAXED);
+	return (unsigned long)mi_tls_id;
 }
 
 /*
@@ -133,11 +135,8 @@ void *_uk_mimalloc_segment_alloc(__sz size, __sz alignment)
 
 	num_pages = ALIGN_UP(size, (__sz)__PAGE_SIZE) >> __PAGE_SHIFT;
 	p = uk_palloc(mi_back, num_pages);
-	if (unlikely(!p)) {
-		uk_pr_info("mi_dbg: segment_alloc(%zu B, %zu p) FAILED\n",
-			   (size_t)size, (size_t)num_pages);
+	if (unlikely(!p))
 		return __NULL;
-	}
 
 	if (unlikely(alignment > (__sz)__PAGE_SIZE &&
 		     ((__uptr)p & (alignment - 1)) != 0)) {
@@ -551,6 +550,38 @@ struct uk_alloc *uk_mimalloc_create(struct uk_alloc *back)
 	    back);
 	return &mi_fe;
 }
+
+/*
+ * [PROTOTYPE - do not land without review] Thread-exit reclaim
+ * [Ticket 26eb5c4d50]
+ *
+ * Runs on the exiting thread itself from uk_thread_set_exited()
+ * (termtab path), while its TLS and stack are still live, and hands
+ * the per-thread mimalloc heap through the normal thread-done path:
+ * the backing heap is collected and abandoned (its segments join the
+ * subproc abandoned queue where visiting threads can steal them) and
+ * the thread-local heap metadata goes back to mimalloc's td cache.
+ *
+ * Caveats keeping this a measurement prototype: the term callback
+ * runs under the scheduler migration lock, which is not an
+ * environment mimalloc was designed to be entered from (remote-free
+ * paths take mimalloc locks outside any scheduler lock); a production
+ * fix should reclaim from the thread GC/release point or a pthread
+ * key destructor instead. The boot/root thread never terminates, so
+ * its static main heap is untouched; threads without unikraft TLS
+ * (no UKTLS flag) are skipped because their mimalloc thread id is not
+ * trustworthy.
+ */
+static void uk_mi_thread_term(struct uk_thread *t __unused)
+{
+	if (likely(mi_tls_id != 0)) {
+		mi_thread_done();
+		mi_tls_id = 0;
+	}
+}
+
+UK_THREAD_INIT_PRIO_FLAGS(0x0, uk_mi_thread_term, UK_PRIO_LATEST,
+			  UK_THREAD_INITF_UKTLS);
 
 int uk_mimalloc_switch_default(struct uk_alloc *early)
 {
