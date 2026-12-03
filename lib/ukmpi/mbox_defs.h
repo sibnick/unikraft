@@ -5,6 +5,9 @@
 #include <uk/semaphore.h>
 #include <uk/arch/spinlock.h>
 #include <uk/lcpu.h>
+#if CONFIG_LIBUKLOCKSTAT
+#include <uk/lockstat.h>
+#endif
 
 /*
  * NOTE: The definitions below are included by both isr-safe and normal
@@ -44,7 +47,16 @@ static inline void *_do_mbox_recv(struct uk_mbox *m)
 
 	uk_pr_debug("Receive message from mailbox %p\n", m);
 	irqf = uk_lcpu_save_irqf();
+#if CONFIG_LIBUKLOCKSTAT
+	{
+		__u64 ls_t0 = uk_lockstat_tsc();
+
+		ukarch_spin_lock(&m->lock);
+		uk_lockstat_record_spin(UK_LS_MPI_MBOX, ls_t0);
+	}
+#else
 	ukarch_spin_lock(&m->lock);
+#endif
 	UK_ASSERT(m->readpos != m->writepos);
 	ret = m->msgs[m->readpos];
 	m->readpos = (m->readpos + 1) % m->len;
@@ -73,7 +85,16 @@ static inline void _do_mbox_post(struct uk_mbox *m, void *msg)
 	UK_ASSERT(m);
 
 	irqf = uk_lcpu_save_irqf();
+#if CONFIG_LIBUKLOCKSTAT
+	{
+		__u64 ls_t0 = uk_lockstat_tsc();
+
+		ukarch_spin_lock(&m->lock);
+		uk_lockstat_record_spin(UK_LS_MPI_MBOX, ls_t0);
+	}
+#else
 	ukarch_spin_lock(&m->lock);
+#endif
 	m->msgs[m->writepos] = msg;
 	m->writepos = (m->writepos + 1) % m->len;
 	UK_ASSERT(m->readpos != m->writepos);

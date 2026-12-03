@@ -52,6 +52,9 @@
 #include <uk/bitops/bitscan.h>
 #include <uk/lcpu.h>
 #include <uk/print.h>
+#if CONFIG_LIBUKLOCKSTAT
+#include <uk/lockstat.h>
+#endif
 #include <uk/assert.h>
 #include <uk/list.h>
 #include <uk/paging.h>
@@ -103,9 +106,26 @@ static inline unsigned long bbuddy_lock(struct uk_bbpalloc *b)
 {
 	unsigned long flags = uk_lcpu_save_irqf();
 	unsigned int exp = 0;
+#if CONFIG_LIBUKLOCKSTAT
+	/* Acquire-side wait is timed here; the counter is updated once
+	 * the lock word is ours, so it stays off the release path. The
+	 * CAS loop only runs when another CPU held the lock, so a single
+	 * trip marks this acquisition contended. [Ticket afeafc9837]
+	 */
+	__u64 ls_t0 = uk_lockstat_tsc();
+	int ls_cont = 0;
+#endif
 
-	while (!uk_compare_exchange_n(&b->lock, &exp, 1u))
+	while (!uk_compare_exchange_n(&b->lock, &exp, 1u)) {
 		exp = 0;
+#if CONFIG_LIBUKLOCKSTAT
+		ls_cont = 1;
+#endif
+	}
+#if CONFIG_LIBUKLOCKSTAT
+	uk_lockstat_add(UK_LS_ALLOCBBUDDY, uk_lockstat_tsc() - ls_t0,
+			ls_cont);
+#endif
 
 	return flags;
 }

@@ -1,0 +1,38 @@
+menuconfig LIBUKLOCKSTAT
+	bool "uklockstat: SMP lock-contention instrumentation"
+	depends on HAVE_SMP
+	default n
+	help
+	  Opt-in per-lock contention counters (acquisitions, contended
+	  acquisitions, and blocked wait time in TSC cycles) for the
+	  kernel-wide locks the SMP workloads contend on: ukallocbbuddy
+	  b->lock, ukfallocbuddy bfa->lock, the ukvmem per-VAS vma-tree
+	  lock, ukpaging paging_lock, the schedcoop per-CPU qlock, the
+	  uksched affinity migration lock, and the ukmpi mailbox ring
+	  lock. The counters live in the locks' existing IRQ-off
+	  wrappers, so measurement does not change lock ordering or
+	  semantics, and the whole instrumentation compiles out to zero
+	  code when this option is off. [Ticket afeafc9837]
+
+if LIBUKLOCKSTAT
+	config LIBUKLOCKSTAT_DUMP
+		bool "Auto-report the counters after boot and stop the guest"
+		default y
+		help
+		  Spawn a kernel thread that sleeps DUMP_DELAY seconds,
+		  prints the per-lock table via uk_pr_info, and parks so
+		  the test runner can collect the serial log and kill the
+		  guest. Off means the counters are only visible through a
+		  direct uk_lockstat_dump() call (e.g. from a uktest).
+		  [Ticket afeafc9837]
+
+	config LIBUKLOCKSTAT_DUMP_DELAY_SEC
+		int "Seconds after boot before the auto-report fires"
+		depends on LIBUKLOCKSTAT_DUMP
+		default 8
+		help
+		  Wall-clock seconds the dump thread waits before printing.
+		  Set it longer than the benchmark's own run so the printed
+		  counters cover the whole contention window. [Ticket
+		  afeafc9837]
+endif
