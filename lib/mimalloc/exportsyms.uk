@@ -4,3 +4,4 @@ uk_mimalloc_get
 uk_mimalloc_early_heap
 uk_mimalloc_isr_malloc
 uk_mimalloc_isr_free
+uk_mimalloc_stats

@@ -30,6 +30,30 @@ extern "C" {
  * which defer cross-tier frees to thread context.
  */
 
+/*
+ * Segment-supply observers for the thread-exit heap-growth pre-check
+ * [Ticket 26eb5c4d50].
+ *
+ * seg_* count the chunks the mimalloc prim layer pulls from (or hands
+ * back to) the early heap; "big" chunks are full mimalloc segments
+ * (>= 4 MiB), the rest are per-thread heap metadata. tid_vended is the
+ * number of mimalloc thread ids handed out since boot (monotonic:
+ * ids are never recycled), mi_threads is mimalloc's own live-thread
+ * count (without a thread-exit hook it never decreases, so it tracks
+ * the number of heaps that stay abandoned).
+ */
+struct uk_mimalloc_stats {
+	__u64 seg_alloc_cnt;
+	__u64 seg_alloc_big;
+	__u64 seg_alloc_pages;
+	__u64 seg_free_cnt;
+	__u64 seg_free_pages;
+	__u64 tid_vended;
+	__u64 mi_threads;
+};
+
+void uk_mimalloc_stats(struct uk_mimalloc_stats *st);
+
 struct uk_alloc *uk_mimalloc_create(struct uk_alloc *back);
 int uk_mimalloc_switch_default(struct uk_alloc *early);
 struct uk_alloc *uk_mimalloc_get(void);

@@ -36,6 +36,7 @@
 #include <uk/print.h>
 
 #include <mimalloc.h>
+#include <mimalloc/internal.h>
 
 #define UK_MI_TIER_EARLY 0
 #define UK_MI_TIER_MIMALLOC 1
@@ -78,6 +79,45 @@ unsigned long uk_mimalloc_thread_id(void)
 }
 
 /*
+ * Segment-supply instrumentation [Ticket 26eb5c4d50]
+ *
+ * Observers for the thread-exit heap-growth pre-check: every chunk the
+ * prim layer pulls from (or hands back to) the early heap is counted,
+ * together with the thread ids the frontend has vended and mimalloc's
+ * own view of its live threads. Segment traffic is per-thread, not
+ * per-allocation, so the relaxed-atomic counters are off the hot path;
+ * the reporting side runs through uk_pr_info and is compiled out
+ * unless the INFO log level is enabled.
+ */
+#define MI_STAT_BIG_PAGES ((__u64)(0x400000 >> __PAGE_SHIFT))
+
+static __u64 mi_stat_alloc_cnt;
+static __u64 mi_stat_alloc_big;		/* chunks >= 4 MiB (mimalloc segs) */
+static __u64 mi_stat_alloc_pages;
+static __u64 mi_stat_free_cnt;
+static __u64 mi_stat_free_pages;
+
+void uk_mimalloc_stats(struct uk_mimalloc_stats *st)
+{
+	if (!st)
+		return;
+	/* Not a consistent snapshot: fine for growth-curve deltas. */
+	st->seg_alloc_cnt =
+	    __atomic_load_n(&mi_stat_alloc_cnt, __ATOMIC_RELAXED);
+	st->seg_alloc_big =
+	    __atomic_load_n(&mi_stat_alloc_big, __ATOMIC_RELAXED);
+	st->seg_alloc_pages =
+	    __atomic_load_n(&mi_stat_alloc_pages, __ATOMIC_RELAXED);
+	st->seg_free_cnt =
+	    __atomic_load_n(&mi_stat_free_cnt, __ATOMIC_RELAXED);
+	st->seg_free_pages =
+	    __atomic_load_n(&mi_stat_free_pages, __ATOMIC_RELAXED);
+	st->tid_vended =
+	    __atomic_load_n(&mi_tid_next, __ATOMIC_RELAXED) >> 2;
+	st->mi_threads = _mi_current_thread_count();
+}
+
+/*
  * Segment supply: mimalloc's unikraft prim carves whole power-of-two
  * page chunks from the early heap. The buddy system guarantees every
  * chunk of order o is aligned to o pages, which satisfies any alignment
@@ -106,6 +146,11 @@ void *_uk_mimalloc_segment_alloc(__sz size, __sz alignment)
 		uk_pfree(mi_back, p, num_pages);
 		return __NULL;
 	}
+	__atomic_add_fetch(&mi_stat_alloc_cnt, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&mi_stat_alloc_pages, num_pages,
+			   __ATOMIC_RELAXED);
+	if (num_pages >= MI_STAT_BIG_PAGES)
+		__atomic_add_fetch(&mi_stat_alloc_big, 1, __ATOMIC_RELAXED);
 	return p;
 }
 
@@ -117,6 +162,8 @@ void _uk_mimalloc_segment_free(void *ptr, __sz size)
 		return;
 	num_pages = ALIGN_UP(size, (__sz)__PAGE_SIZE) >> __PAGE_SHIFT;
 	uk_pfree(mi_back, ptr, num_pages);
+	__atomic_add_fetch(&mi_stat_free_cnt, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&mi_stat_free_pages, num_pages, __ATOMIC_RELAXED);
 }
 
 /*

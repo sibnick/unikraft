@@ -17,4 +17,14 @@ config LIBMIMALLOC_TEST
 	default n
 	select LIBUKTEST
 
+config LIBMIMALLOC_TEST_EXHAUST
+	bool "Enable thread-exit heap exhaustion probe (destructive)"
+	depends on LIBMIMALLOC_TEST
+	default n
+	help
+	  Adds the test_thread_exit_exhaust case: churns short-lived
+	  threads until the early heap runs dry and records what breaks.
+	  It consumes the whole boot heap and must run alone on a
+	  dedicated image; not part of the regular suite.
+
 endif
