@@ -237,8 +237,27 @@ ENTRY(lcpu_start32)
 	 * pages NX and, under a hypervisor, an NX PTE seen with NXE clear
 	 * is a reserved-bit violation that shuts the core down on its
 	 * first write.
+	 *
+	 * Program the whole EFER here, before paging is enabled, in one
+	 * write. A hypervisor guest cannot reprogram EFER after paging
+	 * is on without also writing the read-only LMA bit back, which
+	 * not every hypervisor accepts: a rejected WRMSR there faults
+	 * before any IDT exists and kills the core. Setting NXE with
+	 * LME in the pre-paging write is the standard Intel sequence
+	 * and legal on all of them. [Ticket d826397430]
+	 *
+	 * Probe CPUID 80000001H:EDX.NX first: CPUID clobbers EBX (and
+	 * EAX/ECX/EDX), so the EFER value must not be staged in any
+	 * register across the probe. [Ticket f05cbd814a]
 	 */
+	movl	$0x80000001, %eax
+	xorl	%ecx, %ecx
+	cpuid
 	movl	$EFER_BOOT32_SETTINGS, %eax
+	testl	$UK_ARCH_X86_64_CPUID81_NX, %edx
+	jz	1f
+	orl	$UK_ARCH_X86_64_EFER_NXE, %eax
+1:
 	xorl	%edx, %edx
 	movl	$UK_ARCH_X86_64_MSR_EFER, %ecx
 	wrmsr
@@ -330,28 +349,12 @@ ENTRY(lcpu_start64)
 	leaq	uk_lcpus(%rip), %rbp
 	addq	%rsp, %rbp
 
-	/* Enable the Execute Disable Bit now, in 64-bit mode, before the
-	 * kernel page tables below are loaded. The BSP and the APs both
-	 * enter lcpu_start32 from their boot paths, and KVM rejects an
-	 * EFER write that sets NXE while LME is clear: an early WRMSR in
-	 * 32-bit mode faults #GP before any IDT exists and triple-faults
-	 * the CPU. In long mode the write is legal for both cores. NXE
-	 * must be set before CR3: the live kernel tables mark data pages
-	 * NX, and with NXE clear KVM treats bit 63 as reserved and the
-	 * guest shuts down on the first walk of such an entry. Probe
-	 * CPUID 80000001H:EDX.NX so a CPU without the feature keeps the
-	 * old behavior. [Ticket f05cbd814a]
+	/* NXE is already programmed: lcpu_start32() wrote it together
+	 * with LME before paging was enabled (see the comment there).
+	 * Do not touch EFER from here: with paging active the read-only
+	 * LMA bit has to be written back as well and not every
+	 * hypervisor accepts that. [Ticket d826397430]
 	 */
-	movl	$0x80000001, %eax
-	xorl	%ecx, %ecx
-	cpuid
-	testl	$UK_ARCH_X86_64_CPUID81_NX, %edx
-	jz	4f
-	movl	$UK_ARCH_X86_64_MSR_EFER, %ecx
-	rdmsr
-	orl	$UK_ARCH_X86_64_EFER_NXE, %eax
-	wrmsr
-4:
 
 	/* The trampoline still runs on the boot page table (identity map
 	 * of the first 4GiB), but the kernel may have long since switched
