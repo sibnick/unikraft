@@ -626,6 +626,9 @@ unsigned int uk_allocpool_owner(struct uk_allocpool *p)
 
 void uk_allocpool_free(struct uk_allocpool *p)
 {
+	struct uk_alloc *a;
+	int rc;
+
 	/* If we do not have a parent, this pool was created with
 	 * uk_allocpool_init(). Such a pool cannot be free'd with
 	 * this function since we are not the owner of the allocation
@@ -633,16 +636,32 @@ void uk_allocpool_free(struct uk_allocpool *p)
 	UK_ASSERT(p->parent);
 
 #if CONFIG_HAVE_SMP
-	/* Bring foreign-CPU returns home before checking */
+	/* Bring foreign-CPU returns home before checking. Like take(),
+	 * release runs on the owner CPU only (asserted in _xcpu_drain).
+	 */
 	_xcpu_drain(p);
 #endif /* CONFIG_HAVE_SMP */
 
 	/* Make sure we got all objects back */
 	UK_ASSERT(p->free_obj_count == p->obj_count);
 
-	/* FIXME: Unregister `ukalloc` interface from `lib/ukalloc` */
-	/* TODO: Provide unregistration interface at `lib/ukalloc` */
-	UK_CRASH("Unregistering from `lib/ukalloc` not implemented.\n");
+	/*
+	 * uk_alloc_init_malloc() registered the pool's embedded uk_alloc
+	 * interface in the lib/ukalloc registry, so the entry must be
+	 * removed before the arena (which contains the registry node)
+	 * goes away, otherwise the registry keeps a dangling node.
+	 * Unregistration can only fail if the pool is somehow the
+	 * default allocator; that is a misuse of the pool API, and
+	 * leaking the arena is safer than leaving the registry entry
+	 * behind. [Ticket 30f5e4b2de]
+	 */
+	a = allocpool2ukalloc(p);
+	rc = uk_alloc_unregister(a);
+	if (unlikely(rc != 0)) {
+		uk_pr_err("%p: Cannot unregister pool allocator (%d), leaking arena\n",
+			  p, rc);
+		return;
+	}
 
 	uk_free(p->parent, p->base);
 }
