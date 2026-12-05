@@ -315,6 +315,7 @@ static void _xcpu_drain(struct uk_allocpool *p)
 {
 	struct uk_list_head drained;
 	struct uk_list_head *entry, *tmp;
+	unsigned int n = 0;
 	unsigned long flags;
 
 	UK_ASSERT(_pool_current_cpu() == p->owner_id);
@@ -330,13 +331,20 @@ static void _xcpu_drain(struct uk_allocpool *p)
 	flags = uk_lcpu_save_irqf();
 	UK_INIT_LIST_HEAD(&drained);
 	POOL_XCPU_LOCK(p);
-	if (p->xcpu_count != 0) {
+	if (p->xcpu_count != 0)
 		uk_list_splice_init(&p->xcpu_free, &drained);
-		p->xcpu_count = 0;
-	}
 	ukarch_spin_unlock(&p->xcpu_lock);
 
-	/* Owner-only bookkeeping: the main list is private to this CPU */
+	/* Owner-only bookkeeping: the main list is private to this CPU.
+	 * Publish before retiring: xcpu_count keeps the batch's number
+	 * until every object has been moved onto the free list, so an
+	 * observer of _pool_avail_count() never sees the batch sitting
+	 * in neither list. The old shape zeroed xcpu_count up front
+	 * and transiently undercounted while the move loop ran. The
+	 * final subtraction runs under the ingress lock because
+	 * foreign CPUs may have staged more objects meanwhile.
+	 * [Ticket 4ca1128fb3]
+	 */
 	uk_list_for_each_safe(entry, tmp, &drained)
 	{
 		void *obj = uk_list_entry(entry, struct free_obj, list);
@@ -344,6 +352,12 @@ static void _xcpu_drain(struct uk_allocpool *p)
 		_prepend_free_obj(p, obj);
 		uk_alloc_stats_count_free(allocpool2ukalloc(p), obj,
 					  p->obj_len);
+		n++;
+	}
+	if (n != 0) {
+		ukarch_spin_lock(&p->xcpu_lock);
+		p->xcpu_count -= n;
+		ukarch_spin_unlock(&p->xcpu_lock);
 	}
 	uk_lcpu_restore_irqf(flags);
 }
