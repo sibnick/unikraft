@@ -1,0 +1,2 @@
+$(eval $(call addlib_s,applockstattest,$(CONFIG_APPLOCKSTATTEST)))
+APPLOCKSTATTEST_SRCS-y += $(APPLOCKSTATTEST_BASE)/main.c
