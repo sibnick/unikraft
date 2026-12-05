@@ -45,7 +45,7 @@ struct uk_thread *pprocess_thread_main;
  *       An application should never get PID/TID 0 assigned.
  */
 static struct posix_thread *tid_thread[TIDMAP_SIZE];
-static unsigned long tid_map[UK_BITS_TO_LONGS(TIDMAP_SIZE)] = { [0] = 0x01UL };
+static unsigned long tid_map[UK_BITS_TO_LONGS(TIDMAP_SIZE)] = {[0] = 0x01UL};
 
 /* Process Table */
 struct posix_process *pid_process[TIDMAP_SIZE];
@@ -71,7 +71,8 @@ static inline pid_t find_free_tid(void)
 	}
 	if (found == TIDMAP_SIZE) {
 		/* no free PID */
-		uk_pr_err("Could not allocate TID: Out of TIDs (configured max: %d)\n",
+		uk_pr_err("Could not allocate TID: Out of TIDs (configured "
+			  "max: %d)\n",
 			  CONFIG_LIBPOSIX_PROCESS_MAX_PID);
 		return -1;
 	}
@@ -189,8 +190,8 @@ struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 		uk_pprocess_threads_unlock(pprocess, lflags);
 	}
 
-	uk_pr_debug("Process PID %d: New thread TID %d\n",
-		    (int) pprocess->pid, (int) pthread->tid);
+	uk_pr_debug("Process PID %d: New thread TID %d\n", (int)pprocess->pid,
+		    (int)pthread->tid);
 	return pthread;
 
 err_free_tid:
@@ -210,10 +211,9 @@ void pprocess_release_pthread(struct posix_thread *pthread)
 	UK_ASSERT(pthread->process);
 
 	struct posix_process *pprocess = pthread->process;
-	unsigned long lflags;
 
-	uk_pr_debug("pid %d: Release tid %d\n",
-		    pthread->process->pid, pthread->tid);
+	uk_pr_debug("pid %d: Release tid %d\n", pthread->process->pid,
+		    pthread->tid);
 
 	uk_thread_uktls_var(pthread->thread, pthread_self) = NULL;
 
@@ -257,10 +257,10 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 				      struct uk_thread *thread,
 				      struct uk_thread *parent)
 {
-	struct posix_thread  *parent_pthread  = NULL;
+	struct posix_thread *parent_pthread = NULL;
 	struct posix_process *parent_pprocess = NULL;
-	struct posix_thread  **pthread;
-	struct posix_thread  *_pthread;
+	struct posix_thread **pthread;
+	struct posix_thread *_pthread;
 	struct posix_process *pprocess;
 	struct posix_process *orig_pprocess;
 	int ret;
@@ -273,9 +273,9 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	if (parent)
 		parent_pthread = uk_thread_uktls_var(parent, pthread_self);
 	if (parent_pthread) {
-		 /* if we have a parent pthread,
-		  *  it must have a surrounding pprocess
-		  */
+		/* if we have a parent pthread,
+		 *  it must have a surrounding pprocess
+		 */
 		UK_ASSERT(parent_pthread->process);
 
 		parent_pprocess = parent_pthread->process;
@@ -290,8 +290,7 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	pprocess->_a = a;
 	UK_INIT_LIST_HEAD(&pprocess->threads);
 	UK_INIT_LIST_HEAD(&pprocess->dead_threads);
-	pprocess->threads_lock =
-		(__spinlock)UKARCH_SPINLOCK_INITIALIZER();
+	pprocess->threads_lock = (__spinlock)UKARCH_SPINLOCK_INITIALIZER();
 	UK_INIT_LIST_HEAD(&pprocess->children);
 
 	pprocess->state = POSIX_PROCESS_RUNNING;
@@ -360,7 +359,8 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 
 	/* Add to process table. No failure past this point. */
 	if (unlikely((unsigned long)pprocess->pid >= ARRAY_SIZE(pid_process))) {
-		uk_pr_err("Process limit reached, could not create new process\n");
+		uk_pr_err(
+		    "Process limit reached, could not create new process\n");
 		ret = -EAGAIN;
 		goto err_free_pprocess;
 	}
@@ -373,8 +373,8 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	pid_process[pprocess->pid] = pprocess;
 
 	uk_pr_debug("Process PID %d created (parent PID: %d)\n",
-		    (int) pprocess->pid,
-		    (int) ((pprocess->parent) ? pprocess->parent->pid : 0));
+		    (int)pprocess->pid,
+		    (int)((pprocess->parent) ? pprocess->parent->pid : 0));
 	return pprocess;
 
 err_free_pprocess:
@@ -411,21 +411,21 @@ static inline int raise_process_clone_event(struct uk_thread *child,
 	/* We pass the flags used when creating a new process
 	 * i.e. CLONE_VM | CLONE_VFORK | SIGCHLD.
 	 */
-	cl_args = (struct clone_args) {
-		.flags       = CLONE_VM | CLONE_VFORK,
-		.child_tid   = child_tid,
-		.parent_tid  = parent_tid,
-		.exit_signal = SIGCHLD,
+	cl_args = (struct clone_args){
+	    .flags = CLONE_VM | CLONE_VFORK,
+	    .child_tid = child_tid,
+	    .parent_tid = parent_tid,
+	    .exit_signal = SIGCHLD,
 	};
 
-	clone_data = (struct posix_process_clone_event_data) {
-		.cl_args = &cl_args,
-		.cl_args_len = sizeof(cl_args),
-		.child = child,
-		.parent = parent,
-		.ppid = parent_pid,
-		.pid = child_pid,
-		.tid = child_tid,
+	clone_data = (struct posix_process_clone_event_data){
+	    .cl_args = &cl_args,
+	    .cl_args_len = sizeof(cl_args),
+	    .child = child,
+	    .parent = parent,
+	    .ppid = parent_pid,
+	    .pid = child_pid,
+	    .tid = child_tid,
 	};
 
 	ret = pprocess_raise_clone_event(&clone_data);
@@ -438,8 +438,8 @@ static inline int raise_process_clone_event(struct uk_thread *child,
 }
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS
-pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn,
-			   int argc, const char *argv[])
+pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn, int argc,
+			   const char *argv[])
 {
 	struct posix_process_execve_event_data execve_data;
 	struct posix_process *child_process;
@@ -454,11 +454,9 @@ pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn,
 	UK_ASSERT(ukthread2tid(parent) > 0);
 
 	/* Create container thread */
-	child = uk_thread_create_container(uk_alloc_get_default(),
-					   s->a_stack,
-					   STACK_SIZE,
-					   s->a_auxstack, 0, s->a_uktls,
-					   false, "application", NULL, NULL);
+	child = uk_thread_create_container(
+	    uk_alloc_get_default(), s->a_stack, STACK_SIZE, s->a_auxstack, 0,
+	    s->a_uktls, false, "application", NULL, NULL);
 	if (unlikely(!child)) {
 		uk_pr_err("Could not create thread\n");
 		return -ENOMEM;
@@ -484,10 +482,10 @@ pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn,
 	}
 
 	/* Raise the execve event */
-	execve_data = (struct posix_process_execve_event_data) {
-		.thread = child,
-		.tid = ukthread2tid(child),
-		.pid = ukthread2pid(child),
+	execve_data = (struct posix_process_execve_event_data){
+	    .thread = child,
+	    .tid = ukthread2tid(child),
+	    .pid = ukthread2pid(child),
 	};
 	ret = pprocess_raise_execve_event(&execve_data);
 	if (unlikely(ret < 0)) {
@@ -496,10 +494,8 @@ pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn,
 	}
 
 	/* Schedule the process */
-	uk_thread_container_init_fn2(child,
-				     (uk_thread_fn2_t)fn,
-				     (void *)(unsigned long)argc,
-				     (void *)argv);
+	uk_thread_container_init_fn2(child, (uk_thread_fn2_t)fn,
+				     (void *)(unsigned long)argc, (void *)argv);
 	ret = uk_sched_thread_add(s, child);
 	if (unlikely(ret < 0)) {
 		uk_pr_err("Unable to add tid %d to scheduler (%d)\n",
@@ -537,9 +533,9 @@ void pprocess_release(struct posix_process *pprocess)
 	{
 		struct posix_thread *pt, *ptn;
 
-		uk_list_for_each_entry_safe(pt, ptn,
-					  &pprocess->dead_threads,
-					  thread_list_entry) {
+		uk_list_for_each_entry_safe(pt, ptn, &pprocess->dead_threads,
+					    thread_list_entry)
+		{
 			uk_list_del(&pt->thread_list_entry);
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 			pprocess_signal_tdesc_free(pt);
@@ -625,7 +621,7 @@ static void posix_thread_fini(struct uk_thread *thread)
 	pprocess_exit_pthread(pthread_self, POSIX_THREAD_EXITED, 0);
 
 	/* If last thread, also release the process */
-	if  (uk_list_empty(&pprocess->threads)) {
+	if (uk_list_empty(&pprocess->threads)) {
 		pprocess_exit(pprocess, POSIX_PROCESS_EXITED, 0);
 		/* UK_PID_INIT cannot be waited, release here */
 		if (pprocess->pid == UK_PID_INIT)
@@ -725,17 +721,17 @@ pid_t uk_sys_getppid(void)
 	UK_ASSERT(pthread_self->process);
 
 	if (!pthread_self->process->parent) {
-		 /* no parent, return 0 */
+		/* no parent, return 0 */
 		return 0;
 	}
 
 	return pthread_self->process->parent->pid;
 }
-#else  /* !CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
+#else /* !CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 
-#define UNIKRAFT_PID      1
-#define UNIKRAFT_TID      1
-#define UNIKRAFT_PPID     0
+#define UNIKRAFT_PID 1
+#define UNIKRAFT_TID 1
+#define UNIKRAFT_PPID 0
 
 pid_t uk_sys_getpid(void)
 {
