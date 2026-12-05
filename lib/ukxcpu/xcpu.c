@@ -131,13 +131,44 @@ struct uk_xcpu_dctx {
 	char pad[UK_ARCH_CACHE_LINE_SIZE - sizeof(__u64) - 1];
 } __align(UK_ARCH_CACHE_LINE_SIZE);
 
+/*
+ * Transport counters live one cache line per CPU, indexed by the
+ * owner. As one global struct they were a hot line hammered by
+ * `uk_fetch_add` on every send and every drained message, so every
+ * pair's producer and consumer fought for the same line - exactly
+ * the cross-CPU traffic the SPSC rings exist to remove. [Ticket
+ * 004dc02ae4]
+ *
+ * A row is written only by its owning CPU, and per field the writers
+ * are mutually exclusive by construction:
+ *   - `sent`/`overflowed`: `uk_xcpu_send()` only, which holds
+ *     interrupts off from source selection through the bump;
+ *   - `ipi_sent`/`notify_failed`/`notify_recovered`: send() and
+ *     `uk_xcpu_wake_retry()`, both bumping inside an IRQ-off window;
+ *   - `drained`: only inside a drain, guarded by `dctx.in_drain`, so
+ *     a same-CPU nested drain (IPI) returns before reaching a
+ *     counter;
+ *   - `halts`: the pre-halt pass only, interrupts masked;
+ *   - `ipi_rx`: the IPI handler only.
+ * NMI callers are unsupported by the transport anyway, so no bump can
+ * be torn on its own CPU and the increments need no atomic RMW. The
+ * snapshot functions read every row: an unsynchronized sum may lag a
+ * bump in flight (as the relaxed global counters could), but each
+ * bump completes before its own CPU's next SEQ_CST handshake, so
+ * delta checks across a delivery barrier are exact.
+ */
+UK_CTASSERT(sizeof(struct uk_xcpu_stats) <= UK_ARCH_CACHE_LINE_SIZE);
+struct uk_xcpu_stats_cpu {
+	struct uk_xcpu_stats s;
+} __align(UK_ARCH_CACHE_LINE_SIZE);
+
 static struct uk_xcpu_pair uk_xcpu_pairs[UK_XCPU_NCPUS][UK_XCPU_NCPUS] __align(
     UK_ARCH_CACHE_LINE_SIZE);
 static struct uk_xcpu_word uk_xcpu_pending[UK_XCPU_NCPUS];
 static struct uk_xcpu_word uk_xcpu_halting[UK_XCPU_NCPUS];
 static struct uk_xcpu_ovf uk_xcpu_ovf[UK_XCPU_NCPUS];
 static struct uk_xcpu_dctx uk_xcpu_dctx[UK_XCPU_NCPUS];
-static struct uk_xcpu_stats uk_xcpu_stats;
+static struct uk_xcpu_stats_cpu uk_xcpu_stats[UK_XCPU_NCPUS];
 
 static __spinlock uk_xcpu_init_lock;
 static volatile int uk_xcpu_ready;
@@ -166,21 +197,50 @@ int uk_xcpu_target_halting(unsigned int cpu)
 
 void uk_xcpu_get_stats(struct uk_xcpu_stats *st)
 {
+	unsigned int i;
+
 	if (!st)
 		return;
-	st->sent = uk_load_n(&uk_xcpu_stats.sent);
-	st->overflowed = uk_load_n(&uk_xcpu_stats.overflowed);
-	st->drained = uk_load_n(&uk_xcpu_stats.drained);
-	st->ipi_sent = uk_load_n(&uk_xcpu_stats.ipi_sent);
-	st->ipi_rx = uk_load_n(&uk_xcpu_stats.ipi_rx);
-	st->halts = uk_load_n(&uk_xcpu_stats.halts);
-	st->notify_failed = uk_load_n(&uk_xcpu_stats.notify_failed);
-	st->notify_recovered = uk_load_n(&uk_xcpu_stats.notify_recovered);
+	st->sent = st->overflowed = st->drained = 0;
+	st->ipi_sent = st->ipi_rx = st->halts = 0;
+	st->notify_failed = st->notify_recovered = 0;
+	for (i = 0; i < UK_XCPU_NCPUS; i++) {
+		st->sent += uk_load_n(&uk_xcpu_stats[i].s.sent);
+		st->overflowed += uk_load_n(&uk_xcpu_stats[i].s.overflowed);
+		st->drained += uk_load_n(&uk_xcpu_stats[i].s.drained);
+		st->ipi_sent += uk_load_n(&uk_xcpu_stats[i].s.ipi_sent);
+		st->ipi_rx += uk_load_n(&uk_xcpu_stats[i].s.ipi_rx);
+		st->halts += uk_load_n(&uk_xcpu_stats[i].s.halts);
+		st->notify_failed +=
+		    uk_load_n(&uk_xcpu_stats[i].s.notify_failed);
+		st->notify_recovered +=
+		    uk_load_n(&uk_xcpu_stats[i].s.notify_recovered);
+	}
+}
+
+int uk_xcpu_get_cpu_stats(unsigned int cpu, struct uk_xcpu_stats *st)
+{
+	if (!st || cpu >= UK_XCPU_NCPUS)
+		return -EINVAL;
+	st->sent = uk_load_n(&uk_xcpu_stats[cpu].s.sent);
+	st->overflowed = uk_load_n(&uk_xcpu_stats[cpu].s.overflowed);
+	st->drained = uk_load_n(&uk_xcpu_stats[cpu].s.drained);
+	st->ipi_sent = uk_load_n(&uk_xcpu_stats[cpu].s.ipi_sent);
+	st->ipi_rx = uk_load_n(&uk_xcpu_stats[cpu].s.ipi_rx);
+	st->halts = uk_load_n(&uk_xcpu_stats[cpu].s.halts);
+	st->notify_failed = uk_load_n(&uk_xcpu_stats[cpu].s.notify_failed);
+	st->notify_recovered =
+	    uk_load_n(&uk_xcpu_stats[cpu].s.notify_recovered);
+
+	return 0;
 }
 
 static int uk_xcpu_ipi_rx(void *args __maybe_unused)
 {
-	uk_fetch_add_relax(&uk_xcpu_stats.ipi_rx, 1);
+	unsigned int me = uk_xcpu_self();
+
+	if (likely(me < UK_XCPU_NCPUS))
+		uk_xcpu_stats[me].s.ipi_rx++;
 	uk_xcpu_drain_self();
 
 	return 1;
@@ -281,8 +341,8 @@ void uk_xcpu_wake_retry(void)
 		if (uk_load_n(&lcpu->state) < UK_LCPU_STATE_INIT)
 			continue;
 		if (xcpu_raise(dst) == 0) {
-			uk_fetch_add_relax(&uk_xcpu_stats.ipi_sent, 1);
-			uk_fetch_add_relax(&uk_xcpu_stats.notify_recovered, 1);
+			uk_xcpu_stats[me].s.ipi_sent++;
+			uk_xcpu_stats[me].s.notify_recovered++;
 		} else {
 			/* Still owed: keep the bit for a later pass. */
 			uk_or(&d->retry_wake, (__u64)1 << dst);
@@ -338,7 +398,7 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 
 	p = &uk_xcpu_pairs[src][dst];
 	if (likely(!uk_load_n(&p->ovf)) && xcpu_push_ring(p, msg)) {
-		uk_fetch_add_relax(&uk_xcpu_stats.sent, 1);
+		uk_xcpu_stats[src].s.sent++;
 	} else {
 		/* Overflow path (also the retry point when a producer
 		 * lost a race against a consumer clearing the sticky
@@ -349,14 +409,14 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 		ukarch_spin_lock(&uk_xcpu_ovf[dst].lock);
 		if (!uk_load_n(&p->ovf) && xcpu_push_ring(p, msg)) {
 			ukarch_spin_unlock(&uk_xcpu_ovf[dst].lock);
-			uk_fetch_add_relax(&uk_xcpu_stats.sent, 1);
+			uk_xcpu_stats[src].s.sent++;
 		} else {
 			uk_list_add_tail(&msg->link, &uk_xcpu_ovf[dst].list);
 			uk_store_n(&uk_xcpu_ovf[dst].count,
 				   uk_load_n(&uk_xcpu_ovf[dst].count) + 1);
 			uk_store_n(&p->ovf, 1);
 			ukarch_spin_unlock(&uk_xcpu_ovf[dst].lock);
-			uk_fetch_add_relax(&uk_xcpu_stats.overflowed, 1);
+			uk_xcpu_stats[src].s.overflowed++;
 		}
 	}
 
@@ -375,7 +435,7 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 
 		if (uk_load_n(&lcpu->state) >= UK_LCPU_STATE_INIT) {
 			if (xcpu_raise(dst) == 0) {
-				uk_fetch_add_relax(&uk_xcpu_stats.ipi_sent, 1);
+				uk_xcpu_stats[src].s.ipi_sent++;
 			} else {
 				/* The token is spent and no interrupt
 				 * is in flight: the wake is owed. The
@@ -385,8 +445,7 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 				 */
 				uk_or(&uk_xcpu_dctx[src].retry_wake,
 				      (__u64)1 << dst);
-				uk_fetch_add_relax(&uk_xcpu_stats.notify_failed,
-						   1);
+				uk_xcpu_stats[src].s.notify_failed++;
 			}
 		}
 	}
@@ -415,11 +474,17 @@ static int xcpu_drain_pair(unsigned int src, unsigned int dst)
 		UK_ASSERT(msg);
 		p->slots[head & UK_XCPU_RMASK] = NULL;
 		uk_store_n(&p->head, head + 1);
+		/* Count at dequeue, immediately before dispatch: the
+		 * bump is then program-ordered before anything the
+		 * callback publishes (receiver counters, acks), so a
+		 * delta check across a delivery barrier sees it
+		 * committed. [Ticket 004dc02ae4]
+		 */
+		uk_xcpu_stats[dst].s.drained++;
 		/* Callback contract: runs here, on the destination
 		 * CPU. `<uk/xcpu.h>` documents the rules.
 		 */
 		msg->fn(msg);
-		uk_fetch_add_relax(&uk_xcpu_stats.drained, 1);
 		work = 1;
 	}
 
@@ -470,8 +535,8 @@ static int xcpu_ovf_run(unsigned int dst, struct uk_list_head *batch)
 	{
 		msg = uk_list_entry(entry, struct uk_xcpu_msg, link);
 		uk_list_del(entry);
+		uk_xcpu_stats[dst].s.drained++;
 		msg->fn(msg);
-		uk_fetch_add_relax(&uk_xcpu_stats.drained, 1);
 		work = 1;
 	}
 
@@ -619,7 +684,7 @@ int uk_xcpu_halt_pre(void)
 	 */
 	uk_exchange_n(&uk_xcpu_halting[me].v, 1);
 	if (uk_load_n(&uk_xcpu_pending[me].v) == 0) {
-		uk_fetch_add_relax(&uk_xcpu_stats.halts, 1);
+		uk_xcpu_stats[me].s.halts++;
 		return 0;
 	}
 
