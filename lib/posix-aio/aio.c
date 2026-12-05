@@ -186,29 +186,44 @@ UK_SYSCALL_R_DEFINE(int, io_destroy, aio_context_t, ctx_id)
 {
 	struct uk_aio_ctx *ctx;
 
-	ctx = uk_aio_ctx_get(ctx_id);
+	if (ctx_id == 0 || ctx_id > UK_AIO_NR_SLOTS)
+		return -EINVAL;
+
+	/* Lookup and unlink under one acquisition of the slots lock:
+	 * exactly one CPU can take the slot, so exactly one CPU owns
+	 * the creation reference and drops it. A caller that finds the
+	 * slot already NULL reports -EINVAL, as Linux does for a
+	 * destroyed context.
+	 *
+	 * The lookup used to go through uk_aio_ctx_get(): two CPUs
+	 * racing in io_destroy() on the same ctx_id then both passed
+	 * the lookup before either dropped anything, and each dropped
+	 * the creation reference. With refs = 1 + 2 and four puts, the
+	 * extra decrements underflowed the count, freed the context
+	 * while the second destroyer was still putting it, and touched
+	 * the freed object (asserts and allocator metadata) afterwards.
+	 * [Ticket 8a428c9cdd]
+	 */
+	ukarch_spin_lock(&uk_aio_slots_lock);
+	ctx = uk_aio_slots[ctx_id - 1];
+	if (ctx)
+		uk_aio_slots[ctx_id - 1] = NULL;
+	ukarch_spin_unlock(&uk_aio_slots_lock);
 	if (!ctx)
 		return -EINVAL;
 
-	/* Unlink first so new callers fail with -EINVAL, then kill the
-	 * context. In-flight operations cannot exist (submits complete
-	 * before returning); waiters observe !ctx->live and unwind. The
-	 * reference taken above keeps the memory valid while waiters in
-	 * other syscalls still point at the context.
+	/* Kill the context. In-flight operations cannot exist (submits
+	 * complete before returning); waiters observe !ctx->live and
+	 * unwind. References taken by in-flight syscalls before the
+	 * unlink keep the context alive until their owners drop them.
 	 */
-	ukarch_spin_lock(&uk_aio_slots_lock);
-	if (uk_aio_slots[ctx_id - 1] == ctx)
-		uk_aio_slots[ctx_id - 1] = NULL;
-	ukarch_spin_unlock(&uk_aio_slots_lock);
-
 	uk_mutex_lock(&ctx->lock);
 	ctx->live = false;
 	uk_waitq_wake_up(&ctx->work);
 	uk_waitq_wake_up(&ctx->space);
 	uk_mutex_unlock(&ctx->lock);
 
-	uk_aio_ctx_put(ctx); /* creation reference */
-	uk_aio_ctx_put(ctx); /* our lookup reference */
+	uk_aio_ctx_put(ctx); /* creation reference, owned by the unlinker */
 	return 0;
 }
 
