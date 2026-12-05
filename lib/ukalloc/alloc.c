@@ -41,6 +41,10 @@
 #include <uk/assert.h>
 #include <uk/arch/limits.h>
 #include <uk/lcpu.h>
+#if CONFIG_HAVE_SMP
+#include <uk/arch/spinlock.h>
+#include <uk/lcpu/except.h>
+#endif /* CONFIG_HAVE_SMP */
 #include <uk/alloc.h>
 #include <uk/paging.h>
 
@@ -69,6 +73,49 @@
 
 struct uk_alloc *_uk_alloc_head;
 
+#if CONFIG_HAVE_SMP
+/*
+ * Registry lock. The allocator registry used to be mutated at boot only,
+ * before secondary CPUs were up. Pool-style allocators (per-queue netbuf
+ * pools on SMP) register their embedded `struct uk_alloc` at runtime on
+ * arbitrary CPUs and, once freed, unregister it again, so the list
+ * mutations must be serialized. IRQs are kept off around the lock
+ * following the allocator locking convention (same as the per-queue pool
+ * ingress handoff). The lock is off the allocation fast path: it covers
+ * registry mutations only.
+ * Caveat: the lock-free walkers (uk_alloc_foreach(), e.g.
+ * uk_alloc_availmem_total()) must not run concurrently with
+ * uk_alloc_unregister() of an allocator they may reach; diagnostic
+ * callers are expected to quiesce such teardown. [Ticket 30f5e4b2de]
+ */
+static struct __spinlock _uk_alloc_registry_lock =
+	UKARCH_SPINLOCK_INITIALIZER();
+
+static inline unsigned long _uk_alloc_registry_lock_irqf(void)
+{
+	unsigned long flags = uk_lcpu_save_irqf();
+
+	ukarch_spin_lock(&_uk_alloc_registry_lock);
+	return flags;
+}
+
+static inline void _uk_alloc_registry_unlock_irqf(unsigned long flags)
+{
+	ukarch_spin_unlock(&_uk_alloc_registry_lock);
+	uk_lcpu_restore_irqf(flags);
+}
+#else /* !CONFIG_HAVE_SMP */
+static inline unsigned long _uk_alloc_registry_lock_irqf(void)
+{
+	return 0;
+}
+
+static inline void _uk_alloc_registry_unlock_irqf(unsigned long flags
+						  __maybe_unused)
+{
+}
+#endif /* !CONFIG_HAVE_SMP */
+
 #if defined(CONFIG_LIBUKPCPUVAR) && CONFIG_LIBUKPCPUVAR
 /*
  * Per-CPU slot holding a pointer to this core's standalone
@@ -80,19 +127,55 @@ struct uk_alloc * __uk_pcpuvar uk_pcpuvar_percore_alloc;
 
 int uk_alloc_register(struct uk_alloc *a)
 {
-	struct uk_alloc *this = _uk_alloc_head;
+	struct uk_alloc *this;
+	unsigned long flags = _uk_alloc_registry_lock_irqf();
 
-	if (!_uk_alloc_head) {
+	this = _uk_alloc_head;
+	if (!this) {
 		_uk_alloc_head = a;
 		a->next = __NULL;
+		_uk_alloc_registry_unlock_irqf(flags);
 		return 0;
 	}
 
-	while (this && this->next)
+	while (this->next)
 		this = this->next;
 	this->next = a;
 	a->next = __NULL;
+	_uk_alloc_registry_unlock_irqf(flags);
 	return 0;
+}
+
+/*
+ * Remove a registered allocator from the registry. Required before
+ * freeing memory that contains a registered `struct uk_alloc`, otherwise
+ * the registry keeps a dangling node. Refusing to unregister the head
+ * protects uk_alloc_get_default() callers from losing the default
+ * allocator under their feet. [Ticket 30f5e4b2de]
+ */
+int uk_alloc_unregister(struct uk_alloc *a)
+{
+	struct uk_alloc *this, *prev = __NULL;
+	unsigned long flags;
+
+	if (!a)
+		return -EINVAL;
+
+	flags = _uk_alloc_registry_lock_irqf();
+	if (a == _uk_alloc_head) {
+		_uk_alloc_registry_unlock_irqf(flags);
+		return -EBUSY;
+	}
+	for (this = _uk_alloc_head; this; prev = this, this = this->next) {
+		if (this == a) {
+			prev->next = a->next;
+			a->next = __NULL;
+			_uk_alloc_registry_unlock_irqf(flags);
+			return 0;
+		}
+	}
+	_uk_alloc_registry_unlock_irqf(flags);
+	return -ENOENT;
 }
 
 /*
@@ -104,10 +187,12 @@ int uk_alloc_register(struct uk_alloc *a)
 int uk_alloc_set_default(struct uk_alloc *a)
 {
 	struct uk_alloc *this, *prev = __NULL;
+	unsigned long flags;
 
 	if (!a)
 		return -EINVAL;
 
+	flags = _uk_alloc_registry_lock_irqf();
 	for (this = _uk_alloc_head; this; prev = this, this = this->next)
 		if (this == a)
 			break;
@@ -115,15 +200,19 @@ int uk_alloc_set_default(struct uk_alloc *a)
 		/* not registered yet: prepend */
 		a->next = _uk_alloc_head;
 		_uk_alloc_head = a;
+		_uk_alloc_registry_unlock_irqf(flags);
 		return 0;
 	}
-	if (!prev)
+	if (!prev) {
+		_uk_alloc_registry_unlock_irqf(flags);
 		return 0;	/* already the default */
+	}
 
 	/* unlink from its current position, prepend */
 	prev->next = a->next;
 	a->next = _uk_alloc_head;
 	_uk_alloc_head = a;
+	_uk_alloc_registry_unlock_irqf(flags);
 	return 0;
 }
 
