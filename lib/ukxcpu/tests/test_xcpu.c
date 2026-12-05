@@ -1325,6 +1325,7 @@ UK_TESTCASE(ukxcpu, test_ipi_send_failure_recovery)
 #define SAT_POOLBASE 6144 /* 2 workers x SAT_BURST slots */
 
 static volatile unsigned int sat_round;
+static volatile __u64 sat_ready;
 static volatile __u64 sat_done;
 
 /* `peer` is the other worker's CPU: each worker floods the other 4x
@@ -1332,6 +1333,25 @@ static volatile __u64 sat_done;
  * provably fills and the counted overflow list takes the rest -
  * simultaneously in both directions. Slots are recycled only after
  * the round barrier proved the previous round was consumed.
+ *
+ * The bursts ride a worker-side gate: each worker announces itself
+ * in `sat_ready` and spins yield-free until both are announced, then
+ * both burst - so neither CPU reaches a drain point between the gate
+ * and the end of its burst, each pair ring is provably filled to
+ * capacity before its burst can end, and the overflow per round is
+ * at least 2 x (SAT_BURST - ring size) on every host. Without the
+ * gate a host-speed-dependent sleep cadence of an unrelated same-CPU
+ * thread (e.g. the persistent drain worker's 1 ms wake) can
+ * interleave schedule entries between the sender's pushes and turn
+ * the overflow criterion into a coin flip (observed: ovf +0 on a
+ * quiet host).
+ *
+ * The gate cannot be main-released: worker A is pinned to main's CPU
+ * (that is the 2-core scenario), and a spinning thread on the
+ * cooperative scheduler never yields, so main could not wake up to
+ * open the gate. With the worker-side handshake the spinning window
+ * is bounded by the peer's <= 1 ms wake, after which both workers
+ * publish and yield again.
  */
 struct sat_wctx {
 	struct wctx w;
@@ -1351,6 +1371,14 @@ static __noreturn void sat_worker(void *argp)
 		if (uk_load_n(&w_stop))
 			break;
 		seen = uk_load_n(&sat_round);
+		/* Worker gate: announce, then spin yield-free until
+		 * both workers are in (see the comment above).
+		 */
+		uk_fetch_add(&sat_ready, 1);
+		while (uk_load_n(&sat_ready) < 2 && !uk_load_n(&w_stop))
+			uk_arch_spinwait();
+		if (uk_load_n(&w_stop))
+			break;
 		xsend_seq(c->peer, c->w.poolbase, (seen - 1) * SAT_BURST,
 			  SAT_BURST, 0);
 		uk_fetch_add(&sat_done, 1);
@@ -1385,6 +1413,7 @@ UK_TESTCASE(ukxcpu, test_two_cpu_saturation)
 	uk_store_n(&w_exited, 0);
 	uk_store_n(&w_pinned, 0);
 	uk_store_n(&sat_round, 0);
+	uk_store_n(&sat_ready, 0);
 	uk_store_n(&sat_done, 0);
 	sat_ctx[ca].peer = cb;
 	sat_ctx[cb].peer = ca;
@@ -1403,6 +1432,7 @@ UK_TESTCASE(ukxcpu, test_two_cpu_saturation)
 	uk_xcpu_get_stats(&st0);
 	for (round = 1; round <= SAT_ROUNDS; round++) {
 		uk_store_n(&sat_done, 0);
+		uk_store_n(&sat_ready, 0);
 		uk_store_n(&sat_round, round);
 		if (xwait_u64(&sat_done, 2, XTEST_TMO)) {
 			uk_pr_err("ukxcpu sat: r%u senders stuck done=%llu\n",
@@ -1439,10 +1469,14 @@ UK_TESTCASE(ukxcpu, test_two_cpu_saturation)
 		  (unsigned long long)(st1.sent - st0.sent),
 		  (unsigned long long)uk_load_n(&rx_bad_seq), rc);
 	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
-	/* Both directions saturated their rings: the overflow path is
-	 * provably exercised (2 x rounds x (4-1) x ring size).
+	/* Both directions saturated their rings every round: the
+	 * spin gate guarantees the peer cannot drain mid-burst, so
+	 * each pair must overflow (SAT_BURST - ring size) messages
+	 * per round on every host.
 	 */
-	UK_TEST_EXPECT(st1.overflowed - st0.overflowed > 0);
+	UK_TEST_EXPECT(st1.overflowed - st0.overflowed >=
+		       (__u64)SAT_ROUNDS * 2 *
+			   (SAT_BURST - CONFIG_LIBUKXCPU_RING_SIZE));
 	UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
 	UK_TEST_EXPECT(uk_load_n(&rx_bad_dst) == 0);
 	UK_TEST_EXPECT(uk_load_n(&rx_bad_src) == 0);
