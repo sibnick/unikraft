@@ -5,14 +5,18 @@ menuconfig LIBUKLOCKSTAT
 	help
 	  Opt-in per-family counters for sampled lock acquisitions,
 	  observed failed attempts and acquire-path TSC cycles. Different
-	  lock instances share lock-free atomic counters. For opaque spin
+	  lock instances share lock-free atomic counters; each family
+	  counter occupies its own cache line. For opaque spin
 	  locks an initial trylock is added; this perturbs timing and a
 	  failed try is not an exact uninstrumented contention measure.
 	  Live snapshots are not transactional. The VAS lock can yield,
 	  and not all scheduler qlock sites are instrumented. TSC timing
-	  includes non-wait work at some sites and returns zero on non-x86.
+	  includes non-wait work at some sites, clamps negative deltas
+	  from TSC skew to zero, and returns zero on non-x86.
 	  Lock order and IRQ discipline remain unchanged. Instrumentation
-	  compiles out when disabled. [Ticket afeafc9837]
+	  compiles out when disabled. Guests that never yield must drive
+	  the report from their poll loop with uk_lockstat_poll(); see
+	  lib/uklockstat/README.md. [Ticket afeafc9837, e3952f3330]
 
 if LIBUKLOCKSTAT
 	config LIBUKLOCKSTAT_DUMP
@@ -20,11 +24,16 @@ if LIBUKLOCKSTAT
 		default y
 		help
 		  Spawn a kernel thread that sleeps DUMP_DELAY seconds,
-		  prints the per-lock table via uk_pr_info, and parks so
+		  prints the per-lock table via uk_pr_warn, and parks so
 		  the test runner can collect the serial log and kill the
-		  guest. Off means the counters are only visible through a
-		  direct uk_lockstat_dump() call (e.g. from a uktest).
-		  [Ticket afeafc9837]
+		  guest. A main() that never yields starves this thread
+		  under schedcoop; such busy-poll guests must call
+		  uk_lockstat_poll() from their poll loop instead, which
+		  fires the same one-shot report at the same deadline.
+		  Off means the counters are only visible through a
+		  direct uk_lockstat_dump() call (e.g. from a uktest) or a
+		  uk_lockstat_poll() that then never fires.
+		  [Ticket afeafc9837, e3952f3330]
 
 	config LIBUKLOCKSTAT_DUMP_DELAY_SEC
 		int "Seconds after boot before the auto-report fires"
