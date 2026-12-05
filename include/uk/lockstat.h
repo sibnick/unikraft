@@ -104,5 +104,15 @@ struct uk_lockstat_snapshot {
 int uk_lockstat_read(int id, struct uk_lockstat_snapshot *out);
 void uk_lockstat_dump(void);
 
+/*
+ * Cooperative dump hook for busy-poll guests: ukschedcoop does not
+ * preempt a main() that never yields, so the auto-dump thread
+ * starves there. Call this from the application poll loop and it
+ * fires the same one-shot boot-delayed dump once the deadline is
+ * past. No-op when CONFIG_LIBUKLOCKSTAT_DUMP=n. See
+ * lib/uklockstat/README.md. [Ticket e3952f3330]
+ */
+void uk_lockstat_poll(void);
+
 #endif /* CONFIG_LIBUKLOCKSTAT */
 #endif /* __UK_LOCKSTAT_H__ */
