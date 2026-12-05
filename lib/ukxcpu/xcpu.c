@@ -57,15 +57,15 @@
 #include <uk/print.h>
 #include <uk/xcpu.h>
 
-#define UK_XCPU_NCPUS		CONFIG_UKPLAT_CPU_MAXCOUNT
-#define UK_XCPU_RSIZE		CONFIG_LIBUKXCPU_RING_SIZE
-#define UK_XCPU_RMASK		(UK_XCPU_RSIZE - 1)
+#define UK_XCPU_NCPUS CONFIG_UKPLAT_CPU_MAXCOUNT
+#define UK_XCPU_RSIZE CONFIG_LIBUKXCPU_RING_SIZE
+#define UK_XCPU_RMASK (UK_XCPU_RSIZE - 1)
 /* Bounded scan passes per drain call: under sustained traffic the
  * remainder is picked up by the next drain point instead of pinning
  * a schedule() call to one CPU's inbox. The pre-halt check drains
  * unbounded - there the CPU has nothing else to do.
  */
-#define UK_XCPU_DRAIN_PASSES	8
+#define UK_XCPU_DRAIN_PASSES 8
 
 UK_CTASSERT(UK_XCPU_NCPUS >= 2);
 UK_CTASSERT(UK_XCPU_NCPUS <= 64);
@@ -111,10 +111,8 @@ struct uk_xcpu_ovf {
 	struct __spinlock lock;
 	struct uk_list_head list;
 	volatile unsigned int count;
-	char pad[UK_ARCH_CACHE_LINE_SIZE
-	     - sizeof(struct __spinlock)
-	     - sizeof(struct uk_list_head)
-	     - sizeof(unsigned int)];
+	char pad[UK_ARCH_CACHE_LINE_SIZE - sizeof(struct __spinlock) -
+		 sizeof(struct uk_list_head) - sizeof(unsigned int)];
 } __align(UK_ARCH_CACHE_LINE_SIZE);
 
 /* Consumer-private drain guard: prevents an IPI handler from
@@ -126,8 +124,8 @@ struct uk_xcpu_dctx {
 	char pad[UK_ARCH_CACHE_LINE_SIZE - 1];
 } __align(UK_ARCH_CACHE_LINE_SIZE);
 
-static struct uk_xcpu_pair uk_xcpu_pairs[UK_XCPU_NCPUS][UK_XCPU_NCPUS]
-	__align(UK_ARCH_CACHE_LINE_SIZE);
+static struct uk_xcpu_pair uk_xcpu_pairs[UK_XCPU_NCPUS][UK_XCPU_NCPUS] __align(
+    UK_ARCH_CACHE_LINE_SIZE);
 static struct uk_xcpu_word uk_xcpu_pending[UK_XCPU_NCPUS];
 static struct uk_xcpu_word uk_xcpu_halting[UK_XCPU_NCPUS];
 static struct uk_xcpu_ovf uk_xcpu_ovf[UK_XCPU_NCPUS];
@@ -151,6 +149,14 @@ int uk_xcpu_work_pending(void)
 	return uk_load_n(&uk_xcpu_pending[me].v) != 0;
 }
 
+int uk_xcpu_target_halting(unsigned int cpu)
+{
+	if (unlikely(!uk_load_n(&uk_xcpu_ready) ||
+		     cpu >= CONFIG_UKPLAT_CPU_MAXCOUNT))
+		return 0;
+	return uk_load_n(&uk_xcpu_halting[cpu].v) != 0;
+}
+
 void uk_xcpu_get_stats(struct uk_xcpu_stats *st)
 {
 	if (!st)
@@ -160,6 +166,7 @@ void uk_xcpu_get_stats(struct uk_xcpu_stats *st)
 	st->drained = uk_load_n(&uk_xcpu_stats.drained);
 	st->ipi_sent = uk_load_n(&uk_xcpu_stats.ipi_sent);
 	st->ipi_rx = uk_load_n(&uk_xcpu_stats.ipi_rx);
+	st->halts = uk_load_n(&uk_xcpu_stats.halts);
 }
 
 static int uk_xcpu_ipi_rx(void *args __maybe_unused)
@@ -257,8 +264,7 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 			uk_lcpu_restore_irqf(flags);
 			uk_fetch_add_relax(&uk_xcpu_stats.sent, 1);
 		} else {
-			uk_list_add_tail(&msg->link,
-					 &uk_xcpu_ovf[dst].list);
+			uk_list_add_tail(&msg->link, &uk_xcpu_ovf[dst].list);
 			uk_xcpu_ovf[dst].count++;
 			uk_store_n(&p->ovf, 1);
 			ukarch_spin_unlock(&uk_xcpu_ovf[dst].lock);
@@ -273,7 +279,7 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 	 * IPI; everything else drains at its own next drain point.
 	 */
 	uk_or(&uk_xcpu_pending[dst].v, (__u64)1 << src);
-	if (uk_load_n(&uk_xcpu_halting[dst].v)) {
+	if (uk_exchange_n(&uk_xcpu_halting[dst].v, 0)) {
 		/* Skip CPUs that went away: a HALTED/OFFLINE target
 		 * cannot take an IPI, and its messages (if any) stay
 		 * where they are, like everything else it left behind.
@@ -282,8 +288,8 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 
 		if (uk_load_n(&lcpu->state) >= UK_LCPU_STATE_INIT &&
 		    uk_pal_except_send_ipi(
-			    uk_pcpuvar_lval(dst, uk_pcpuvar_cpu_id),
-			    CONFIG_LIBUKXCPU_IPC_IRQ) == 0)
+			uk_pcpuvar_lval(dst, uk_pcpuvar_cpu_id),
+			CONFIG_LIBUKXCPU_IPC_IRQ) == 0)
 			uk_fetch_add_relax(&uk_xcpu_stats.ipi_sent, 1);
 	}
 
@@ -321,61 +327,102 @@ static int xcpu_drain_pair(unsigned int src, unsigned int dst)
 	return work;
 }
 
-static int xcpu_drain_ovf(unsigned int dst)
+/* Overflow batch take: detach the whole list without dispatching.
+ * Entries published before the splice end up in `batch`; the sticky
+ * flags stay set, so no latched pair can publish to its ring until
+ * the batch is dispatched below.
+ */
+static void xcpu_ovf_take(unsigned int dst, struct uk_list_head *batch)
 {
 	struct uk_xcpu_ovf *o = &uk_xcpu_ovf[dst];
-	struct uk_list_head drained;
+	unsigned long flags;
+
+	UK_INIT_LIST_HEAD(batch);
+	if (uk_load_n(&o->count) == 0)
+		return;
+
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&o->lock);
+	if (o->count != 0) {
+		uk_list_splice_init(&o->list, batch);
+		o->count = 0;
+	}
+	ukarch_spin_unlock(&o->lock);
+	uk_lcpu_restore_irqf(flags);
+}
+
+/* Dispatch a taken batch, then restart the ring rule - but only if
+ * no producer latched a new list entry while the batch was in
+ * flight; if one did, the latch must stay up until a later batch
+ * takes it, or a newer ring message could overtake the stranded
+ * entry.
+ */
+static int xcpu_ovf_run(unsigned int dst, struct uk_list_head *batch)
+{
+	struct uk_xcpu_ovf *o = &uk_xcpu_ovf[dst];
 	struct uk_list_head *entry, *tmp;
 	struct uk_xcpu_msg *msg;
 	unsigned long flags;
 	unsigned int i;
-
-	if (uk_load_n(&o->count) == 0)
-		return 0;
-
-	UK_INIT_LIST_HEAD(&drained);
-	flags = uk_lcpu_save_irqf();
-	ukarch_spin_lock(&o->lock);
-	if (o->count != 0) {
-		uk_list_splice_init(&o->list, &drained);
-		o->count = 0;
-		/* The pair FIFO rule can restart from the rings: the
-		 * list this splice drained only ever held messages
-		 * older than anything still to come.
-		 */
-		for (i = 0; i < UK_XCPU_NCPUS; i++)
-			uk_store_n(&uk_xcpu_pairs[i][dst].ovf, 0);
-	}
-	ukarch_spin_unlock(&o->lock);
-	uk_lcpu_restore_irqf(flags);
+	int work = 0;
 
 	/* Run detached: no lock is held across a callback. */
-	uk_list_for_each_safe(entry, tmp, &drained) {
+	uk_list_for_each_safe(entry, tmp, batch)
+	{
 		msg = uk_list_entry(entry, struct uk_xcpu_msg, link);
 		uk_list_del(entry);
 		msg->fn(msg);
 		uk_fetch_add_relax(&uk_xcpu_stats.drained, 1);
+		work = 1;
 	}
 
-	return 1;
+	if (!work)
+		return 0;
+
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&o->lock);
+	if (o->count == 0)
+		for (i = 0; i < UK_XCPU_NCPUS; i++)
+			uk_store_n(&uk_xcpu_pairs[i][dst].ovf, 0);
+	ukarch_spin_unlock(&o->lock);
+	uk_lcpu_restore_irqf(flags);
+
+	return work;
 }
 
-/* Scan rings first, overflow list second: the sticky flag guarantees
- * every queued list message is older than every live ring message of
- * the same pair, so this order is the per-pair FIFO.
+/* One drain pass, in three phases:
+ *
+ *  1. Take the overflow batch (no dispatch yet).
+ *  2. Drain every pair ring. The ring-first claim: batch entries all
+ *     predate the splice; a pair with a non-empty batch is latched,
+ *     and the latch blocks its ring pushes until phase 3 clears it,
+ *     so whatever the rings hold now is older than the batch -
+ *     including ring entries that only became visible after this
+ *     phase started, as those are newer than the spliced entries of
+ *     their own pair but were pushed before its latch... which the
+ *     latch forbids. Rings therefore run strictly first.
+ *  3. Dispatch the batch, then clear the latch (if untouched).
+ *
+ * Ring callbacks from phase 2 cannot re-enter the drain (the
+ * `in_drain` guard covers same-CPU re-entry, and callbacks run on
+ * this CPU by contract), so the phases never interleave.
  */
 static int xcpu_drain_scan(unsigned int me)
 {
+	struct uk_list_head batch;
 	unsigned int src;
-	int work = 0;
+	int work;
 
+	xcpu_ovf_take(me, &batch);
+
+	work = 0;
 	for (src = 0; src < UK_XCPU_NCPUS; src++) {
 		if (src == me)
 			continue;
 		if (xcpu_drain_pair(src, me))
 			work = 1;
 	}
-	if (xcpu_drain_ovf(me))
+	if (xcpu_ovf_run(me, &batch))
 		work = 1;
 
 	return work;
@@ -392,7 +439,24 @@ static void xcpu_drain_run(unsigned int me, int bounded)
 	for (;;) {
 		int work = xcpu_drain_scan(me);
 
-		if (!work && uk_load_n(&uk_xcpu_pending[me].v) == 0)
+		if (work) {
+			if (bounded && ++pass >= UK_XCPU_DRAIN_PASSES)
+				break;
+			continue;
+		}
+		/* A no-work scan may still trail a hint bit: the
+		 * producer publishes first and sets the bit after, so
+		 * a bit set while this drain was busy (its message
+		 * already taken by this drain) would keep a plain
+		 * load check spinning forever. Clear-and-test instead:
+		 * a bit we take away here is either already drained
+		 * (the next scan below confirms nothing) or backs a
+		 * message this very pass will still be behind, and a
+		 * bit set after this exchange belongs to the next
+		 * round. The atomic RMW is the fence that orders it
+		 * against concurrent publishes.
+		 */
+		if (uk_exchange_n(&uk_xcpu_pending[me].v, 0) == 0)
 			break;
 		if (bounded && ++pass >= UK_XCPU_DRAIN_PASSES)
 			break;
@@ -421,11 +485,17 @@ int uk_xcpu_halt_pre(void)
 
 	/* Publish the halt intent with a full fence before reading
 	 * the hint: this is the consumer side of the Dekker pair with
-	 * `uk_xcpu_send()`.
+	 * `uk_xcpu_send()`. The flag is a one-shot wake token: the
+	 * first sender of a halt window consumes it and raises the
+	 * single coalesced IPI; the rest of that burst rides the one
+	 * wake (handler drain, post-halt drain, schedule entries),
+	 * never a per-message notification.
 	 */
 	uk_exchange_n(&uk_xcpu_halting[me].v, 1);
-	if (uk_load_n(&uk_xcpu_pending[me].v) == 0)
+	if (uk_load_n(&uk_xcpu_pending[me].v) == 0) {
+		uk_fetch_add_relax(&uk_xcpu_stats.halts, 1);
 		return 0;
+	}
 
 	uk_exchange_n(&uk_xcpu_halting[me].v, 0);
 	if (!uk_xcpu_dctx[me].in_drain) {
