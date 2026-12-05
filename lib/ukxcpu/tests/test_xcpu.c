@@ -1334,24 +1334,33 @@ static volatile __u64 sat_done;
  * simultaneously in both directions. Slots are recycled only after
  * the round barrier proved the previous round was consumed.
  *
- * The bursts ride a worker-side gate: each worker announces itself
- * in `sat_ready` and spins yield-free until both are announced, then
- * both burst - so neither CPU reaches a drain point between the gate
- * and the end of its burst, each pair ring is provably filled to
- * capacity before its burst can end, and the overflow per round is
- * at least 2 x (SAT_BURST - ring size) on every host. Without the
- * gate a host-speed-dependent sleep cadence of an unrelated same-CPU
- * thread (e.g. the persistent drain worker's 1 ms wake) can
- * interleave schedule entries between the sender's pushes and turn
- * the overflow criterion into a coin flip (observed: ovf +0 on a
- * quiet host).
+ * The bursts ride a worker-side gate at BOTH ends: each worker
+ * announces itself in `sat_ready` and spins yield-free until both
+ * are announced, bursts, then - after publishing `sat_done` - spins
+ * yield-free again until the peer's burst ended too. No worker
+ * reaches a schedule entry between the gates, so the consumer of a
+ * burst cannot drain mid-burst: each pair ring starts every round
+ * empty and stays static while pushed into, making the per-round
+ * overflow exactly 2 x (SAT_BURST - ring size) on every host.
+ *
+ * Both ends matter. With only an entry gate, the faster worker's
+ * sleep-wait yields (draining its own ring) while the slower peer is
+ * still bursting, handing it fresh ring slots and stealing counted
+ * overflow - observed on a loaded host as ovf +3053/3072 and a
+ * FAILFAST crash of the exact-bound assert.
+ *
+ * Without any gate a host-speed-dependent sleep cadence of an
+ * unrelated same-CPU thread (e.g. the persistent drain worker's
+ * 1 ms wake) can interleave schedule entries between the sender's
+ * pushes and turn the overflow criterion into a coin flip (observed
+ * on a quiet host as ovf +0).
  *
  * The gate cannot be main-released: worker A is pinned to main's CPU
  * (that is the 2-core scenario), and a spinning thread on the
  * cooperative scheduler never yields, so main could not wake up to
- * open the gate. With the worker-side handshake the spinning window
- * is bounded by the peer's <= 1 ms wake, after which both workers
- * publish and yield again.
+ * open the gate. With the worker-side handshake the spinning windows
+ * are bounded by the peer's <= 1 ms wake and by the peer's (symmetric)
+ * burst, after which both workers publish and yield again.
  */
 struct sat_wctx {
 	struct wctx w;
@@ -1382,6 +1391,12 @@ static __noreturn void sat_worker(void *argp)
 		xsend_seq(c->peer, c->w.poolbase, (seen - 1) * SAT_BURST,
 			  SAT_BURST, 0);
 		uk_fetch_add(&sat_done, 1);
+		/* Exit gate: the first finisher spins until the peer's
+		 * burst ended too, so nobody drains a ring that is
+		 * still being pushed into (see the comment above).
+		 */
+		while (uk_load_n(&sat_done) < 2 && !uk_load_n(&w_stop))
+			uk_arch_spinwait();
 	}
 	uk_fetch_add(&w_exited, 1);
 	uk_thread_exit();
