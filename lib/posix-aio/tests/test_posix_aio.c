@@ -11,7 +11,8 @@
  * ukfile, completion-ring ordering and wrap-around, ring-full submit
  * blocking, io_getevents() timeouts, IOCB_FLAG_RESFD eventfd
  * notification, POLL completions, the nginx ngx_epoll_aio_init start-up
- * pattern and a multi-threaded shared-context soak.
+ * pattern, a multi-threaded shared-context soak, and the ABI-conformance
+ * and concurrent io_destroy() regression cases of [Ticket 8a428c9cdd].
  *
  * Syscalls are invoked through the syscall-shim static dispatch macros
  * (uk_syscall_r<N>_<name>()) so results are the raw -errno values of
@@ -32,6 +33,7 @@
 #include <unistd.h>
 
 #include <uk/alloc.h>
+#include <uk/cpumask.h>
 #include <uk/essentials.h>
 #include <uk/file.h>
 #include <uk/file/nops.h>
@@ -696,5 +698,253 @@ UK_TESTCASE(posix_aio, test_shared_context_smp)
 		UK_TEST_EXPECT_SNUM_EQ(close(args[i].fd), 0);
 	UK_TEST_EXPECT_SNUM_EQ(aio_destroy(ctx), 0);
 }
+
+/*
+ * ABI conformance regression cases for [Ticket 8a428c9cdd]: io_setup()
+ * requires *ctxp == 0, IOCB_CMD_POLL honors the aio_buf mask, and an
+ * IOCB_FLAG_RESFD completion signals descriptor 0.
+ */
+UK_TESTCASE(posix_aio, test_abi_nits)
+{
+	aio_context_t ctx = 0;
+	struct uk_aio_iocb cb;
+	struct uk_aio_event ev;
+	int fd;
+
+	fd = trf_open();
+	UK_TEST_EXPECT_SNUM_GE(fd, 0);
+
+	/* A pre-set *ctxp is rejected and left untouched */
+	ctx = 7;
+	UK_TEST_EXPECT_SNUM_EQ(aio_setup(4, &ctx), -EINVAL);
+	UK_TEST_EXPECT_SNUM_EQ(ctx, 7);
+	ctx = 0;
+	UK_TEST_EXPECT_SNUM_EQ(aio_setup(4, &ctx), 0);
+	UK_TEST_EXPECT_SNUM_EQ(aio_destroy(ctx), 0);
+
+#if CONFIG_LIBPOSIX_EVENTFD
+	{
+		uint64_t val = 1;
+		int efd = aio_eventfd(0, 0);
+
+		UK_TEST_EXPECT_SNUM_GE(efd, 0);
+		/* Signaled eventfd: readable and writable */
+		UK_TEST_EXPECT_SNUM_EQ(write(efd, &val, sizeof(val)),
+				       (ssize_t)sizeof(val));
+		ctx = 0;
+		UK_TEST_EXPECT_SNUM_EQ(aio_setup(4, &ctx), 0);
+
+		/* Requesting POLLOUT only reports POLLOUT */
+		mkcb(&cb, UK_AIO_CMD_POLL, efd, NULL, 0, 0);
+		cb.aio_buf = UK_AIO_POLLOUT;
+		UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
+		UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
+		UK_TEST_EXPECT_NOT_ZERO(ev.res & UK_AIO_POLLOUT);
+		UK_TEST_EXPECT_ZERO(ev.res & UK_AIO_POLLIN);
+
+		/* Requesting POLLIN only reports POLLIN */
+		mkcb(&cb, UK_AIO_CMD_POLL, efd, NULL, 0, 0);
+		cb.aio_buf = UK_AIO_POLLIN;
+		UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
+		UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
+		UK_TEST_EXPECT_NOT_ZERO(ev.res & UK_AIO_POLLIN);
+		UK_TEST_EXPECT_ZERO(ev.res & UK_AIO_POLLOUT);
+
+		/* POLLNVAL (0x20) and other non-poll bits are rejected */
+		mkcb(&cb, UK_AIO_CMD_POLL, efd, NULL, 0, 0);
+		cb.aio_buf = UK_AIO_POLLIN | 0x20;
+		UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
+		UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
+		UK_TEST_EXPECT_SNUM_EQ(ev.res, -EINVAL);
+
+		/* IOCB_FLAG_RESFD with aio_resfd == 0 signals descriptor
+		 * 0 (an ordinary fd): empty the descriptor table, create
+		 * a fresh eventfd and make sure it lives on 0, then read
+		 * the signal back from fd 0. A NOOP completes without
+		 * touching any file, isolating the notification path.
+		 */
+		UK_TEST_EXPECT_SNUM_EQ(aio_destroy(ctx), 0);
+		UK_TEST_EXPECT_SNUM_EQ(close(efd), 0);
+		UK_TEST_EXPECT_SNUM_EQ(close(fd), 0);
+		efd = aio_eventfd(0, 0);
+		UK_TEST_EXPECT_SNUM_GE(efd, 0);
+		UK_TEST_EXPECT_SNUM_EQ(dup2(efd, 0), 0);
+		ctx = 0;
+		UK_TEST_EXPECT_SNUM_EQ(aio_setup(4, &ctx), 0);
+		mkcb(&cb, UK_AIO_CMD_NOOP, 0, NULL, 0, 0);
+		cb.aio_flags = UK_AIO_FLAG_RESFD;
+		cb.aio_resfd = 0;
+		UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
+		val = 0;
+		UK_TEST_EXPECT_SNUM_EQ(read(0, &val, sizeof(val)),
+				       (ssize_t)sizeof(val));
+		UK_TEST_EXPECT_SNUM_EQ((long long)val, 1);
+		UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
+		UK_TEST_EXPECT_SNUM_EQ(ev.res, 0);
+		UK_TEST_EXPECT_SNUM_EQ(aio_destroy(ctx), 0);
+		UK_TEST_EXPECT_SNUM_EQ(close(efd), 0);
+		if (efd != 0)
+			UK_TEST_EXPECT_SNUM_EQ(close(0), 0);
+	}
+#endif /* CONFIG_LIBPOSIX_EVENTFD */
+#if !CONFIG_LIBPOSIX_EVENTFD
+	UK_TEST_EXPECT_SNUM_EQ(close(fd), 0);
+#endif /* !CONFIG_LIBPOSIX_EVENTFD */
+}
+
+/*
+ * nbytes guard boundary for [Ticket 8a428c9cdd]: a 2 GiB request is
+ * legal (the guard rejects only sizes above LONG_MAX) and its EOF-capped
+ * completion must reach the event intact; 4 GiB is likewise accepted;
+ * anything above LONG_MAX fails with -EINVAL inside the event.
+ */
+UK_TESTCASE(posix_aio, test_nbytes_bounds)
+{
+	aio_context_t ctx = 0;
+	struct uk_aio_iocb cb;
+	struct uk_aio_event ev;
+	char wbuf[1024], rbuf[64];
+	unsigned int i;
+	int fd;
+
+	for (i = 0; i < sizeof(wbuf); i++)
+		wbuf[i] = (char)i;
+
+	fd = trf_open();
+	UK_TEST_EXPECT_SNUM_GE(fd, 0);
+	UK_TEST_EXPECT_SNUM_EQ(aio_setup(4, &ctx), 0);
+	mkcb(&cb, UK_AIO_CMD_PWRITE, fd, wbuf, sizeof(wbuf), 0);
+	UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
+	UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
+	UK_TEST_EXPECT_SNUM_EQ(ev.res, (int64_t)sizeof(wbuf));
+
+	/* 2 GiB read of a 1 KiB file: accepted, EOF-capped result */
+	mkcb(&cb, UK_AIO_CMD_PREAD, fd, rbuf, 0x80000000UL, 0);
+	UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
+	UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
+	UK_TEST_EXPECT_SNUM_EQ(ev.res, (int64_t)sizeof(wbuf));
+
+	/* 4 GiB write: accepted, rejected by the file as EFBIG */
+	mkcb(&cb, UK_AIO_CMD_PWRITE, fd, wbuf, 0x100000000ULL, 0);
+	UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
+	UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
+	UK_TEST_EXPECT_SNUM_EQ(ev.res, -EFBIG);
+
+	/* Above LONG_MAX: rejected inside the event */
+	mkcb(&cb, UK_AIO_CMD_PREAD, fd, rbuf, 1ULL << 63, 0);
+	UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
+	UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
+	UK_TEST_EXPECT_SNUM_EQ(ev.res, -EINVAL);
+
+	UK_TEST_EXPECT_SNUM_EQ(aio_destroy(ctx), 0);
+	UK_TEST_EXPECT_SNUM_EQ(close(fd), 0);
+}
+
+#if CONFIG_HAVE_SMP
+
+/*
+ * Concurrent io_destroy() stress for [Ticket 8a428c9cdd]: DR_THREADS
+ * threads pinned to distinct CPUs race io_destroy() on the same
+ * ctx_id, with an extra thread racing io_getevents() on it. Before the
+ * fix every destroyer passed the slot lookup and returned success, so
+ * more than one winner was observable, and the doubled creation-ref
+ * drop freed the context underneath the still-running losers.
+ */
+#define DR_THREADS 4
+#define DR_ROUNDS 8
+
+struct destroy_race_bar {
+	unsigned int armed; /* __atomic builtins, like uklockstat */
+	int go;		    /* release flag, __atomic builtins */
+};
+
+struct destroy_race_arg {
+	aio_context_t ctx;
+	struct destroy_race_bar *bar;
+	int waiter; /* run io_getevents() instead of io_destroy() */
+	long rc;
+};
+
+static __noreturn void destroy_race_worker(void *arg)
+{
+	struct destroy_race_arg *da = arg;
+
+	__atomic_fetch_add(&da->bar->armed, 1, __ATOMIC_ACQ_REL);
+	while (!__atomic_load_n(&da->bar->go, __ATOMIC_ACQUIRE))
+		uk_sched_yield();
+	if (da->waiter) {
+		struct uk_aio_event ev;
+
+		/* Blocks until io_destroy() kills the context */
+		da->rc = aio_getevents(da->ctx, 1, 1, &ev, NULL);
+	} else {
+		da->rc = aio_destroy(da->ctx);
+	}
+	uk_sched_thread_exit();
+}
+
+UK_TESTCASE(posix_aio, test_destroy_race_smp)
+{
+	struct destroy_race_arg args[DR_THREADS + 1];
+	struct uk_thread *tid[DR_THREADS + 1];
+	struct destroy_race_bar bar;
+	unsigned int online[UK_CPUMASK_BITS];
+	struct uk_cpumask mask, on;
+	unsigned int round, i, ncpu = 0, winners;
+
+	uk_cpumask_online(&on);
+	for (i = 0; i < UK_CPUMASK_BITS; i++)
+		if (uk_cpumask_test_cpu(i, &on))
+			online[ncpu++] = i;
+	UK_TEST_EXPECT_NOT_ZERO(ncpu);
+
+	for (round = 0; round < DR_ROUNDS; round++) {
+		aio_context_t ctx = 0;
+
+		UK_TEST_EXPECT_SNUM_EQ(aio_setup(4, &ctx), 0);
+		bar.armed = 0;
+		bar.go = 0;
+
+		for (i = 0; i <= DR_THREADS; i++) {
+			args[i].ctx = ctx;
+			args[i].bar = &bar;
+			args[i].waiter = (i == DR_THREADS);
+			args[i].rc = -999;
+			tid[i] = uk_sched_thread_create(uk_sched_current(),
+							destroy_race_worker,
+							&args[i], "aio_race");
+			UK_TEST_EXPECT_NOT_NULL(tid[i]);
+			/* Pin to a distinct online CPU (single-CPU boot
+			 * keeps the race real, just serialized) */
+			uk_cpumask_zero(&mask);
+			uk_cpumask_set_cpu(online[i % ncpu], &mask);
+			UK_TEST_EXPECT_SNUM_EQ(
+			    uk_sched_thread_setaffinity(tid[i], &mask), 0);
+		}
+		/* Release them all at once */
+		while (__atomic_load_n(&bar.armed, __ATOMIC_ACQUIRE) <=
+		       DR_THREADS)
+			uk_sched_yield();
+		__atomic_store_n(&bar.go, 1, __ATOMIC_RELEASE);
+
+		for (i = 0; i <= DR_THREADS; i++)
+			wait_thread(tid[i]);
+
+		/* Exactly one destroyer owns the creation reference */
+		winners = 0;
+		for (i = 0; i < DR_THREADS; i++)
+			if (args[i].rc == 0)
+				winners++;
+			else
+				UK_TEST_EXPECT_SNUM_EQ(args[i].rc, -EINVAL);
+		UK_TEST_EXPECT_SNUM_EQ(winners, 1);
+		/* The waiter saw the killed context and unwound with
+		 * its reference (no use-after-free on the way out) */
+		UK_TEST_EXPECT_SNUM_EQ(args[DR_THREADS].rc, -EINVAL);
+		UK_TEST_EXPECT_SNUM_EQ(aio_destroy(ctx), -EINVAL);
+	}
+}
+
+#endif /* CONFIG_HAVE_SMP */
 
 uk_testsuite_register(posix_aio, NULL);
