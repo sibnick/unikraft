@@ -390,15 +390,22 @@ UK_SYSCALL_R_DEFINE(long, io_submit, aio_context_t, ctx_id, long, nr,
 
 		/* Reserve a completion slot. The ring-full wait runs
 		 * with the context mutex dropped: io_getevents() has to
-		 * be able to take it to make room.
+		 * be able to take it to make room. The _locked variant
+		 * evaluates the ring-state condition under the queue
+		 * lock and the context mutex together and drops and
+		 * re-acquires the mutex around the sleep, so the check
+		 * and the enqueue on the wait queue are atomic: the
+		 * plain uk_waitq_wait_event() read ctx->nused/live with
+		 * no lock held at all, a data race against the
+		 * producers, and relied on the sleep loop happening to
+		 * re-check in time. [Ticket 8a428c9cdd]
 		 */
 		uk_mutex_lock(&ctx->lock);
 		while (ctx->live && ctx->nused >= ctx->nr_events) {
-			uk_mutex_unlock(&ctx->lock);
-			uk_waitq_wait_event(&ctx->space,
-					    ctx->nused < ctx->nr_events ||
-						!ctx->live);
-			uk_mutex_lock(&ctx->lock);
+			uk_waitq_wait_event_locked(
+			    &ctx->space,
+			    ctx->nused < ctx->nr_events || !ctx->live,
+			    uk_mutex_lock, uk_mutex_unlock, &ctx->lock);
 		}
 		if (!ctx->live) {
 			uk_mutex_unlock(&ctx->lock);
@@ -514,12 +521,16 @@ UK_SYSCALL_R_DEFINE(long, io_getevents, aio_context_t, ctx_id, long, min_nr,
 			break;
 
 		/* Sleep with the mutex dropped so that io_submit()
-		 * can queue completions meanwhile.
+		 * can queue completions meanwhile; the _locked variant
+		 * evaluates the ring-state condition under the queue
+		 * lock and the context mutex together, instead of
+		 * against no lock at all as the plain
+		 * uk_waitq_wait_event_deadline() did.
+		 * [Ticket 8a428c9cdd]
 		 */
-		uk_mutex_unlock(&ctx->lock);
-		t = uk_waitq_wait_event_deadline(
-		    &ctx->work, ctx->nready > 0 || !ctx->live, deadline);
-		uk_mutex_lock(&ctx->lock);
+		t = uk_waitq_wait_event_deadline_locked(
+		    &ctx->work, ctx->nready > 0 || !ctx->live, deadline,
+		    uk_mutex_lock, uk_mutex_unlock, &ctx->lock);
 		if (t)
 			timedout = true;
 	}
