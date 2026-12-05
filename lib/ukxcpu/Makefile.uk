@@ -1,0 +1,10 @@
+$(eval $(call addlib_s,libukxcpu,$(CONFIG_LIBUKXCPU)))
+
+CINCLUDES-$(CONFIG_LIBUKXCPU)	+= -I$(LIBUKXCPU_BASE)/include
+CXXINCLUDES-$(CONFIG_LIBUKXCPU)	+= -I$(LIBUKXCPU_BASE)/include
+
+LIBUKXCPU_SRCS-y += $(LIBUKXCPU_BASE)/xcpu.c
+
+ifneq ($(filter y,$(CONFIG_LIBUKXCPU_TEST) $(CONFIG_LIBUKTEST_ALL)),)
+	LIBUKXCPU_SRCS-y += $(LIBUKXCPU_BASE)/tests/test_xcpu.c
+endif

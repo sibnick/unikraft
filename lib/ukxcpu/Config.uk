@@ -1,0 +1,48 @@
+config LIBUKXCPU
+	bool "ukxcpu: lock-free cross-CPU messaging"
+	depends on HAVE_SMP
+	select LIBUKDEBUG
+	select LIBUKLCPU
+	select LIBUKPCPUVAR
+	select LIBUKINTCTLR
+	help
+	  Fire-and-forget cross-CPU message transport: one lock-free
+	  single-producer/single-consumer ring per ordered CPU pair, an
+	  atomic per-target pending bitmask, and one coalesced IPI vector
+	  raised only at halted/idle targets. Busy targets drain at
+	  scheduler entry and before halting. [Ticket 684061b6f5]
+
+if LIBUKXCPU
+
+config LIBUKXCPU_RING_SIZE
+	int "Per-pair ring capacity (power of 2)"
+	default 64
+	help
+	  Number of in-flight messages a single producer can stage for
+	  one target CPU before the counted per-target overflow list
+	  takes over. Must be a power of 2.
+
+config LIBUKXCPU_IPC_IRQ
+	int "Cross-CPU IPC IRQ number"
+	default 17 if ARCH_X86_64
+	default 8 if ARCH_ARM_64
+	default 17
+	help
+	  The transport IRQ number; on x86 it maps to the LAPIC vector
+	  32 + IRQ. The default 17 (vector 49) sits in the reserved
+	  IPI/vector band that stays outside the allocatable pool: irq
+	  14 is the LCPU wakeup IPI, irq 15 the shootdown IPI, irq 16
+	  the per-vCPU LAPIC one-shot timer, and the allocatable pool
+	  only starts at irq 20, so this can never collide with an
+	  allocated device or MSI-X vector.
+
+config LIBUKXCPU_SOAK_SECS
+	int "Seconds for the all-to-all soak case (0 = skip)"
+	default 0
+
+config LIBUKXCPU_TEST
+	bool "Enable tests"
+	default n
+	select LIBUKTEST
+
+endif # LIBUKXCPU

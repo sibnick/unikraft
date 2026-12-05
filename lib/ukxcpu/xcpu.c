@@ -1,0 +1,454 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/*
+ * Copyright (c) 2026, Unikraft GmbH and The Unikraft Authors.
+ * Licensed under the BSD-3-Clause License (the "License").
+ * You may not use this file except in compliance with the License.
+ */
+
+/*
+ * uk_xcpu: lock-free per-CPU SPSC rings with a coalesced IPI.
+ * [Ticket 684061b6f5]
+ *
+ * MEMORY ORDERING MODEL (x86_64 and ARMv8):
+ *   - Ring publication: producer writes the slot, `uk_arch_wmb()`,
+ *     then `uk_store_n` to `tail` (SEQ_CST store). The consumer reads
+ *     `tail` with `uk_load_n` (SEQ_CST, acquire-equivalent) before
+ *     touching the slot, so a visible index always covers the slot
+ *     write it publishes. `head` flows back the same way: the
+ *     consumer stores it after reading the slot (slot reuse by the
+ *     producer is gated by a visible `head`), the producer reads it
+ *     to compute free space. Each index is written by exactly one
+ *     CPU (tail: producer of the pair, head: consumer of the pair),
+ *     read-only for the other side: no CAS, no RMW on the ring.
+ *   - Notification: `pending[dst]` is set with `uk_fetch_or` (SEQ_CST
+ *     RMW: full fence) after the item is published. The halt intent
+ *     `halting[dst]` is published with `uk_exchange_n` (SEQ_CST RMW:
+ *     full fence) before the pre-halt CPU reads `pending`. Producer
+ *     (publish bit, then read halting) and consumer (publish
+ *     halting, then read bit) are therefore a classic Dekker pair
+ *     built from two full-fenced RMWs: at least one side observes the
+ *     other, so a message can never meet a halted target that will
+ *     not be interrupted - either the sender sees the armed halt and
+ *     raises the IPI, or the halting CPU sees the bit and drains
+ *     before sleeping. The halt itself is not required for delivery:
+ *     a busy target drains at the next scheduler entry (bounded
+ *     drain point of a cooperative scheduler).
+ *   - Overflow: protected by the per-target interrupts-off spinlock,
+ *     taken with the established allocator idiom
+ *     (`uk_lcpu_save_irqf` around `ukarch_spin_lock`). Spinlocks are
+ *     non-recursive; the transport never holds a lock across a
+ *     callback.
+ */
+
+#include <errno.h>
+
+#include <uk/config.h>
+#include <uk/essentials.h>
+#include <uk/arch.h>
+#include <uk/arch/spinlock.h>
+#include <uk/arch/types.h>
+#include <uk/atomic.h>
+#include <uk/intctlr.h>
+#include <uk/lcpu.h>
+#include <uk/list.h>
+#include <uk/pal/except.h>
+#include <uk/pcpuvar.h>
+#include <uk/plat/config.h>
+#include <uk/print.h>
+#include <uk/xcpu.h>
+
+#define UK_XCPU_NCPUS		CONFIG_UKPLAT_CPU_MAXCOUNT
+#define UK_XCPU_RSIZE		CONFIG_LIBUKXCPU_RING_SIZE
+#define UK_XCPU_RMASK		(UK_XCPU_RSIZE - 1)
+/* Bounded scan passes per drain call: under sustained traffic the
+ * remainder is picked up by the next drain point instead of pinning
+ * a schedule() call to one CPU's inbox. The pre-halt check drains
+ * unbounded - there the CPU has nothing else to do.
+ */
+#define UK_XCPU_DRAIN_PASSES	8
+
+UK_CTASSERT(UK_XCPU_NCPUS >= 2);
+UK_CTASSERT(UK_XCPU_NCPUS <= 64);
+UK_CTASSERT((UK_XCPU_RSIZE & UK_XCPU_RMASK) == 0);
+
+/*
+ * One SPSC ring per ordered pair. The indices live on separate cache
+ * lines (each is written by exactly one side of the pair); the slot
+ * array is shared but each entry is written by the producer and read
+ * by the consumer exactly once per lap.
+ */
+struct uk_xcpu_pair {
+	/* Consumer-owned: messages taken so far. */
+	volatile unsigned int head __align(UK_ARCH_CACHE_LINE_SIZE);
+	/* Producer-owned: messages enqueued so far. Monotonic; space
+	 * is `UK_XCPU_RSIZE - (tail - head)` with wrap-safe unsigned
+	 * arithmetic.
+	 */
+	volatile unsigned int tail __align(UK_ARCH_CACHE_LINE_SIZE);
+	/* Sticky overflow FIFO flag: while set, every later send of
+	 * this pair also takes the target's overflow list, so the
+	 * per-pair FIFO survives a ring that filled mid-burst.
+	 * Written only under the target's overflow lock (both sides),
+	 * read without the lock as a fast-path hint only.
+	 */
+	volatile unsigned int ovf;
+	struct uk_xcpu_msg *slots[UK_XCPU_RSIZE];
+} __align(UK_ARCH_CACHE_LINE_SIZE);
+
+/* One cache line per word so different targets' notifications and
+ * halt intents never share a line.
+ */
+struct uk_xcpu_word {
+	volatile __u64 v;
+	char pad[UK_ARCH_CACHE_LINE_SIZE - sizeof(__u64)];
+} __align(UK_ARCH_CACHE_LINE_SIZE);
+
+/* Per-target overflow ingress: foreign producers append under the
+ * target's lock (interrupts off); the target splices the whole list
+ * out under the same lock and runs it without holding anything.
+ */
+struct uk_xcpu_ovf {
+	struct __spinlock lock;
+	struct uk_list_head list;
+	volatile unsigned int count;
+	char pad[UK_ARCH_CACHE_LINE_SIZE
+	     - sizeof(struct __spinlock)
+	     - sizeof(struct uk_list_head)
+	     - sizeof(unsigned int)];
+} __align(UK_ARCH_CACHE_LINE_SIZE);
+
+/* Consumer-private drain guard: prevents an IPI handler from
+ * re-entering a drain already in flight on the same CPU. Only the
+ * owning CPU touches its own slot.
+ */
+struct uk_xcpu_dctx {
+	unsigned char in_drain;
+	char pad[UK_ARCH_CACHE_LINE_SIZE - 1];
+} __align(UK_ARCH_CACHE_LINE_SIZE);
+
+static struct uk_xcpu_pair uk_xcpu_pairs[UK_XCPU_NCPUS][UK_XCPU_NCPUS]
+	__align(UK_ARCH_CACHE_LINE_SIZE);
+static struct uk_xcpu_word uk_xcpu_pending[UK_XCPU_NCPUS];
+static struct uk_xcpu_word uk_xcpu_halting[UK_XCPU_NCPUS];
+static struct uk_xcpu_ovf uk_xcpu_ovf[UK_XCPU_NCPUS];
+static struct uk_xcpu_dctx uk_xcpu_dctx[UK_XCPU_NCPUS];
+static struct uk_xcpu_stats uk_xcpu_stats;
+
+static __spinlock uk_xcpu_init_lock;
+static volatile int uk_xcpu_ready;
+
+unsigned int uk_xcpu_self(void)
+{
+	return (unsigned int)uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+}
+
+int uk_xcpu_work_pending(void)
+{
+	unsigned int me = uk_xcpu_self();
+
+	if (unlikely(!uk_load_n(&uk_xcpu_ready) || me >= UK_XCPU_NCPUS))
+		return 0;
+	return uk_load_n(&uk_xcpu_pending[me].v) != 0;
+}
+
+void uk_xcpu_get_stats(struct uk_xcpu_stats *st)
+{
+	if (!st)
+		return;
+	st->sent = uk_load_n(&uk_xcpu_stats.sent);
+	st->overflowed = uk_load_n(&uk_xcpu_stats.overflowed);
+	st->drained = uk_load_n(&uk_xcpu_stats.drained);
+	st->ipi_sent = uk_load_n(&uk_xcpu_stats.ipi_sent);
+	st->ipi_rx = uk_load_n(&uk_xcpu_stats.ipi_rx);
+}
+
+static int uk_xcpu_ipi_rx(void *args __maybe_unused)
+{
+	uk_fetch_add_relax(&uk_xcpu_stats.ipi_rx, 1);
+	uk_xcpu_drain_self();
+
+	return 1;
+}
+
+int uk_xcpu_init(void)
+{
+	unsigned long flags;
+	unsigned int i;
+	int rc = 0;
+
+	if (uk_load_n(&uk_xcpu_ready))
+		return 0;
+
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&uk_xcpu_init_lock);
+	if (!uk_load_n(&uk_xcpu_ready)) {
+		for (i = 0; i < UK_XCPU_NCPUS; i++) {
+			UK_INIT_LIST_HEAD(&uk_xcpu_ovf[i].list);
+			ukarch_spin_init(&uk_xcpu_ovf[i].lock);
+		}
+		/* On registration failure the image still works: the
+		 * vector wakes a halted CPU even with no handler
+		 * installed, so the post-halt drain keeps delivery
+		 * bounded. Degrade with one warning, never crash.
+		 */
+		rc = uk_intctlr_irq_register(CONFIG_LIBUKXCPU_IPC_IRQ,
+					     uk_xcpu_ipi_rx, NULL);
+		if (rc)
+			uk_pr_warn("ukxcpu: IPI IRQ %d register failed (%d): "
+				   "wakeup-only delivery\n",
+				   CONFIG_LIBUKXCPU_IPC_IRQ, rc);
+		rc = 0;
+		uk_arch_wmb();
+		uk_store_n(&uk_xcpu_ready, 1);
+	}
+	ukarch_spin_unlock(&uk_xcpu_init_lock);
+	uk_lcpu_restore_irqf(flags);
+
+	return rc;
+}
+
+/* Publish into the pair ring. Only ever called by the pair's
+ * producer; `tail` and the slot write are ours, `head` is a
+ * read-only hint from the consumer.
+ */
+static int xcpu_push_ring(struct uk_xcpu_pair *p, struct uk_xcpu_msg *msg)
+{
+	unsigned int tail = uk_load_n(&p->tail);
+	unsigned int head = uk_load_n(&p->head);
+
+	if (tail - head >= UK_XCPU_RSIZE)
+		return 0;
+	p->slots[tail & UK_XCPU_RMASK] = msg;
+	uk_arch_wmb();
+	uk_store_n(&p->tail, tail + 1);
+
+	return 1;
+}
+
+int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
+{
+	struct uk_xcpu_pair *p;
+	unsigned long flags;
+	unsigned int src;
+
+	if (unlikely(!uk_load_n(&uk_xcpu_ready)) && uk_xcpu_init())
+		return -ENODEV;
+	if (!msg || !msg->fn)
+		return -EINVAL;
+
+	src = uk_xcpu_self();
+	if (src >= UK_XCPU_NCPUS || dst >= UK_XCPU_NCPUS || dst == src)
+		return -EINVAL;
+
+	p = &uk_xcpu_pairs[src][dst];
+	if (likely(!uk_load_n(&p->ovf)) && xcpu_push_ring(p, msg)) {
+		uk_fetch_add_relax(&uk_xcpu_stats.sent, 1);
+	} else {
+		/* Overflow path (also the retry point when a producer
+		 * lost a race against a consumer clearing the sticky
+		 * flag): re-check space under the target's lock to
+		 * keep the per-pair FIFO rule "while ovf is set, all
+		 * pair traffic flows through the list".
+		 */
+		flags = uk_lcpu_save_irqf();
+		ukarch_spin_lock(&uk_xcpu_ovf[dst].lock);
+		if (!uk_load_n(&p->ovf) && xcpu_push_ring(p, msg)) {
+			ukarch_spin_unlock(&uk_xcpu_ovf[dst].lock);
+			uk_lcpu_restore_irqf(flags);
+			uk_fetch_add_relax(&uk_xcpu_stats.sent, 1);
+		} else {
+			uk_list_add_tail(&msg->link,
+					 &uk_xcpu_ovf[dst].list);
+			uk_xcpu_ovf[dst].count++;
+			uk_store_n(&p->ovf, 1);
+			ukarch_spin_unlock(&uk_xcpu_ovf[dst].lock);
+			uk_lcpu_restore_irqf(flags);
+			uk_fetch_add_relax(&uk_xcpu_stats.overflowed, 1);
+		}
+	}
+
+	/* Publish the hint with a full fence, then check the target's
+	 * halt intent: see the Dekker argument at the top of this
+	 * file. Only a target that armed a halt needs (and gets) an
+	 * IPI; everything else drains at its own next drain point.
+	 */
+	uk_or(&uk_xcpu_pending[dst].v, (__u64)1 << src);
+	if (uk_load_n(&uk_xcpu_halting[dst].v)) {
+		/* Skip CPUs that went away: a HALTED/OFFLINE target
+		 * cannot take an IPI, and its messages (if any) stay
+		 * where they are, like everything else it left behind.
+		 */
+		struct uk_lcpu *lcpu = &uk_pcpuvar_lval(dst, uk_lcpus);
+
+		if (uk_load_n(&lcpu->state) >= UK_LCPU_STATE_INIT &&
+		    uk_pal_except_send_ipi(
+			    uk_pcpuvar_lval(dst, uk_pcpuvar_cpu_id),
+			    CONFIG_LIBUKXCPU_IPC_IRQ) == 0)
+			uk_fetch_add_relax(&uk_xcpu_stats.ipi_sent, 1);
+	}
+
+	return 0;
+}
+
+static int xcpu_drain_pair(unsigned int src, unsigned int dst)
+{
+	struct uk_xcpu_pair *p = &uk_xcpu_pairs[src][dst];
+	struct uk_xcpu_msg *msg;
+	unsigned int head, tail;
+	int work = 0;
+
+	for (;;) {
+		/* Reload `head` every lap: it is consumer-private,
+		 * but a same-CPU nested drain (IPI) returning early
+		 * must not let this loop use a stale value.
+		 */
+		head = uk_load_n(&p->head);
+		tail = uk_load_n(&p->tail);
+		if (head == tail)
+			break;
+		msg = p->slots[head & UK_XCPU_RMASK];
+		UK_ASSERT(msg);
+		p->slots[head & UK_XCPU_RMASK] = NULL;
+		uk_store_n(&p->head, head + 1);
+		/* Callback contract: runs here, on the destination
+		 * CPU. `<uk/xcpu.h>` documents the rules.
+		 */
+		msg->fn(msg);
+		uk_fetch_add_relax(&uk_xcpu_stats.drained, 1);
+		work = 1;
+	}
+
+	return work;
+}
+
+static int xcpu_drain_ovf(unsigned int dst)
+{
+	struct uk_xcpu_ovf *o = &uk_xcpu_ovf[dst];
+	struct uk_list_head drained;
+	struct uk_list_head *entry, *tmp;
+	struct uk_xcpu_msg *msg;
+	unsigned long flags;
+	unsigned int i;
+
+	if (uk_load_n(&o->count) == 0)
+		return 0;
+
+	UK_INIT_LIST_HEAD(&drained);
+	flags = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&o->lock);
+	if (o->count != 0) {
+		uk_list_splice_init(&o->list, &drained);
+		o->count = 0;
+		/* The pair FIFO rule can restart from the rings: the
+		 * list this splice drained only ever held messages
+		 * older than anything still to come.
+		 */
+		for (i = 0; i < UK_XCPU_NCPUS; i++)
+			uk_store_n(&uk_xcpu_pairs[i][dst].ovf, 0);
+	}
+	ukarch_spin_unlock(&o->lock);
+	uk_lcpu_restore_irqf(flags);
+
+	/* Run detached: no lock is held across a callback. */
+	uk_list_for_each_safe(entry, tmp, &drained) {
+		msg = uk_list_entry(entry, struct uk_xcpu_msg, link);
+		uk_list_del(entry);
+		msg->fn(msg);
+		uk_fetch_add_relax(&uk_xcpu_stats.drained, 1);
+	}
+
+	return 1;
+}
+
+/* Scan rings first, overflow list second: the sticky flag guarantees
+ * every queued list message is older than every live ring message of
+ * the same pair, so this order is the per-pair FIFO.
+ */
+static int xcpu_drain_scan(unsigned int me)
+{
+	unsigned int src;
+	int work = 0;
+
+	for (src = 0; src < UK_XCPU_NCPUS; src++) {
+		if (src == me)
+			continue;
+		if (xcpu_drain_pair(src, me))
+			work = 1;
+	}
+	if (xcpu_drain_ovf(me))
+		work = 1;
+
+	return work;
+}
+
+/* Drain until a scan found nothing and no new hint arrived; `bounded`
+ * caps the passes for schedule-entry use.
+ */
+static void xcpu_drain_run(unsigned int me, int bounded)
+{
+	int pass = 0;
+
+	uk_exchange_n(&uk_xcpu_pending[me].v, 0);
+	for (;;) {
+		int work = xcpu_drain_scan(me);
+
+		if (!work && uk_load_n(&uk_xcpu_pending[me].v) == 0)
+			break;
+		if (bounded && ++pass >= UK_XCPU_DRAIN_PASSES)
+			break;
+	}
+}
+
+void uk_xcpu_drain_self(void)
+{
+	unsigned int me = uk_xcpu_self();
+
+	if (unlikely(!uk_load_n(&uk_xcpu_ready) || me >= UK_XCPU_NCPUS))
+		return;
+	if (uk_xcpu_dctx[me].in_drain)
+		return;
+	uk_xcpu_dctx[me].in_drain = 1;
+	xcpu_drain_run(me, 1);
+	uk_xcpu_dctx[me].in_drain = 0;
+}
+
+int uk_xcpu_halt_pre(void)
+{
+	unsigned int me = uk_xcpu_self();
+
+	if (unlikely(!uk_load_n(&uk_xcpu_ready) || me >= UK_XCPU_NCPUS))
+		return 0;
+
+	/* Publish the halt intent with a full fence before reading
+	 * the hint: this is the consumer side of the Dekker pair with
+	 * `uk_xcpu_send()`.
+	 */
+	uk_exchange_n(&uk_xcpu_halting[me].v, 1);
+	if (uk_load_n(&uk_xcpu_pending[me].v) == 0)
+		return 0;
+
+	uk_exchange_n(&uk_xcpu_halting[me].v, 0);
+	if (!uk_xcpu_dctx[me].in_drain) {
+		uk_xcpu_dctx[me].in_drain = 1;
+		xcpu_drain_run(me, 0);
+		uk_xcpu_dctx[me].in_drain = 0;
+	}
+
+	return 1;
+}
+
+void uk_xcpu_halt_post(void)
+{
+	unsigned int me = uk_xcpu_self();
+
+	if (unlikely(!uk_load_n(&uk_xcpu_ready) || me >= UK_XCPU_NCPUS))
+		return;
+
+	/* The halt intent is no longer true the moment the halt
+	 * returned; anything that raced in while halted (or woke us
+	 * with this very IPI) is taken now.
+	 */
+	uk_exchange_n(&uk_xcpu_halting[me].v, 0);
+	if (uk_load_n(&uk_xcpu_pending[me].v) != 0)
+		uk_xcpu_drain_self();
+}
