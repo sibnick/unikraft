@@ -43,6 +43,9 @@
 #include <uk/plat/config.h>
 #include <uk/plat/time.h>
 #include <uk/print.h>
+#if CONFIG_LIBUKLOCKSTAT
+#include <uk/lockstat.h>
+#endif
 #include <uk/sched.h>
 #include <uk/sched_impl.h>
 #include <uk/thread.h>
@@ -56,9 +59,25 @@ unsigned long uk_sched_migration_lock_acquire(void)
 {
 	unsigned long flags = uk_lcpu_save_irqf();
 	unsigned int exp = 0;
+#if CONFIG_LIBUKLOCKSTAT
+	/* The CAS loop only trips when another CPU owns the global
+	 * migration lock, so a single trip marks this acquire contended.
+	 * [Ticket afeafc9837]
+	 */
+	__u64 ls_t0 = uk_lockstat_tsc();
+	int ls_cont = 0;
+#endif
 
-	while (!uk_compare_exchange_n(&affinity_migration_lock, &exp, 1u))
+	while (!uk_compare_exchange_n(&affinity_migration_lock, &exp, 1u)) {
 		exp = 0;
+#if CONFIG_LIBUKLOCKSTAT
+		ls_cont = 1;
+#endif
+	}
+#if CONFIG_LIBUKLOCKSTAT
+	uk_lockstat_add(UK_LS_SCHED_MIGRATION, uk_lockstat_tsc() - ls_t0,
+			ls_cont);
+#endif
 
 	return flags;
 }

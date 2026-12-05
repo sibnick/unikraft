@@ -1,0 +1,6 @@
+$(eval $(call addlib_s,libuklockstat,$(CONFIG_LIBUKLOCKSTAT)))
+
+# The public header lives in the global include dir (include/uk/lockstat.h)
+# so instrumented libraries can reference it even in a knob-off build,
+# where this library is not compiled. [Ticket afeafc9837]
+LIBUKLOCKSTAT_SRCS-y += $(LIBUKLOCKSTAT_BASE)/lockstat.c

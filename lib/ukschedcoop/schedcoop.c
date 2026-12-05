@@ -51,6 +51,9 @@
 #include <uk/atomic.h>
 #include <uk/arch/spinlock.h>
 #include <uk/sched_impl.h>
+#if CONFIG_LIBUKLOCKSTAT
+#include <uk/lockstat.h>
+#endif
 #if CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif /* CONFIG_LIBUKPAGING */
@@ -169,7 +172,21 @@ static void schedcoop_runq_requeue(struct schedcoop *c, struct uk_thread *t)
 	unsigned long flags;
 
 	flags = uk_lcpu_save_irqf();
+#if CONFIG_LIBUKLOCKSTAT
+	/* Representative qlock site: the cross-CPU wake requeue. This is
+	 * the path a producer on another CPU hits when it feeds cpu0's run
+	 * queue, so its contention is the sched wake-contention signal.
+	 * [Ticket afeafc9837]
+	 */
+	{
+		__u64 ls_t0 = uk_lockstat_tsc();
+
+		ukarch_spin_lock(&c->qlock);
+		uk_lockstat_record_spin(UK_LS_SCHED_QLOCK, ls_t0);
+	}
+#else
 	ukarch_spin_lock(&c->qlock);
+#endif
 	UK_ASSERT(t->queued == UK_THREAD_QUEUED_NONE ||
 		  t->queued == UK_THREAD_QUEUED_MOVE);
 	UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
@@ -432,7 +449,19 @@ static void schedcoop_schedule(struct uk_sched *s)
 		schedcoop_try_steal(c);
 	}
 
+#if CONFIG_LIBUKLOCKSTAT
+	/* Representative qlock site: the per-CPU schedule() pick region.
+	 * [Ticket afeafc9837]
+	 */
+	{
+		__u64 ls_t0 = uk_lockstat_tsc();
+
+		ukarch_spin_lock(&c->qlock);
+		uk_lockstat_record_spin(UK_LS_SCHED_QLOCK, ls_t0);
+	}
+#else
 	ukarch_spin_lock(&c->qlock);
+#endif
 
 	/* Examine all sleeping threads.
 	 * Wake up expired ones and find the time when the next timeout expires.
