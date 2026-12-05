@@ -22,6 +22,8 @@
 #include <uk/assert.h>
 #include <x86/traps.h>
 #include <uk/pm.h>
+#include <uk/lcpu.h>
+#include <uk/arch.h>
 
 /*
  * CPUs should get dedicated IRQ and exception stacks. We use the interrupt
@@ -728,41 +730,45 @@ static inline int apic_enable(void)
 	return 0;
 }
 
-static inline void apic_send_ipi(__u32 irqno, __u64 dest)
+/* xAPIC ICR is two MMIO registers: destination in ICR-high bits
+ * 31:24, command in ICR-low. Disable maskable interrupts around the
+ * pair so an interrupt sender on this CPU cannot change the destination
+ * between writes. NMI handlers must not send IPIs using this interface.
+ */
+static int apic_send_command(__u64 dest, __u32 command)
 {
 	volatile __u32 *icr_lo = (volatile __u32 *)(apic_base_addr + 0x300);
-	__u32 vector = (32 + irqno) & 0xff;
+	volatile __u32 *icr_hi = (volatile __u32 *)(apic_base_addr + 0x310);
+	unsigned long flags;
+	unsigned int i;
 
-	/*
-	 * xAPIC physical IPI: the destination APIC ID goes into bits
-	 * 28:24 of ICR-low, with fixed delivery (bits 15:8 = 0) and
-	 * edge trigger (bit 10 = 0), and with no level or self bit.
-	 * ICR-high (0x310) only applies in x2APIC mode, and 0x4000 in
-	 * ICR-low is the SELF-IPI flag: the old code wrote the
-	 * destination to ICR-high and set the self bit, so it only
-	 * ever posted the IPI to the sender itself.
-	 * [Ticket aa0fc35743]
-	 */
-	*icr_lo = (vector & 0xffU) | ((__u32)(dest & 0xffU) << 24);
+	if (dest > 255)
+		return -EINVAL;
+	flags = uk_lcpu_save_irqf();
+	/* Wait for the previous ICR command, not for target completion. */
+	for (i = 0; i < 100000 && (*icr_lo & (1U << 12)); i++)
+		uk_arch_spinwait();
+	if (*icr_lo & (1U << 12)) {
+		uk_lcpu_restore_irqf(flags);
+		return -EBUSY;
+	}
+	*icr_hi = (__u32)dest << 24;
+	*icr_lo = command;
+	uk_lcpu_restore_irqf(flags);
+	return 0;
 }
 
 int uk_plat_native_except_send_ipi(__u64 id, __u32 irq)
 {
-	apic_send_ipi(irq, id);
-	return 0;
+	if (irq > 223)
+		return -EINVAL;
+	return apic_send_command(id, 32 + irq);
 }
 
-/*
- * [Ticket 8921c68fee] Send a non-maskable interrupt to CPU `id` for
- * the TLB-shootdown fence. NMI delivery mode is 0b100 in ICR bits
- * 10:8; NMIs need no EOI and land regardless of the target's IF.
- */
+/* Fixed physical destination with NMI delivery mode (bits 10:8). */
 int uk_plat_native_except_send_nmi(__u64 id)
 {
-	volatile __u32 *icr_lo = (volatile __u32 *)(apic_base_addr + 0x300);
-
-	*icr_lo = 2U | ((__u32)(id & 0xffU) << 24) | (1U << 10);
-	return 0;
+	return apic_send_command(id, 1U << 10);
 }
 #endif /* CONFIG_HAVE_SMP */
 
