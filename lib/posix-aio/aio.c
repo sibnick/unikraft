@@ -140,6 +140,13 @@ UK_SYSCALL_R_DEFINE(int, io_setup, unsigned int, nr_events, aio_context_t *,
 
 	if (!ctxp)
 		return -EFAULT;
+	/* Linux requires *ctxp to be initialized to 0 before the call;
+	 * a non-zero value means the caller forgot to reset a reused
+	 * variable and would silently leak the previous slot.
+	 * [Ticket 8a428c9cdd]
+	 */
+	if (*ctxp != 0)
+		return -EINVAL;
 	if (nr_events == 0)
 		return -EINVAL;
 	if (nr_events > UK_AIO_MAX_EVENTS)
@@ -301,22 +308,42 @@ static int64_t uk_aio_exec(const struct uk_aio_iocb *cb)
 			return -EBADF;
 		}
 
-	case UK_AIO_CMD_POLL:
+	case UK_AIO_CMD_POLL: {
+		/* Linux uses iocb.aio_buf as the poll(2) event mask and
+		 * reports only the level of the requested events. Bits
+		 * outside POLLIN/POLLPRI/POLLOUT/POLLERR/POLLHUP are
+		 * rejected (POLLNVAL is never requestable).
+		 * [Ticket 8a428c9cdd]
+		 */
+		uint32_t mask = (uint32_t)cb->aio_buf;
+		uk_pollevent req = 0;
+
+		if (mask & ~(UK_AIO_POLLIN | UK_AIO_POLLPRI | UK_AIO_POLLOUT |
+			     UK_AIO_POLLERR | UK_AIO_POLLHUP))
+			return -EINVAL;
+		if (mask & UK_AIO_POLLIN)
+			req |= UKFD_POLLIN;
+		if (mask & UK_AIO_POLLPRI)
+			req |= EPOLLPRI;
+		if (mask & UK_AIO_POLLOUT)
+			req |= UKFD_POLLOUT;
+		req |= mask & (UK_AIO_POLLERR | UK_AIO_POLLHUP);
+
 		switch (uk_fdtab_shim_get((int)cb->aio_fildes, &sf)) {
 		case UK_SHIM_OFILE:
-			r = uk_file_poll_immediate(sf.ofile->file,
-						   UKFD_POLLIN | UKFD_POLLOUT);
+			r = uk_file_poll_immediate(sf.ofile->file, req);
 			uk_ofile_release(sf.ofile);
 			return r;
 #if CONFIG_LIBVFSCORE
 		case UK_SHIM_LEGACY:
 			/* vfscore files report constant readiness */
 			fdrop(sf.vfile);
-			return UK_AIO_POLLIN | UK_AIO_POLLOUT;
+			return (UKFD_POLLIN | UKFD_POLLOUT) & req;
 #endif /* CONFIG_LIBVFSCORE */
 		default:
 			return -EBADF;
 		}
+	}
 
 	case UK_AIO_CMD_NOOP:
 		return 0;
@@ -328,15 +355,15 @@ static int64_t uk_aio_exec(const struct uk_aio_iocb *cb)
 }
 
 /* Best-effort eventfd notification for IOCB_FLAG_RESFD completions; the
- * kernel ignores write errors here as well.
+ * kernel ignores write errors here as well. File descriptor 0 is an
+ * ordinary descriptor: a caller that sets IOCB_FLAG_RESFD with
+ * aio_resfd == 0 asked to be notified on it, exactly as on Linux, so
+ * there is no resfd == 0 bail-out. [Ticket 8a428c9cdd]
  */
 static void uk_aio_signal_resfd(unsigned int resfd)
 {
 	uint64_t one = 1;
 	union uk_shim_file sf;
-
-	if (resfd == 0)
-		return;
 
 	switch (uk_fdtab_shim_get((int)resfd, &sf)) {
 	case UK_SHIM_OFILE:

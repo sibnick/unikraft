@@ -48,7 +48,7 @@
 #include <sys/eventfd.h>
 #endif /* CONFIG_LIBPOSIX_EVENTFD */
 
-#define TRF_LEN	8192
+#define TRF_LEN 8192
 #define GET_TS_SEC 5
 
 /*
@@ -337,6 +337,10 @@ UK_TESTCASE(posix_aio, test_lifecycle_rw)
 	UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), -EINVAL);
 	UK_TEST_EXPECT_SNUM_EQ(aio_getevents(ctx, 0, 1, &ev, NULL), -EINVAL);
 	UK_TEST_EXPECT_SNUM_EQ(close(fd), 0);
+	/* io_setup() requires *ctxp == 0 and io_destroy() does not clear
+	 * the caller's id: a reused variable must be rejected. */
+	UK_TEST_EXPECT_SNUM_EQ(aio_setup(4, &ctx), -EINVAL);
+	ctx = 0;
 	/* PREAD onto a closed fd reports EBADF inside the event */
 	UK_TEST_EXPECT_SNUM_EQ(aio_setup(4, &ctx), 0);
 	mkcb(&cb, UK_AIO_CMD_PREAD, 9999, wbuf, 16, 0);
@@ -500,6 +504,7 @@ UK_TESTCASE(posix_aio, test_poll_completion)
 
 	/* Empty eventfd: writable only */
 	mkcb(&cb, UK_AIO_CMD_POLL, efd, NULL, 0, 0);
+	cb.aio_buf = UK_AIO_POLLIN | UK_AIO_POLLOUT; /* poll both ways */
 	UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
 	UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
 	UK_TEST_EXPECT_ZERO(ev.res & UK_AIO_POLLIN);
@@ -509,6 +514,7 @@ UK_TESTCASE(posix_aio, test_poll_completion)
 	UK_TEST_EXPECT_SNUM_EQ(write(efd, &val, sizeof(val)),
 			       (ssize_t)sizeof(val));
 	mkcb(&cb, UK_AIO_CMD_POLL, efd, NULL, 0, 0);
+	cb.aio_buf = UK_AIO_POLLIN | UK_AIO_POLLOUT; /* poll both ways */
 	UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
 	UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
 	UK_TEST_EXPECT_NOT_ZERO(ev.res & UK_AIO_POLLIN);
@@ -517,6 +523,7 @@ UK_TESTCASE(posix_aio, test_poll_completion)
 	UK_TEST_EXPECT_SNUM_EQ(read(efd, &val, sizeof(val)),
 			       (ssize_t)sizeof(val));
 	mkcb(&cb, UK_AIO_CMD_POLL, efd, NULL, 0, 0);
+	cb.aio_buf = UK_AIO_POLLIN | UK_AIO_POLLOUT; /* poll both ways */
 	UK_TEST_EXPECT_SNUM_EQ(submit1(ctx, &cb), 1);
 	UK_TEST_EXPECT_SNUM_EQ(wait1(ctx, &ev), 1);
 	UK_TEST_EXPECT_ZERO(ev.res & UK_AIO_POLLIN);
