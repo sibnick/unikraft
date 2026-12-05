@@ -235,7 +235,12 @@ static int64_t uk_aio_exec(const struct uk_aio_iocb *cb)
 	union uk_shim_file sf;
 	void *buf;
 	size_t nbytes;
-	int r;
+	/* ssize_t, not int: pread/pwrite completions above 2 GiB must
+	 * reach the io_event in full; an int here truncated the low 32
+	 * bits and sign-extended them into the int64_t result.
+	 * [Ticket 8a428c9cdd]
+	 */
+	ssize_t r;
 
 	buf = (void *)(uintptr_t)cb->aio_buf;
 	nbytes = (size_t)cb->aio_nbytes;
@@ -291,8 +296,8 @@ static int64_t uk_aio_exec(const struct uk_aio_iocb *cb)
 	case UK_AIO_CMD_POLL:
 		switch (uk_fdtab_shim_get((int)cb->aio_fildes, &sf)) {
 		case UK_SHIM_OFILE:
-			r = (int)uk_file_poll_immediate(
-			    sf.ofile->file, UKFD_POLLIN | UKFD_POLLOUT);
+			r = uk_file_poll_immediate(sf.ofile->file,
+						   UKFD_POLLIN | UKFD_POLLOUT);
 			uk_ofile_release(sf.ofile);
 			return r;
 #if CONFIG_LIBVFSCORE
