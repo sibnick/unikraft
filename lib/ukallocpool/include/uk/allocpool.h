@@ -63,11 +63,21 @@ struct uk_allocpool;
  *    caught by an assert.
  *  - Objects may be returned from any CPU: foreign returns are staged
  *    on a lock-protected ingress list and drained by the owner on its
- *    next take(), so the owner's steady-state path takes no locks.
+ *    next take(), so the owner's steady-state path takes no locks. A
+ *    foreign-CPU uk_allocpool_return_batch() stages the whole batch
+ *    under one ingress-lock acquisition.
+ *  - Owner-side operations mask interrupts around the owner-private
+ *    bookkeeping (free list, bump cursor, counters), following the
+ *    allocator locking convention, so returning an object from an ISR
+ *    running on the owner CPU is supported; taking objects from an
+ *    ISR is not (the drain in take() is owner-thread work).
+ *  - uk_allocpool_set_owner() and uk_allocpool_free() require the pool
+ *    to be quiescent: no other operation may be in flight on any CPU
+ *    while they run (see their kernel-doc).
  *  - With CONFIG_LIBUKALLOCPOOL_SANITY, returning an object that does
  *    not belong to the pool's arena is asserted instead of corrupting
  *    the receiving pool.
- * [Ticket 30f5e4b2de]
+ * [Ticket 30f5e4b2de, 4ca1128fb3]
  */
 
 /**
@@ -140,6 +150,12 @@ struct uk_allocpool *uk_allocpool_alloc_aligned(struct uk_alloc *parent,
  * CPU (same single-owner discipline as take()):
  * outstanding foreign-CPU returns are drained
  * into the owner's free list first.
+ * QUIESCE REQUIREMENT [Ticket 4ca1128fb3]: as with set_owner(), no
+ * other CPU may be running an operation on the pool while it is
+ * released - the drain and the all-returned check below the owner
+ * assert only cover returns that already reached the ingress list;
+ * a foreign return racing with teardown would write into a freed
+ * arena.
  *
  * @param p
  *  Pointer to memory pool that will be free'd.
@@ -272,6 +288,9 @@ void uk_allocpool_return(struct uk_allocpool *p, void *obj);
 
 /**
  * Return multiple objects to a pool.
+ * On a foreign CPU the whole batch is staged on the ingress list
+ * under one lock acquisition; the owner drain picks the batch up as
+ * one unit. [Ticket 4ca1128fb3]
  *
  * @param p
  *  Pointer to memory pool.
@@ -290,6 +309,15 @@ void uk_allocpool_return_batch(struct uk_allocpool *p, void *obj[],
  * remain safe because they are staged for the owner.
  * Note: binding to an offline CPU starves the pool (nothing drains the
  * cross-CPU ingress list), so `cpu` must be an online CPU index.
+ * QUIESCE REQUIREMENT [Ticket 4ca1128fb3]: re-binding is only safe
+ * when no other CPU is concurrently taking from or returning to the
+ * pool. owner_id is read without a lock on the take() fast path and on
+ * the foreign-return path; changing it under an in-flight owner takes()
+ * lets two CPUs mutate the same lock-free free list. Bind the owner at
+ * queue setup, before the queue's poller and its peers start using the
+ * pool. The CONFIG_LIBUKALLOCPOOL_SANITY owner assert on take() catches
+ * the resulting split-brain only when an object is taken between the
+ * re-bind and the old owner noticing.
  *
  * @param p
  *  Pointer to memory pool.

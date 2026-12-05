@@ -102,6 +102,9 @@
  *   - With CONFIG_LIBUKALLOCPOOL_SANITY, returning an object that does
  *     not belong to the pool's arena is asserted instead of corrupting
  *     the receiving pool's free lists.
+ *   - uk_allocpool_set_owner() and uk_allocpool_free() require a
+ *     quiescent pool: no operation in flight on any CPU while they
+ *     run (kernel-doc in uk/allocpool.h). [Ticket 4ca1128fb3]
  *
  * TODO(684061b6f5): replace the ingress spinlock handoff with the
  * lock-free per-CPU SPSC ring once `uk_xcpu` lands.
