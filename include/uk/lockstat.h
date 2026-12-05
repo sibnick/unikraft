@@ -53,7 +53,22 @@ static inline __u64 uk_lockstat_tsc(void)
 #endif
 }
 
-/* Record an acquisition and whether an attempt failed. */
+/*
+ * Acquire-path delta with an underflow guard. RDTSC is not
+ * serialized, and the VAS waiter yields and can migrate, so on a
+ * slightly skewed TSC the second read can come back below t0.
+ * Unclamped, the subtraction underflows to ~UINT64_MAX and
+ * poisons the family cycles total. Clamp such deltas to zero.
+ * [Ticket e3952f3330]
+ */
+static inline __u64 uk_lockstat_delta(__u64 t0, __u64 t1)
+{
+	return t1 > t0 ? t1 - t0 : 0;
+}
+
+/* Record an acquisition and whether an attempt failed. The delta
+ * must come from uk_lockstat_delta(), never a raw tsc subtraction.
+ */
 void uk_lockstat_add(int id, __u64 acquire_cycles, int failed);
 
 /*
@@ -68,7 +83,7 @@ static inline void uk_lockstat_spin_finish(__spinlock *lock, int id, __u64 t0,
 {
 	if (failed)
 		ukarch_spin_lock(lock);
-	uk_lockstat_add(id, uk_lockstat_tsc() - t0, failed);
+	uk_lockstat_add(id, uk_lockstat_delta(t0, uk_lockstat_tsc()), failed);
 }
 
 static inline void uk_lockstat_spin_lock(__spinlock *lock, int id)

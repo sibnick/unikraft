@@ -123,7 +123,8 @@ static inline unsigned long bbuddy_lock(struct uk_bbpalloc *b)
 #endif
 	}
 #if CONFIG_LIBUKLOCKSTAT
-	uk_lockstat_add(UK_LS_ALLOCBBUDDY, uk_lockstat_tsc() - ls_t0,
+	uk_lockstat_add(UK_LS_ALLOCBBUDDY,
+			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()),
 			ls_cont);
 #endif
 
