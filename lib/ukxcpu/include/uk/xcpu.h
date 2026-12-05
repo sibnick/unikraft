@@ -22,7 +22,11 @@
  *   enqueued during a single wake episode.
  *
  * CONTRACT (fire-and-forget)
- *   - `uk_xcpu_send()` never blocks and never waits for the target.
+ *   - `uk_xcpu_send()` never waits for the target or for callback
+ *     completion. The overflow path takes an IRQ-off spinlock, so it
+ *     may spin on another producer/consumer holding that lock. Callers
+ *     must not hold locks that would invert with the overflow lock.
+ *     Maskable IRQ re-entry is serialized; NMI callers are unsupported.
  *     It must not be called with `dst` naming the calling CPU;
  *     same-CPU senders act on the message directly.
  *   - Once sent, the message belongs to the destination. The
@@ -62,10 +66,11 @@ extern "C" {
 struct uk_xcpu_msg;
 
 /*
- * A cross-CPU message. The caller fully owns it until `uk_xcpu_send()`
- * returns: fill in `fn` (required) and `arg` right before sending.
- * `link` is transport-private (overflow list); never touch the message
- * again after a successful send.
+ * A cross-CPU message. Fill in `fn` (required) and `arg` before sending.
+ * The callback may run before `uk_xcpu_send()` returns: after beginning
+ * a successful send the caller must not touch the message again. The
+ * caller retains ownership if the call returns an error. `link` is
+ * transport-private (overflow list).
  */
 struct uk_xcpu_msg {
 	/* Runs on the destination CPU; see the contract above. */
@@ -89,8 +94,8 @@ struct uk_xcpu_stats {
  * instance across the image registers the coalesced IPI handler and
  * initializes the shared statics; later calls are cheap. Safe to call
  * after `uk_intctlr` is up (per-CPU scheduler creation does it).
- * Returns 0 on success, negative errno otherwise (with the transport
- * degraded to its polled drain points).
+ * Returns 0 on success or negative errno if the IPI handler could not
+ * be registered; no messages are accepted while initialization fails.
  */
 int uk_xcpu_init(void);
 
@@ -98,8 +103,8 @@ int uk_xcpu_init(void);
  * Send `msg` to CPU `dst` without waiting. Returns 0 on success
  * (the message is queued in the pair ring or on the target's
  * overflow list), -EINVAL on bad arguments, negative errno if the
- * transport is not functional. Never blocks, never fails on a full
- * ring (overflow absorbs it, counted).
+ * transport is not functional. Never waits for delivery; a full ring
+ * falls back to the counted IRQ-off overflow spinlock/list.
  */
 int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg);
 
