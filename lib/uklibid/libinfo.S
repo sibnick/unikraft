@@ -99,3 +99,8 @@
 
 4:	.align 1
 .popsection
+
+/* Assembly input: mark the stack non-executable so the linker does not
+ * warn that a missing .note.GNU-stack implies an executable stack.
+ */
+.section .note.GNU-stack,"",@progbits
