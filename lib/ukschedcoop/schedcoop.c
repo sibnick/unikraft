@@ -54,6 +54,9 @@
 #if CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKXCPU
+#include <uk/xcpu.h>
+#endif /* CONFIG_LIBUKXCPU */
 #include <uk/schedcoop.h>
 #include <uk/essentials.h>
 #include <string.h>
@@ -376,6 +379,18 @@ static void schedcoop_schedule(struct uk_sched *s)
 #if CONFIG_LIBUKPAGING
 	uk_paging_tlb_self_fence();
 #endif /* CONFIG_LIBUKPAGING */
+
+	/* Drain point 1/3 (cross-CPU transport, lib/ukxcpu): a busy
+	 * target drains messages here, at worst at the next scheduler
+	 * entry. The drain holds no queue lock; uk_xcpu callbacks
+	 * bring their own locks (<uk/xcpu.h> contract), so the queue
+	 * lock discipline of ticket 0b5fc23821 is untouched.
+	 * [Ticket 684061b6f5]
+	 */
+#if CONFIG_LIBUKXCPU
+	if (unlikely(uk_xcpu_work_pending()))
+		uk_xcpu_drain_self();
+#endif /* CONFIG_LIBUKXCPU */
 
 	now = ukplat_monotonic_clock();
 	prev = uk_thread_current();
@@ -987,6 +1002,22 @@ static __noreturn void idle_thread_fn(void *argp)
 				wake_up_time = cap;
 		}
 
+		/* Drain point 2/3: the last scan before halting, plus
+		 * the Dekker pairing with `uk_xcpu_send()`: either
+		 * the sender sees this CPU's armed halt intent and
+		 * raises the coalesced IPI, or this CPU sees the
+		 * pending hint and drains instead of halting. If
+		 * traffic keeps arriving, do not halt at all: unwind
+		 * the flags saved at the loop head and re-enter the
+		 * idle loop. [Ticket 684061b6f5]
+		 */
+#if CONFIG_LIBUKXCPU
+		if (uk_xcpu_halt_pre()) {
+			uk_lcpu_restore_irqf(flags);
+			continue;
+		}
+#endif /* CONFIG_LIBUKXCPU */
+
 		if (!wake_up_time || wake_up_time > now) {
 			/* [Ticket 8921c68fee] A halted CPU cannot use a
 			 * stale translation, and gating frame recycling
@@ -1013,6 +1044,18 @@ static __noreturn void idle_thread_fn(void *argp)
 
 			/* handle pending events if any */
 			uk_lcpu_irqs_handle_pending();
+
+			/* Drain point 3/3 companion: clear the halt
+			 * intent now that the halt returned and take
+			 * in anything published during the wake race
+			 * (the IPI that woke us drained from the IPI
+			 * handler itself; this catches the messages
+			 * that published after that drain).
+			 * [Ticket 684061b6f5]
+			 */
+#if CONFIG_LIBUKXCPU
+			uk_xcpu_halt_post();
+#endif /* CONFIG_LIBUKXCPU */
 		}
 
 		uk_lcpu_restore_irqf(flags);
@@ -1096,6 +1139,17 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a, struct uk_alloc *sa,
 		      schedcoop_thread_woken_isr, schedcoop_idle_thread, a, sa,
 		      auxsa, tls_a);
 	c->sched.thread_inbox = schedcoop_thread_inbox;
+
+	/* [Ticket 684061b6f5] Every CPU creates exactly one schedcoop,
+	 * so this brings the cross-CPU transport up on every CPU: the
+	 * first instance registers the coalesced IPI handler, the
+	 * rest are cheap no-ops.
+	 */
+#if CONFIG_LIBUKXCPU
+	if (uk_xcpu_init() != 0)
+		uk_pr_warn("ukxcpu: transport init failed; "
+			   "cross-CPU delivery disabled\n");
+#endif /* CONFIG_LIBUKXCPU */
 
 	/* Add idle thread to the scheduler's thread list */
 	UK_TAILQ_INSERT_TAIL(&c->sched.thread_list, &c->idle, thread_list);
