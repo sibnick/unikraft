@@ -20,6 +20,7 @@
 #include <uk/init.h>
 #include <uk/sched.h>
 #include <uk/sched_impl.h>
+#include <uk/plat/time.h>
 #include <uk/thread.h>
 #include <uk/lockstat.h>
 
@@ -95,20 +96,41 @@ void uk_lockstat_dump(void)
 		struct uk_lockstat_snapshot s;
 
 		uk_lockstat_read(i, &s);
-		uk_pr_warn("lockstat: %-26s acq=%lu failed=%lu cycles=%lu\n",
-			   lockstat_names[i], (unsigned long)s.acq,
-			   (unsigned long)s.failed, (unsigned long)s.cycles);
+		uk_pr_warn("lockstat: %-26s acq=%"__PRIu64" failed=%"__PRIu64
+			   " cycles=%"__PRIu64"\n",
+			   lockstat_names[i], s.acq, s.failed, s.cycles);
 	}
 	uk_pr_warn("lockstat: ===== end =====\n");
 }
 
 #if CONFIG_LIBUKLOCKSTAT_DUMP
 /*
+ * One-shot arming of the boot-delayed report. Both the dump thread
+ * and the poll hook below call lockstat_maybe_dump(); the exchange
+ * decides which one prints the table exactly once. [Ticket e3952f3330]
+ */
+static __u64 lockstat_deadline_nsec;
+static int lockstat_fired;
+
+static void lockstat_maybe_dump(void)
+{
+	if (__atomic_load_n(&lockstat_fired, __ATOMIC_RELAXED))
+		return;
+	if ((__u64)ukplat_monotonic_clock() < lockstat_deadline_nsec)
+		return;
+	if (__atomic_exchange_n(&lockstat_fired, 1, __ATOMIC_ACQ_REL))
+		return;
+	uk_lockstat_dump();
+}
+
+/*
  * Wait past the benchmark, print, then park. uk_thread_fn0_t is
  * noreturn, so the thread never returns to its caller. There is no
  * ukplat_poweroff at this base commit, so the run ends when the test
  * runner kills QEMU after the serial log carries the end marker.
- * [Ticket afeafc9837]
+ * This thread only fires when the guest yields: a busy-poll main()
+ * starves it under schedcoop, so such apps drive uk_lockstat_poll()
+ * from their poll loop instead. [Ticket afeafc9837, Ticket e3952f3330]
  */
 static __noreturn void lockstat_dump_thread(void)
 {
@@ -116,7 +138,7 @@ static __noreturn void lockstat_dump_thread(void)
 		   CONFIG_LIBUKLOCKSTAT_DUMP_DELAY_SEC);
 	uk_sched_thread_sleep((__nsec)CONFIG_LIBUKLOCKSTAT_DUMP_DELAY_SEC *
 			      1000000000LL);
-	uk_lockstat_dump();
+	lockstat_maybe_dump();
 	for (;;)
 		uk_sched_thread_sleep(60000000000LL);
 }
@@ -125,6 +147,9 @@ static int lockstat_init(struct uk_init_ctx *ictx __unused)
 {
 	struct uk_sched *s = uk_sched_head;
 
+	lockstat_deadline_nsec =
+		(__u64)ukplat_monotonic_clock() +
+		(__u64)CONFIG_LIBUKLOCKSTAT_DUMP_DELAY_SEC * 1000000000ULL;
 	if (!s) {
 		uk_pr_warn("lockstat: no scheduler yet, dump thread not started\n");
 		return 0;
@@ -137,5 +162,21 @@ static int lockstat_init(struct uk_init_ctx *ictx __unused)
 }
 uk_late_initcall(lockstat_init, 0x0);
 #endif /* CONFIG_LIBUKLOCKSTAT_DUMP */
+
+/*
+ * Cooperative dump hook for busy-poll guests: call this from the
+ * application poll loop. Once the boot-relative DUMP_DELAY deadline
+ * armed at init is past, it fires the same one-shot dump; it is
+ * non-blocking and cheap enough to call every iteration. Under
+ * schedcoop a main() that never yields starves the auto-dump
+ * thread, so this hook is the supported path to the report there.
+ * No-op when CONFIG_LIBUKLOCKSTAT_DUMP=n. [Ticket e3952f3330]
+ */
+void uk_lockstat_poll(void)
+{
+#if CONFIG_LIBUKLOCKSTAT_DUMP
+	lockstat_maybe_dump();
+#endif
+}
 
 #endif /* CONFIG_LIBUKLOCKSTAT */
