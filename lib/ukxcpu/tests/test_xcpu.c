@@ -438,6 +438,10 @@ static __noreturn void busy_worker(void *argp)
 /* ---- all-to-all producers: one per online CPU ------------------- */
 
 static volatile __u64 a2a_exit;
+/* Sender-busy time of the round's send loops (sum across senders).
+ * [Ticket 004dc02ae4]
+ */
+static volatile __u64 a2a_send_ns;
 
 static struct wctx a2a_ctx[XC_NCPUS];
 static struct wctx spsc_ctx, rf_ctx, bp_ctx, irq_ctx;
@@ -477,6 +481,7 @@ static __noreturn void a2a_worker(void *argp)
 {
 	struct wctx *c __maybe_unused = argp;
 	unsigned int seen = 0;
+	__nsec t0;
 
 	uk_fetch_add(&w_pinned, 1);
 	while (!uk_load_n(&w_stop)) {
@@ -485,7 +490,9 @@ static __noreturn void a2a_worker(void *argp)
 		if (uk_load_n(&w_stop))
 			break;
 		seen = uk_load_n(&a2a_round);
+		t0 = ukplat_monotonic_clock();
 		a2a_round_send(c, seen);
+		uk_fetch_add_relax(&a2a_send_ns, ukplat_monotonic_clock() - t0);
 		uk_fetch_add(&a2a_exit, 1);
 	}
 	uk_fetch_add(&w_exited, 1);
@@ -497,6 +504,7 @@ static int a2a_spawn(unsigned int *n)
 	unsigned int cpu;
 
 	*n = 0;
+	uk_store_n(&a2a_send_ns, 0);
 	for (cpu = 0; cpu < XC_NCPUS; cpu++) {
 		struct uk_sched *s;
 		struct uk_thread *t;
@@ -1076,6 +1084,14 @@ UK_TESTCASE(ukxcpu, test_all_to_all)
 		  (unsigned long long)(st1.ipi_rx - st0.ipi_rx),
 		  (unsigned long long)(st1.overflowed - st0.overflowed),
 		  (unsigned long long)uk_load_n(&rx_bad_seq));
+	/* Sender-busy time of the round: aggregate send-loop time
+	 * across the senders (they run concurrently, one per CPU).
+	 * ops/s = msgs x ncpu / sum. [Ticket 004dc02ae4]
+	 */
+	uk_pr_err("ukxcpu a2a send: %u senders msgs=%llu sender-sum %llu "
+		  "ns\n",
+		  xc_ncpu, (unsigned long long)(cum * xc_ncpu),
+		  (unsigned long long)uk_load_n(&a2a_send_ns));
 	UK_TEST_EXPECT(st1.ipi_sent - st0.ipi_sent < cum * xc_ncpu);
 
 	/* Settle every CPU's inbound traffic, then check order. */
@@ -1460,6 +1476,11 @@ UK_TESTCASE(ukxcpu, test_ipi_send_failure_recovery)
 static volatile unsigned int sat_round;
 static volatile __u64 sat_ready;
 static volatile __u64 sat_done;
+/* Burst wall-time evidence: summed per-worker xsend windows across all
+ * rounds (workers overlap, so this is sender-busy time, not wall
+ * span). [Ticket 004dc02ae4]
+ */
+static volatile __u64 sat_burst_ns;
 
 /* `peer` is the other worker's CPU: each worker floods the other 4x
  * over ring capacity with no yield in between, so the pair ring
@@ -1505,6 +1526,7 @@ static __noreturn void sat_worker(void *argp)
 {
 	struct sat_wctx *c = argp;
 	unsigned int seen = 0;
+	__nsec t0;
 
 	uk_fetch_add(&w_pinned, 1);
 	while (!uk_load_n(&w_stop)) {
@@ -1521,8 +1543,11 @@ static __noreturn void sat_worker(void *argp)
 			uk_arch_spinwait();
 		if (uk_load_n(&w_stop))
 			break;
+		t0 = ukplat_monotonic_clock();
 		xsend_seq(c->peer, c->w.poolbase, (seen - 1) * SAT_BURST,
 			  SAT_BURST, 0);
+		uk_fetch_add_relax(&sat_burst_ns,
+				   ukplat_monotonic_clock() - t0);
 		uk_fetch_add(&sat_done, 1);
 		/* Exit gate: the first finisher spins until the peer's
 		 * burst ended too, so nobody drains a ring that is
@@ -1563,6 +1588,7 @@ UK_TESTCASE(ukxcpu, test_two_cpu_saturation)
 	uk_store_n(&sat_round, 0);
 	uk_store_n(&sat_ready, 0);
 	uk_store_n(&sat_done, 0);
+	uk_store_n(&sat_burst_ns, 0);
 	sat_ctx[ca].peer = cb;
 	sat_ctx[cb].peer = ca;
 	sat_ctx[ca].w.poolbase = SAT_POOLBASE;
@@ -1616,6 +1642,13 @@ UK_TESTCASE(ukxcpu, test_two_cpu_saturation)
 		  (unsigned long long)(st1.overflowed - st0.overflowed),
 		  (unsigned long long)(st1.sent - st0.sent),
 		  (unsigned long long)uk_load_n(&rx_bad_seq), rc);
+	/* Sender-busy time over all rounds: 2 workers x SAT_ROUNDS
+	 * bursts of SAT_BURST sends. ops/s = msgs x workers / sum.
+	 * [Ticket 004dc02ae4]
+	 */
+	uk_pr_err("ukxcpu sat burst: %u bursts of %u, sender-sum %llu ns\n",
+		  SAT_ROUNDS * 2, SAT_BURST,
+		  (unsigned long long)uk_load_n(&sat_burst_ns));
 	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
 	/* Both directions saturated their rings every round: the
 	 * spin gate guarantees the peer cannot drain mid-burst, so
