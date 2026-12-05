@@ -1279,7 +1279,8 @@ static unsigned long paging_lock_acquire(void)
 	uk_paging_tlb_self_fence();
 #endif /* CONFIG_HAVE_SMP */
 #if CONFIG_LIBUKLOCKSTAT
-	uk_lockstat_add(UK_LS_PAGING, uk_lockstat_tsc() - ls_t0,
+	uk_lockstat_add(UK_LS_PAGING,
+			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()),
 			ls_cont);
 #endif
 	return flags;

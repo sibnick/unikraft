@@ -107,8 +107,14 @@ static unsigned long vmem_vas_lock(struct uk_vas *vas)
 			uk_paging_tlb_self_fence();
 #endif /* CONFIG_LIBUKPAGING */
 #if CONFIG_LIBUKLOCKSTAT
+			/* This waiter yields and may migrate, so
+			 * on a skewed TSC the second read can land
+			 * below ls_t0; clamp rather than underflow
+			 * the family cycles total. [Ticket e3952f3330]
+			 */
 			uk_lockstat_add(UK_LS_VMEM_VAS,
-					uk_lockstat_tsc() - ls_t0,
+					uk_lockstat_delta(ls_t0,
+							  uk_lockstat_tsc()),
 					ls_spins > 0);
 #endif
 			return 0;

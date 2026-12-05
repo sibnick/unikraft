@@ -75,7 +75,8 @@ unsigned long uk_sched_migration_lock_acquire(void)
 #endif
 	}
 #if CONFIG_LIBUKLOCKSTAT
-	uk_lockstat_add(UK_LS_SCHED_MIGRATION, uk_lockstat_tsc() - ls_t0,
+	uk_lockstat_add(UK_LS_SCHED_MIGRATION,
+			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()),
 			ls_cont);
 #endif
 
