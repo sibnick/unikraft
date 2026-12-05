@@ -661,11 +661,17 @@ void uk_xcpu_drain_self(void)
 
 	if (unlikely(!uk_load_n(&uk_xcpu_ready) || me >= UK_XCPU_NCPUS))
 		return;
-	if (uk_xcpu_dctx[me].in_drain)
+	/* The guard is same-CPU traffic that an IPI can meet mid
+	 * update (schedule-entry drains run with interrupts live), so
+	 * it is read and written with the compiler-visible one-shot
+	 * accessors, not plain loads the compiler may split, merge or
+	 * delay. [Ticket 004dc02ae4]
+	 */
+	if (UK_READ_ONCE(uk_xcpu_dctx[me].in_drain))
 		return;
-	uk_xcpu_dctx[me].in_drain = 1;
+	UK_WRITE_ONCE(uk_xcpu_dctx[me].in_drain, 1);
 	xcpu_drain_run(me, 1);
-	uk_xcpu_dctx[me].in_drain = 0;
+	UK_WRITE_ONCE(uk_xcpu_dctx[me].in_drain, 0);
 }
 
 int uk_xcpu_halt_pre(void)
@@ -698,10 +704,10 @@ int uk_xcpu_halt_pre(void)
 	}
 
 	uk_exchange_n(&uk_xcpu_halting[me].v, 0);
-	if (!uk_xcpu_dctx[me].in_drain) {
-		uk_xcpu_dctx[me].in_drain = 1;
+	if (!UK_READ_ONCE(uk_xcpu_dctx[me].in_drain)) {
+		UK_WRITE_ONCE(uk_xcpu_dctx[me].in_drain, 1);
 		xcpu_drain_run(me, 0);
-		uk_xcpu_dctx[me].in_drain = 0;
+		UK_WRITE_ONCE(uk_xcpu_dctx[me].in_drain, 0);
 	}
 
 	return 1;
