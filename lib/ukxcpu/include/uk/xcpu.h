@@ -85,11 +85,17 @@ struct uk_xcpu_msg {
 	struct uk_list_head link;
 };
 
-/* Monotonic transport counters (relaxed updates; informational). */
+/*
+ * Monotonic transport counters (informational). The image keeps one
+ * cache-line row per CPU and bumps it locally (no cross-CPU atomic);
+ * `uk_xcpu_get_stats()` sums the rows, so totals stay accurate across
+ * CPUs, while `uk_xcpu_get_cpu_stats()` exposes a single row for
+ * attribution checks. [Ticket 004dc02ae4]
+ */
 struct uk_xcpu_stats {
 	__u64 sent;		/* messages published into pair rings */
 	__u64 overflowed;	/* messages routed to overflow lists */
-	__u64 drained;		/* callbacks executed */
+	__u64 drained;		/* messages dequeued for callback run */
 	__u64 ipi_sent;		/* coalesced IPIs raised by this image */
 	__u64 ipi_rx;		/* coalesced IPIs taken by this image */
 	__u64 halts;		/* halts entered (armed pre-halt passes) */
@@ -165,8 +171,17 @@ int uk_xcpu_halt_pre(void);
  */
 void uk_xcpu_halt_post(void);
 
-/* Snapshot the transport counters. */
+/* Snapshot the transport counters: the sum over all CPUs' rows.
+ * Concurrent rows may lag an in-flight bump by an instant; across a
+ * delivery barrier the deltas are exact.
+ */
 void uk_xcpu_get_stats(struct uk_xcpu_stats *st);
+
+/* Snapshot one CPU's counter row. Returns 0, or -EINVAL for a
+ * null `st` or an out-of-range cpu (the row of a CPU that never ran
+ * stays zero).
+ */
+int uk_xcpu_get_cpu_stats(unsigned int cpu, struct uk_xcpu_stats *st);
 
 #ifdef __cplusplus
 }

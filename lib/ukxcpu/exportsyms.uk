@@ -8,3 +8,4 @@ uk_xcpu_halt_pre
 uk_xcpu_halt_post
 uk_xcpu_target_halting
 uk_xcpu_get_stats
+uk_xcpu_get_cpu_stats
