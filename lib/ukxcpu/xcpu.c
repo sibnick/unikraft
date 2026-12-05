@@ -93,7 +93,14 @@ struct uk_xcpu_pair {
 	 * read without the lock as a fast-path hint only.
 	 */
 	volatile unsigned int ovf;
-	struct uk_xcpu_msg *slots[UK_XCPU_RSIZE];
+	/* Own cache line, clear of `ovf`: the slots ping-pong
+	 * producer-write/consumer-clear on every lap, and sharing
+	 * their first line with the fast-path hint read by every
+	 * producer of this pair would ping-pong the hint too.
+	 * [Ticket 004dc02ae4]
+	 */
+	struct uk_xcpu_msg *
+	    slots[UK_XCPU_RSIZE] __align(UK_ARCH_CACHE_LINE_SIZE);
 } __align(UK_ARCH_CACHE_LINE_SIZE);
 
 /* One cache line per word so different targets' notifications and
