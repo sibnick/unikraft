@@ -23,9 +23,9 @@
 #include <uk/print.h>
 #include <uk/test.h>
 
-#define TEST_OBJ_LEN          256
-#define TEST_OBJ_ALIGN        64
-#define TEST_ARENA_LEN        16384
+#define TEST_OBJ_LEN 256
+#define TEST_OBJ_ALIGN 64
+#define TEST_ARENA_LEN 16384
 static char test_arena[TEST_ARENA_LEN] __align(4096);
 
 UK_TESTCASE(ukallocpool, test_init_fail)
@@ -33,8 +33,8 @@ UK_TESTCASE(ukallocpool, test_init_fail)
 	struct uk_allocpool *p;
 
 	/* NULL base and too-short ranges are rejected */
-	p = uk_allocpool_init(NULL, TEST_ARENA_LEN,
-			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	p = uk_allocpool_init(NULL, TEST_ARENA_LEN, TEST_OBJ_LEN,
+			      TEST_OBJ_ALIGN);
 	UK_TEST_EXPECT_NULL(p);
 
 	p = uk_allocpool_init(test_arena, 16, TEST_OBJ_LEN, TEST_OBJ_ALIGN);
@@ -47,8 +47,8 @@ UK_TESTCASE(ukallocpool, test_lifo_and_exhaustion)
 	unsigned int i, max;
 	void *first;
 
-	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN,
-			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN, TEST_OBJ_LEN,
+			      TEST_OBJ_ALIGN);
 	UK_TEST_EXPECT_NOT_NULL(p);
 
 	max = uk_allocpool_maxcount(p);
@@ -85,8 +85,8 @@ UK_TESTCASE(ukallocpool, test_batch)
 	void *objs[8];
 	unsigned int taken;
 
-	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN,
-			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN, TEST_OBJ_LEN,
+			      TEST_OBJ_ALIGN);
 	UK_TEST_EXPECT_NOT_NULL(p);
 
 	taken = uk_allocpool_take_batch(p, objs, 8);
@@ -105,8 +105,8 @@ UK_TESTCASE(ukallocpool, test_ukalloc_iface)
 	struct uk_alloc *a;
 	void *obj, *obj2, *mem;
 
-	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN,
-			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN, TEST_OBJ_LEN,
+			      TEST_OBJ_ALIGN);
 	UK_TEST_EXPECT_NOT_NULL(p);
 	a = uk_allocpool2ukalloc(p);
 
@@ -130,8 +130,8 @@ UK_TESTCASE(ukallocpool, test_ukalloc_iface)
 	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
 			       (long)uk_allocpool_maxcount(p));
 	UK_TEST_EXPECT_SNUM_EQ((long)uk_alloc_availmem(a),
-		(long)uk_allocpool_maxcount(p) *
-		(long)uk_allocpool_objlen(p));
+			       (long)uk_allocpool_maxcount(p) *
+				   (long)uk_allocpool_objlen(p));
 }
 
 UK_TESTCASE(ukallocpool, test_arena_2mb)
@@ -151,7 +151,8 @@ UK_TESTCASE(ukallocpool, test_arena_2mb)
 		/* A small or fragmented default heap may not have a
 		 * 2 MiB aligned span; not a test failure.
 		 */
-		uk_pr_info("ukallocpool: 2 MiB arena test skipped (no aligned span)\n");
+		uk_pr_info("ukallocpool: 2 MiB arena test skipped (no aligned "
+			   "span)\n");
 		return;
 	}
 
@@ -221,12 +222,61 @@ UK_TESTCASE(ukallocpool, test_free_parented)
 			       (long)total_before);
 }
 
+UK_TESTCASE(ukallocpool, test_obj_in_arena)
+{
+	struct uk_allocpool *p;
+	void *first;
+	__sz obj_len;
+	unsigned int max;
+
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN, TEST_OBJ_LEN,
+			      TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+	max = uk_allocpool_maxcount(p);
+	obj_len = uk_allocpool_objlen(p);
+	UK_TEST_EXPECT_SNUM_GE((long)max, 3);
+
+	/* The first take hands out the first slot: that address is the
+	 * arena start and fixes the alignment and stride of all slots.
+	 */
+	first = uk_allocpool_take(p);
+	UK_TEST_EXPECT_NOT_NULL(first);
+	UK_TEST_EXPECT(uk_allocpool_obj_in_arena(p, first));
+	UK_TEST_EXPECT(uk_allocpool_obj_in_arena(
+	    p, (char *)first + ((__sz)max - 1) * obj_len));
+
+	/* The pool header at the arena base is not an object: the old
+	 * lower bound (obj >= base) accepted it because base itself is
+	 * aligned. Rejected now. [Ticket 4ca1128fb3]
+	 */
+	UK_TEST_EXPECT(!uk_allocpool_obj_in_arena(p, test_arena));
+	/* Aligned, inside the old accepted range, but still in the
+	 * header/padding area below the first slot.
+	 */
+	UK_TEST_EXPECT(
+	    !uk_allocpool_obj_in_arena(p, (char *)first - TEST_OBJ_ALIGN));
+
+	/* Aligned to obj_align but off the obj_len stride: between two
+	 * slots, can never have been handed out. [Ticket 4ca1128fb3]
+	 */
+	UK_TEST_EXPECT(!uk_allocpool_obj_in_arena(p, (char *)first + obj_len +
+							 TEST_OBJ_ALIGN));
+
+	/* One slot past the arena end and NULL. */
+	UK_TEST_EXPECT(
+	    !uk_allocpool_obj_in_arena(p, (char *)first + (__sz)max * obj_len));
+	UK_TEST_EXPECT(!uk_allocpool_obj_in_arena(p, NULL));
+
+	uk_allocpool_return(p, first);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p), (long)max);
+}
+
 #if CONFIG_HAVE_SMP
 /* Sentinel owner: a CPU index no real CPU can ever have (CPU_MAXCOUNT
  * is tiny), so returns always take the cross-CPU ingress path and the
  * test can exercise the handoff without a second running CPU.
  */
-#define FAKE_REMOTE_OWNER       0x80000000U
+#define FAKE_REMOTE_OWNER 0x80000000U
 
 UK_TESTCASE(ukallocpool, test_xcpu_return)
 {
@@ -235,8 +285,8 @@ UK_TESTCASE(ukallocpool, test_xcpu_return)
 	unsigned int self;
 	void *obj;
 
-	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN,
-			      TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN, TEST_OBJ_LEN,
+			      TEST_OBJ_ALIGN);
 	UK_TEST_EXPECT_NOT_NULL(p);
 	a = uk_allocpool2ukalloc(p);
 
@@ -253,8 +303,7 @@ UK_TESTCASE(ukallocpool, test_xcpu_return)
 	 * interface, simulating uk_netbuf_free_single() on a queue's
 	 * poller CPU releasing a buffer another queue allocated.
 	 */
-	UK_TEST_EXPECT_SNUM_EQ(uk_allocpool_set_owner(p,
-						      FAKE_REMOTE_OWNER), 0);
+	UK_TEST_EXPECT_SNUM_EQ(uk_allocpool_set_owner(p, FAKE_REMOTE_OWNER), 0);
 	uk_free(a, obj);
 
 	/* The object is staged on the ingress list: still counted as
@@ -273,8 +322,8 @@ UK_TESTCASE(ukallocpool, test_xcpu_return)
 }
 #endif /* CONFIG_HAVE_SMP */
 
-#define CHURN_OBJS              32
-#define CHURN_OBJ_LEN           2048
+#define CHURN_OBJS 32
+#define CHURN_OBJ_LEN 2048
 static char churn_arena[CHURN_OBJS * CHURN_OBJ_LEN + 4096] __align(4096);
 
 UK_TESTCASE(ukallocpool, test_churn_bench)
@@ -285,8 +334,8 @@ UK_TESTCASE(ukallocpool, test_churn_bench)
 	unsigned long i;
 	void *obj;
 
-	p = uk_allocpool_init(churn_arena, sizeof(churn_arena),
-			      CHURN_OBJ_LEN, TEST_OBJ_ALIGN);
+	p = uk_allocpool_init(churn_arena, sizeof(churn_arena), CHURN_OBJ_LEN,
+			      TEST_OBJ_ALIGN);
 	UK_TEST_EXPECT_NOT_NULL(p);
 
 	/* Warm up both allocators */
@@ -302,11 +351,11 @@ UK_TESTCASE(ukallocpool, test_churn_bench)
 	 * with the pre-mimalloc baseline of this benchmark: the default
 	 * allocator switched to mimalloc on this base. [Ticket 30f5e4b2de]
 	 */
-	uk_alloc_foreach(iter)
-		if (iter->palloc != NULL) {
-			buddy = iter;
-			break;
-		}
+	uk_alloc_foreach(iter) if (iter->palloc != NULL)
+	{
+		buddy = iter;
+		break;
+	}
 
 	obj = uk_allocpool_take(p);
 	UK_TEST_EXPECT_NOT_NULL(obj);

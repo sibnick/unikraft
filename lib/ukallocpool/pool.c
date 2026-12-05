@@ -142,9 +142,16 @@ struct uk_allocpool {
 #endif /* CONFIG_HAVE_SMP */
 };
 
+/* First object slot of the arena: right after the pool header,
+ * aligned to the object alignment. This mirrors the obj_ptr
+ * computation in uk_allocpool_init(); both must agree. [Ticket 4ca1128fb3]
+ */
+#define ARENA_START(p)                                                         \
+	((void *)ALIGN_UP((__uptr)(p)->base + sizeof(*(p)), (p)->obj_align))
+
 #define POOL_END(p)                                                            \
-	((void *)(ALIGN_UP((__uptr)(p)->base + sizeof(*(p)), (p)->obj_align) + \
-		  (p)->obj_count * (p)->obj_len))
+	((void *)((__uptr)ARENA_START(p) +                                     \
+		  (__uptr)(p)->obj_count * (__uptr)(p)->obj_len))
 
 struct free_obj {
 	struct uk_list_head list;
@@ -227,16 +234,52 @@ static inline unsigned int _pool_avail_count(struct uk_allocpool *p)
 #endif /* !CONFIG_HAVE_SMP */
 }
 
+bool uk_allocpool_obj_in_arena(struct uk_allocpool *p, const void *obj)
+{
+	__uptr obj_ptr;
+	__uptr start;
+
+	UK_ASSERT(p);
+
+	obj_ptr = (__uptr)obj;
+	start = (__uptr)ARENA_START(p);
+
+	if (unlikely(!obj))
+		return false;
+
+	/* Below the first slot: the address points into the pool header
+	 * or its padding, not at an object. The previous lower bound
+	 * (obj >= base) accepted these. [Ticket 4ca1128fb3]
+	 */
+	if (obj_ptr < start)
+		return false;
+
+	if (obj_ptr + p->obj_len > (__uptr)POOL_END(p))
+		return false;
+
+	if (!IS_ALIGNED(obj_ptr, p->obj_align))
+		return false;
+
+	/* Slots sit at start + k * obj_len: an address aligned to
+	 * obj_align but off the obj_len stride is between two slots and
+	 * can never have been handed out. [Ticket 4ca1128fb3]
+	 */
+	if (!IS_ALIGNED(obj_ptr - start, p->obj_len))
+		return false;
+
+	return true;
+}
+
 #if CONFIG_LIBUKALLOCPOOL_SANITY
 /* Catch returns of objects that do not belong to this pool's arena
  * (freed into the wrong per-queue pool) early, instead of silently
  * corrupting the receiving pool's free lists. [Ticket 30f5e4b2de]
+ * The predicate rejects pool-metadata and off-stride addresses too.
+ * [Ticket 4ca1128fb3]
  */
 static void _assert_obj_in_arena(struct uk_allocpool *p, void *obj)
 {
-	UK_ASSERT((__uptr)obj >= (__uptr)p->base);
-	UK_ASSERT((__uptr)obj + p->obj_len <= (__uptr)POOL_END(p));
-	UK_ASSERT(IS_ALIGNED((__sz)obj, p->obj_align));
+	UK_ASSERT(uk_allocpool_obj_in_arena(p, obj));
 }
 #else  /* !CONFIG_LIBUKALLOCPOOL_SANITY */
 static inline void _assert_obj_in_arena(struct uk_allocpool *p __maybe_unused,
