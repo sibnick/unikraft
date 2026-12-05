@@ -4,3 +4,7 @@ $(eval $(call addlib_s,libuklockstat,$(CONFIG_LIBUKLOCKSTAT)))
 # so instrumented libraries can reference it even in a knob-off build,
 # where this library is not compiled. [Ticket afeafc9837]
 LIBUKLOCKSTAT_SRCS-y += $(LIBUKLOCKSTAT_BASE)/lockstat.c
+
+ifneq ($(filter y,$(CONFIG_LIBUKLOCKSTAT_TEST) $(CONFIG_LIBUKTEST_ALL)),)
+	LIBUKLOCKSTAT_SRCS-y += $(LIBUKLOCKSTAT_BASE)/tests/test_lockstat.c
+endif
