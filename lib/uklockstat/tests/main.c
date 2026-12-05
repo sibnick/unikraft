@@ -82,6 +82,16 @@ int main(void)
 	unsigned int i;
 	int ok;
 
+	/* TSC clamp unit check [Ticket e3952f3330]: a negative delta,
+	 * as a skewed or unserialized RDTSC read across a yield gives,
+	 * must clamp to zero; zero and positive deltas are exact.
+	 */
+	ok = uk_lockstat_delta(1000, 999) == 0 &&
+	     uk_lockstat_delta((__u64)-1, 0) == 0 &&
+	     uk_lockstat_delta(1000, 1000) == 0 &&
+	     uk_lockstat_delta(1000, 1234) == 234;
+	uk_pr_info("lockstat-test: clamp=%s\n", ok ? "PASS" : "FAIL");
+
 	for (i = 0; i < NCPU; i++)
 		ukarch_spin_init(&locks[i]);
 	if (uk_sched_current_cpu() != 0 || uk_lockstat_read(TEST_ID, &before))
@@ -109,7 +119,7 @@ int main(void)
 	__atomic_fetch_add(&done, 1, __ATOMIC_RELEASE);
 	wait_for(&done, NCPU);
 	uk_lockstat_read(TEST_ID, &after);
-	ok = after.acq - before.acq == NCPU * ITERATIONS &&
+	ok = ok && after.acq - before.acq == NCPU * ITERATIONS &&
 	     after.failed - before.failed == NCPU * ITERATIONS / 2 &&
 	     after.cycles - before.cycles == NCPU * ITERATIONS * 7;
 	uk_pr_info(

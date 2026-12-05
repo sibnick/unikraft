@@ -35,4 +35,13 @@ if LIBUKLOCKSTAT
 		  Set it longer than the benchmark's own run so the printed
 		  counters cover the whole contention window. [Ticket
 		  afeafc9837]
+
+	config LIBUKLOCKSTAT_TEST
+		bool "Enable uktest suite"
+		default n
+		select LIBUKTEST
+		help
+		  Compile the uklockstat uktest suite into the library:
+		  deterministic checks of the TSC-delta clamp and the
+		  counter semantics that consume it. [Ticket e3952f3330]
 endif
