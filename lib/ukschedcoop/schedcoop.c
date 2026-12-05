@@ -1026,23 +1026,37 @@ static __noreturn void idle_thread_fn(void *argp)
 				wake_up_time = cap;
 		}
 
-		/* Drain point 2/3: the last scan before halting, plus
-		 * the Dekker pairing with `uk_xcpu_send()`: either
-		 * the sender sees this CPU's armed halt intent and
-		 * raises the coalesced IPI, or this CPU sees the
-		 * pending hint and drains instead of halting. If
-		 * traffic keeps arriving, do not halt at all: unwind
-		 * the flags saved at the loop head and re-enter the
-		 * idle loop. [Ticket 684061b6f5]
+		/* Decide on the halt deadline first, and only then
+		 * arm the xcpu halt intent: `uk_xcpu_halt_pre()`
+		 * counts an entered halt as soon as the pending hint
+		 * is clear, so calling it on a pass whose deadline
+		 * had already expired counted a halt that was never
+		 * taken and armed an intent the same pass then had
+		 * to unwind. With the decision first, an expired
+		 * pass arms nothing (senders see no stale "halted"
+		 * signal) and counts nothing, and its inbound
+		 * traffic waits only for the schedule-entry drain of
+		 * the `schedcoop_yield()` below - the ordinary
+		 * bound for a busy CPU. [Ticket 004dc02ae4]
+		 *
+		 * Drain point 2/3: on a pass that will halt, the
+		 * last scan before halting, plus the Dekker pairing
+		 * with `uk_xcpu_send()`: either the sender sees this
+		 * CPU's armed halt intent and raises the coalesced
+		 * IPI, or this CPU sees the pending hint and drains
+		 * instead of halting. If traffic keeps arriving, do
+		 * not halt at all: unwind the flags saved at the
+		 * loop head and re-enter the idle loop. [Ticket
+		 * 684061b6f5]
 		 */
+		if (!wake_up_time || wake_up_time > now) {
 #if CONFIG_LIBUKXCPU
-		if (uk_xcpu_halt_pre()) {
-			uk_lcpu_restore_irqf(flags);
-			continue;
-		}
+			if (uk_xcpu_halt_pre()) {
+				uk_lcpu_restore_irqf(flags);
+				continue;
+			}
 #endif /* CONFIG_LIBUKXCPU */
 
-		if (!wake_up_time || wake_up_time > now) {
 			/* [Ticket 8921c68fee] A halted CPU cannot use a
 			 * stale translation, and gating frame recycling
 			 * on its acknowledgment would pin the epoch for
@@ -1081,17 +1095,10 @@ static __noreturn void idle_thread_fn(void *argp)
 			uk_xcpu_halt_post();
 #endif /* CONFIG_LIBUKXCPU */
 		} else {
-#if CONFIG_LIBUKXCPU
-			/* The halt intent was armed above, but the
-			 * idle deadline left this pass without
-			 * halting: undo the intent now. Left set, it
-			 * is a stale "this CPU is halted" signal and
-			 * senders raise needless coalesced IPIs
-			 * against a CPU that is fully running.
-			 * [Ticket 684061b6f5]
+			/* The deadline expired during this pass: no
+			 * halt, and with the intent never armed there
+			 * is nothing to unwind. [Ticket 004dc02ae4]
 			 */
-			uk_xcpu_halt_post();
-#endif /* CONFIG_LIBUKXCPU */
 		}
 
 		uk_lcpu_restore_irqf(flags);
