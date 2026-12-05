@@ -114,13 +114,15 @@ struct uk_xcpu_word {
 /* Per-target overflow ingress: foreign producers append under the
  * target's lock (interrupts off); the target splices the whole list
  * out under the same lock and runs it without holding anything.
+ * All three fields are target-owned traffic behind one lock, so they
+ * share a line on purpose; the struct alignment keeps that line from
+ * straddling into the next target's row (the compiler pads the size
+ * up, so no manual padding is needed). [Ticket 004dc02ae4]
  */
 struct uk_xcpu_ovf {
 	struct __spinlock lock;
 	struct uk_list_head list;
 	volatile unsigned int count;
-	char pad[UK_ARCH_CACHE_LINE_SIZE - sizeof(struct __spinlock) -
-		 sizeof(struct uk_list_head) - sizeof(unsigned int)];
 } __align(UK_ARCH_CACHE_LINE_SIZE);
 
 /* Consumer-private drain guard + producer-private deferred-wake mask:
