@@ -32,7 +32,8 @@ drain from the eventfd handler. [Ticket 5c8d6c3f46]
   `min_nr == 0` is a non-blocking drain.
 - Context ids start at 1; `CONFIG_LIBPOSIX_AIO_MAX_CONTEXTS` bounds the
   number of live contexts and `CONFIG_LIBPOSIX_AIO_MAX_EVENTS` the
-  largest accepted per-context event count.
+  largest accepted per-context event count. As on Linux, `io_setup()`
+  requires `*ctxp` to be initialized to 0 (`-EINVAL` otherwise).
 - Contexts are reference-counted: a concurrent `io_destroy()` while
   another thread waits in `io_getevents()`/`io_submit()` on the same
   context unwinds that waiter (`!ctx->live`) without freeing the memory
@@ -40,11 +41,14 @@ drain from the eventfd handler. [Ticket 5c8d6c3f46]
 
 ## Documented deviations from Linux
 
-- `IOCB_CMD_POLL` reports the current readiness level immediately
-  instead of completing asynchronously on a state change. It is
-  accepted rather than rejected so epoll-style polling callers can
-  start up; the returned mask may additionally set `POLLRDNORM` /
-  `POLLRDBAND` / `POLLWRNORM` / `POLLWRBAND`, as on Linux.
+- `IOCB_CMD_POLL` reports the current readiness level of the events
+  requested through the `aio_buf` poll(2) mask immediately instead of
+  completing asynchronously on a state change. It is accepted rather
+  than rejected so epoll-style polling callers can start up; bits
+  outside `POLLIN`/`POLLPRI`/`POLLOUT`/`POLLERR`/`POLLHUP` fail with
+  `-EINVAL` inside the event. The returned mask may additionally set
+  `POLLRDNORM` / `POLLRDBAND` / `POLLWRNORM` / `POLLWRBAND`, as on
+  Linux.
 - `io_cancel()` always returns `-EINVAL`: with synchronous submits no
   iocb is ever in flight, which is the Linux response for an unknown
   iocb.
