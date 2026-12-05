@@ -50,6 +50,17 @@ int uk_alloc_register(struct uk_alloc *a);
 int uk_alloc_set_default(struct uk_alloc *a);
 
 /**
+ * Remove a previously registered allocator from the registry. Short-lived
+ * allocators, such as ukallocpool-backed per-queue pools, must unregister
+ * their `struct uk_alloc` interface before the memory that contains it
+ * goes away. The default allocator (registry head) cannot be unregistered.
+ *
+ * return 0 on success, -EINVAL on a NULL argument, -EBUSY if `a` is the
+ * default allocator, -ENOENT if `a` is not registered
+ */
+int uk_alloc_unregister(struct uk_alloc *a);
+
+/**
  * Compatibility functions that can be used by allocator implementations to
  * fill out callback functions in `struct uk_alloc` when just a subset of the
  * API functionality is actually implemented.
