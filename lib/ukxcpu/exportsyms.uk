@@ -3,6 +3,7 @@ uk_xcpu_send
 uk_xcpu_self
 uk_xcpu_work_pending
 uk_xcpu_drain_self
+uk_xcpu_wake_retry
 uk_xcpu_halt_pre
 uk_xcpu_halt_post
 uk_xcpu_target_halting

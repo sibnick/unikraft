@@ -41,6 +41,12 @@
  *     overflow fallback - but the transport implies NO completion:
  *     completion protocols (e.g. the TLB-shootdown generation/epoch
  *     ack) stay with their consumers and layer their own ack on top.
+ *     A notification the platform refuses (-EBUSY from the LAPIC
+ *     layer after the publish) never loses a message: the pending
+ *     bit is durable, the producer CPU retries the wake from its next
+ *     scheduler entry or pre-halt pass (`notify_failed` /
+ *     `notify_recovered` stats), and a halted target is additionally
+ *     bounded by its own idle-poll wake. [Ticket 684061b6f5]
  *   - When a pair's ring is full, the message falls back to a
  *     per-target overflow list behind a per-target interrupts-off
  *     spinlock, counted in the stats. While a pair has overflowed
@@ -81,12 +87,14 @@ struct uk_xcpu_msg {
 
 /* Monotonic transport counters (relaxed updates; informational). */
 struct uk_xcpu_stats {
-	__u64 sent;	  /* messages published into pair rings */
-	__u64 overflowed; /* messages routed to overflow lists */
-	__u64 drained;	  /* callbacks executed */
-	__u64 ipi_sent;	  /* coalesced IPIs raised by this image */
-	__u64 ipi_rx;	  /* coalesced IPIs taken by this image */
-	__u64 halts;	  /* halts entered (armed pre-halt passes) */
+	__u64 sent;		/* messages published into pair rings */
+	__u64 overflowed;	/* messages routed to overflow lists */
+	__u64 drained;		/* callbacks executed */
+	__u64 ipi_sent;		/* coalesced IPIs raised by this image */
+	__u64 ipi_rx;		/* coalesced IPIs taken by this image */
+	__u64 halts;		/* halts entered (armed pre-halt passes) */
+	__u64 notify_failed;	/* raises the PAL refused after a publish */
+	__u64 notify_recovered; /* deferred retries that got through */
 };
 
 /*
@@ -132,6 +140,15 @@ int uk_xcpu_work_pending(void);
  * pass picks the work up. No-op before a successful `uk_xcpu_init()`.
  */
 void uk_xcpu_drain_self(void);
+
+/* Retry coalesced IPIs this CPU owed but the PAL refused after a
+ * publish (`notify_failed`). Cheap fast path when nothing is owed.
+ * Called at every scheduler entry and from `uk_xcpu_halt_pre()`; the
+ * pending-bit durability plus the target's bounded halt make delivery
+ * independent of this retry, but the retry removes the target's
+ * dependence on its own wake cadence. [Ticket 684061b6f5]
+ */
+void uk_xcpu_wake_retry(void);
 
 /*
  * Pre-halt drain + Dekker pairing with `uk_xcpu_send()`. Call with

@@ -390,6 +390,11 @@ static void schedcoop_schedule(struct uk_sched *s)
 #if CONFIG_LIBUKXCPU
 	if (unlikely(uk_xcpu_work_pending()))
 		uk_xcpu_drain_self();
+	/* Deferred-wake retry (lib/ukxcpu): cheap when nothing is owed;
+	 * picks up coalesced IPIs a previous publish could not raise.
+	 * [Ticket 684061b6f5]
+	 */
+	uk_xcpu_wake_retry();
 #endif /* CONFIG_LIBUKXCPU */
 
 	now = ukplat_monotonic_clock();
@@ -707,12 +712,12 @@ static void schedcoop_schedule(struct uk_sched *s)
 		 */
 		if (!next->started)
 			uk_lcpu_restore_irqf(flags);
-		/* [Ticket 8921c68fee] The next thread may run in an
-		 * address space whose mappings other CPUs changed while
-		 * this CPU was halted (skipped by IPI shootdown) or
-		 * IRQ-masked: drop stale TLB entries before handing the
-		 * CPU to user code.
-		 */
+			/* [Ticket 8921c68fee] The next thread may run in an
+			 * address space whose mappings other CPUs changed while
+			 * this CPU was halted (skipped by IPI shootdown) or
+			 * IRQ-masked: drop stale TLB entries before handing the
+			 * CPU to user code.
+			 */
 #if CONFIG_LIBUKPAGING
 		uk_paging_tlb_self_fence();
 #endif /* CONFIG_LIBUKPAGING */
@@ -1173,4 +1178,3 @@ err_free_c:
 err_out:
 	return NULL;
 }
-
