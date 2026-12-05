@@ -16,6 +16,7 @@
 #include <errno.h>
 
 #include <uk/alloc.h>
+#include <uk/alloc_impl.h>
 #include <uk/allocpool.h>
 #include <uk/essentials.h>
 #include <uk/plat/time.h>
@@ -138,7 +139,11 @@ UK_TESTCASE(ukallocpool, test_arena_2mb)
 	struct uk_alloc *da = uk_alloc_get_default();
 	struct uk_alloc *a;
 	struct uk_allocpool *p;
+	__ssz avail_before, total_before;
 	void *mem;
+
+	avail_before = uk_alloc_availmem(da);
+	total_before = uk_alloc_availmem_total();
 
 	p = uk_allocpool_alloc_aligned(da, 256, 2048, TEST_OBJ_ALIGN,
 				       UK_ALLOCPOOL_ARENA_ALIGN_2MB);
@@ -167,10 +172,53 @@ UK_TESTCASE(ukallocpool, test_arena_2mb)
 	uk_free(a, mem);
 	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
 			       (long)uk_allocpool_maxcount(p));
-	/* Note: parented pools cannot be released yet (uk_allocpool_free()
-	 * is not implemented upstream), so the arena intentionally leaks
-	 * in this test.
+	/* Releasing a parented pool unregisters its uk_alloc interface
+	 * and returns the whole 2 MiB arena to the parent. Regression
+	 * case for the uk_allocpool_free() UK_CRASH. [Ticket 30f5e4b2de]
 	 */
+	uk_allocpool_free(p);
+	UK_TEST_EXPECT_SNUM_GE((long)uk_alloc_availmem(da), (long)avail_before);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_alloc_availmem_total(),
+			       (long)total_before);
+}
+
+UK_TESTCASE(ukallocpool, test_free_parented)
+{
+	struct uk_alloc *da = uk_alloc_get_default();
+	struct uk_alloc *a;
+	struct uk_allocpool *p;
+	__ssz avail_before, total_before;
+	void *obj, *obj2;
+
+	avail_before = uk_alloc_availmem(da);
+	total_before = uk_alloc_availmem_total();
+
+	p = uk_allocpool_alloc(da, 64, TEST_OBJ_LEN, TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+	a = uk_allocpool2ukalloc(p);
+
+	/* The pool's interface is registered while it lives */
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_alloc_unregister(a), 0);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_alloc_unregister(a), -ENOENT);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_alloc_register(a), 0);
+
+	obj = uk_malloc(a, TEST_OBJ_LEN);
+	UK_TEST_EXPECT_NOT_NULL(obj);
+	obj2 = uk_malloc(a, TEST_OBJ_LEN);
+	UK_TEST_EXPECT_NOT_NULL(obj2);
+	uk_free(a, obj);
+	uk_free(a, obj2);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)uk_allocpool_maxcount(p));
+
+	/* Releasing the pool unregisters the interface and returns the
+	 * arena to the parent allocator. Regression case for the
+	 * uk_allocpool_free() UK_CRASH. [Ticket 30f5e4b2de]
+	 */
+	uk_allocpool_free(p);
+	UK_TEST_EXPECT_SNUM_GE((long)uk_alloc_availmem(da), (long)avail_before);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_alloc_availmem_total(),
+			       (long)total_before);
 }
 
 #if CONFIG_HAVE_SMP
@@ -232,8 +280,8 @@ static char churn_arena[CHURN_OBJS * CHURN_OBJ_LEN + 4096] __align(4096);
 UK_TESTCASE(ukallocpool, test_churn_bench)
 {
 	struct uk_allocpool *p;
-	struct uk_alloc *da;
-	__nsec pool_ns, def_ns;
+	struct uk_alloc *da, *buddy = NULL, *iter;
+	__nsec pool_ns, def_ns, buddy_ns = 0;
 	unsigned long i;
 	void *obj;
 
@@ -249,6 +297,16 @@ UK_TESTCASE(ukallocpool, test_churn_bench)
 	obj = uk_malloc(da, CHURN_OBJ_LEN);
 	UK_TEST_EXPECT_NOT_NULL(obj);
 	uk_free(da, obj);
+
+	/* Find the page-backed buddy allocator family for continuity
+	 * with the pre-mimalloc baseline of this benchmark: the default
+	 * allocator switched to mimalloc on this base. [Ticket 30f5e4b2de]
+	 */
+	uk_alloc_foreach(iter)
+		if (iter->palloc != NULL) {
+			buddy = iter;
+			break;
+		}
 
 	obj = uk_allocpool_take(p);
 	UK_TEST_EXPECT_NOT_NULL(obj);
@@ -270,14 +328,32 @@ UK_TESTCASE(ukallocpool, test_churn_bench)
 	def_ns = ukplat_monotonic_clock() - def_ns;
 	uk_free(da, obj);
 
-	uk_pr_info("ukallocpool churn: 100000 alloc+free pairs: pool %"__PRInsec" ns, default allocator %"__PRInsec" ns\n",
-		   pool_ns, def_ns);
+	if (buddy) {
+		obj = uk_malloc_ifpages(buddy, CHURN_OBJ_LEN);
+		UK_TEST_EXPECT_NOT_NULL(obj);
+		buddy_ns = ukplat_monotonic_clock();
+		for (i = 0; i < 100000; i++) {
+			uk_free_ifpages(buddy, obj);
+			obj = uk_malloc_ifpages(buddy, CHURN_OBJ_LEN);
+			UK_ASSERT(obj);
+		}
+		buddy_ns = ukplat_monotonic_clock() - buddy_ns;
+		uk_free_ifpages(buddy, obj);
+	}
+
+	uk_pr_info("ukallocpool churn: 100000 alloc+free pairs: pool %"__PRInsec
+		   " ns, default allocator %"__PRInsec
+		   " ns, buddy family %"__PRInsec
+		   " ns\n",
+		   pool_ns, def_ns, buddy_ns);
 
 	/* The per-queue pool fast path must be cheaper than the shared
 	 * default allocator. The gap is large enough to be robust on
 	 * QEMU.
 	 */
 	UK_TEST_EXPECT_SNUM_LT((long)pool_ns, (long)def_ns);
+	if (buddy)
+		UK_TEST_EXPECT_SNUM_LT((long)pool_ns, (long)buddy_ns);
 }
 
 uk_testsuite_register(ukallocpool, NULL);

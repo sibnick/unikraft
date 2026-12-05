@@ -135,6 +135,10 @@ struct uk_allocpool *uk_allocpool_alloc_aligned(struct uk_alloc *parent,
  * Note: Please make sure that all taken objects
  * are returned to the pool before free'ing the
  * pool.
+ * On SMP the pool must be released on its owner
+ * CPU (same single-owner discipline as take()):
+ * outstanding foreign-CPU returns are drained
+ * into the owner's free list first.
  *
  * @param p
  *  Pointer to memory pool that will be free'd.
