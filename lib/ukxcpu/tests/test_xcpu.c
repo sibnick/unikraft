@@ -45,11 +45,11 @@
 #include <uk/thread.h>
 #include <uk/xcpu.h>
 
-#define XC_NCPUS	CONFIG_UKPLAT_CPU_MAXCOUNT
-#define XC_MSGBUF	8192
-#define XC_STACK	(16 * 4096)
-#define A2A_MSGS	128
-#define XTEST_TMO	30000000000LL	 /* 30 s per barrier */
+#define XC_NCPUS CONFIG_UKPLAT_CPU_MAXCOUNT
+#define XC_MSGBUF 8192
+#define XC_STACK (16 * 4096)
+#define A2A_MSGS 128
+#define XTEST_TMO 30000000000LL /* 30 s per barrier */
 
 struct xmsg {
 	struct uk_xcpu_msg x;
@@ -90,12 +90,11 @@ static void xcb(struct uk_xcpu_msg *xm)
 	else if (unlikely(m->seq != rx_next[me][m->src])) {
 		uk_fetch_add_relax(&rx_bad_seq, 1);
 		if (uk_fetch_add_relax(&rx_bad_shown, 1) < 8)
-			uk_pr_err("ukxcpu xcb: cpu%u pair%u got=%u exp=%u\n",
-				  me, m->src, m->seq,
-				  (unsigned int)
-				  uk_load_n(&rx_next[me][m->src]));
-	}
-	else
+			uk_pr_err(
+			    "ukxcpu xcb: cpu%u pair%u got=%u exp=%u\n", me,
+			    m->src, m->seq,
+			    (unsigned int)uk_load_n(&rx_next[me][m->src]));
+	} else
 		uk_store_n(&rx_next[me][m->src], m->seq + 1);
 	uk_fetch_add(&rx_total[me], 1);
 }
@@ -104,12 +103,10 @@ static void xreset(void)
 {
 	unsigned int i, j;
 
-	for (i = 0; i < XC_NCPUS; i++)
-	{
+	for (i = 0; i < XC_NCPUS; i++) {
 		uk_store_n(&rx_total[i], 0);
 		for (j = 0; j < XC_NCPUS; j++)
 			uk_store_n(&rx_next[i][j], 0);
-		
 	}
 	uk_store_n(&rx_bad_dst, 0);
 	uk_store_n(&rx_bad_src, 0);
@@ -123,21 +120,19 @@ static void xc_setup(void)
 {
 	unsigned int c;
 
-	 /* The suite runs on the boot main thread; schedcoop work
-		 * stealing would happily move it (and with it uk_xcpu_self()),
-		 * so pin it to its boot CPU: the producer slot of everything
-		 * this thread sends is then stable forever.
-		 */
-	if (xc_bootcpu == ~0u)
-	{
+	/* The suite runs on the boot main thread; schedcoop work
+	 * stealing would happily move it (and with it uk_xcpu_self()),
+	 * so pin it to its boot CPU: the producer slot of everything
+	 * this thread sends is then stable forever.
+	 */
+	if (xc_bootcpu == ~0u) {
 		struct uk_cpumask m;
 
 		xc_bootcpu = uk_xcpu_self();
 		uk_cpumask_zero(&m);
 		uk_cpumask_set_cpu(xc_bootcpu, &m);
-		UK_ASSERT(uk_sched_thread_setaffinity(uk_thread_current(),
-						 & m) == 0);
-		
+		UK_ASSERT(
+		    uk_sched_thread_setaffinity(uk_thread_current(), &m) == 0);
 	}
 	xc_self = uk_xcpu_self();
 	uk_cpumask_online(&xc_onmask);
@@ -145,12 +140,12 @@ static void xc_setup(void)
 	for (c = 0; c < XC_NCPUS; c++)
 		if (uk_cpumask_test_cpu(c, &xc_onmask))
 			xc_ncpu++;
-	 /* Settle anything still in flight from a previous case before
-		 * resetting the receiver counters: leftover callbacks run
-		 * cleanly now instead of failing sequence checks later.
-		 */
+	/* Settle anything still in flight from a previous case before
+	 * resetting the receiver counters: leftover callbacks run
+	 * cleanly now instead of failing sequence checks later.
+	 */
 	if (xc_ncpu > 1 && uk_xcpu_work_pending())
-		(void) xdrain_all();
+		(void)xdrain_all();
 	xreset();
 }
 
@@ -168,13 +163,11 @@ static struct uk_sched *sched_of(unsigned int cpu)
 	struct uk_sched *s;
 	int i;
 
-	for (i = 0; i < 100; i++)
-	{
+	for (i = 0; i < 100; i++) {
 		s = uk_sched_get_for_cpu((int)cpu);
 		if (s)
 			return s;
 		uk_sched_thread_sleep(1000000LL);
-		
 	}
 	return NULL;
 }
@@ -183,19 +176,19 @@ static int xwait_u64(volatile __u64 *ctr, __u64 want, __nsec tmo)
 {
 	__nsec t0 = ukplat_monotonic_clock();
 
-	while (uk_load_n(ctr) != want)
-	{
+	while (uk_load_n(ctr) != want) {
 		__nsec now = ukplat_monotonic_clock();
 
 		if (now - t0 > tmo) {
-			uk_pr_err("ukxcpu test: timeout start=%llu now=%llu delta=%llu limit=%llu\n",
-				  (unsigned long long)t0, (unsigned long long)now,
+			uk_pr_err("ukxcpu test: timeout start=%llu now=%llu "
+				  "delta=%llu limit=%llu\n",
+				  (unsigned long long)t0,
+				  (unsigned long long)now,
 				  (unsigned long long)(now - t0),
 				  (unsigned long long)tmo);
 			return -ETIMEDOUT;
 		}
 		uk_sched_thread_sleep(1000000LL);
-		
 	}
 	return 0;
 }
@@ -224,10 +217,9 @@ struct wctx {
 static volatile __u64 w_pinned;
 
 static struct uk_thread *spawn_pinned(struct uk_sched *s,
-				 __noreturn void (*fn)(void *),
-				 void *argp, const char *name,
-				 unsigned int cpu,
-				 struct wctx *slot)
+				      __noreturn void (*fn)(void *), void *argp,
+				      const char *name, unsigned int cpu,
+				      struct wctx *slot)
 {
 	struct uk_cpumask m;
 	int rc;
@@ -243,8 +235,8 @@ static struct uk_thread *spawn_pinned(struct uk_sched *s,
 				XC_STACK, NULL, 0, uk_alloc_get_default(),
 				false, NULL, name, NULL, NULL);
 	if (rc) {
-		uk_pr_err("ukxcpu test: thread init %s cpu%u rc=%d\n",
-			  name, cpu, rc);
+		uk_pr_err("ukxcpu test: thread init %s cpu%u rc=%d\n", name,
+			  cpu, rc);
 		return NULL;
 	}
 	/* Affinity before the queue: uk_sched_thread_add() sets `sched`
@@ -259,13 +251,12 @@ static struct uk_thread *spawn_pinned(struct uk_sched *s,
 	slot->cpu = cpu;
 	rc = uk_sched_thread_add(s, &slot->t);
 	if (rc) {
-		uk_pr_err("ukxcpu test: thread add %s cpu%u rc=%d\n",
-			  name, cpu, rc);
+		uk_pr_err("ukxcpu test: thread add %s cpu%u rc=%d\n", name, cpu,
+			  rc);
 		return NULL;
 	}
 	return &slot->t;
 }
-
 
 /* ---- drain barrier --------------------------------------------- */
 
@@ -296,8 +287,7 @@ static __noreturn void drain_worker(void *argp __maybe_unused)
 		 */
 		while (uk_load_n(&dgen) == seen)
 			uk_sched_thread_sleep(
-				uk_load_n(&drain_park) ? 50000000LL
-							 : 1000000LL);
+			    uk_load_n(&drain_park) ? 50000000LL : 1000000LL);
 		seen = uk_load_n(&dgen);
 		uk_xcpu_drain_self();
 		uk_fetch_add(&dack, 1);
@@ -322,8 +312,7 @@ static int xdrain_all(void)
 			if (!s)
 				return -ENODEV;
 			if (!spawn_pinned(s, drain_worker, &drain_ctx[cpu],
-					  "xc_drn", cpu,
-					  &drain_ctx[cpu]))
+					  "xc_drn", cpu, &drain_ctx[cpu]))
 				return -ENOMEM;
 			drain_n++;
 		}
@@ -339,7 +328,8 @@ static int xdrain_all(void)
 	want = gen * drain_n;
 	rc = xwait_u64(&dack, want, XTEST_TMO);
 	if (rc)
-		uk_pr_err("ukxcpu test: drain rc=%d gen=%llu ack=%llu want=%llu n=%u\n",
+		uk_pr_err("ukxcpu test: drain rc=%d gen=%llu ack=%llu "
+			  "want=%llu n=%u\n",
 			  rc, (unsigned long long)gen,
 			  (unsigned long long)uk_load_n(&dack),
 			  (unsigned long long)want, drain_n);
@@ -368,17 +358,18 @@ static int stop_workers(unsigned int nexit)
 	int rc;
 
 	uk_store_n(&w_stop, 1);
-	 /* Kick any a2a worker parked in its inter-round wait. */
+	/* Kick any a2a worker parked in its inter-round wait. */
 	uk_fetch_add(&a2a_round, 1);
 	rc = xwait_u64(&w_exited, (__u64)nexit, XTEST_TMO);
 	if (rc) {
-		uk_pr_err("ukxcpu test: worker stop rc=%d exited=%llu want=%u\n",
-			  rc, (unsigned long long)uk_load_n(&w_exited), nexit);
+		uk_pr_err(
+		    "ukxcpu test: worker stop rc=%d exited=%llu want=%u\n", rc,
+		    (unsigned long long)uk_load_n(&w_exited), nexit);
 		return rc;
 	}
-	 /* Take in whatever the workers published last: after this
-		 * join the receiver counters are final.
-		 */
+	/* Take in whatever the workers published last: after this
+	 * join the receiver counters are final.
+	 */
 	return xdrain_all();
 }
 
@@ -427,18 +418,16 @@ static __noreturn void busy_worker(void *argp)
 	struct wctx *c __maybe_unused = argp;
 
 	uk_fetch_add(&w_pinned, 1);
-	while (!uk_load_n(&bp_stop))
-	{
+	while (!uk_load_n(&bp_stop)) {
 		__nsec tend = ukplat_monotonic_clock() + 100000LL;
 
 		while (ukplat_monotonic_clock() < tend)
 			uk_arch_spinwait();
 		uk_fetch_add_relax(&bp_cycles, 1);
-		 /* Each park is a schedule() entry (drain point) and
-				 * each wake runs through the idle path as well.
-				 */
+		/* Each park is a schedule() entry (drain point) and
+		 * each wake runs through the idle path as well.
+		 */
 		uk_sched_thread_sleep(50000LL);
-		
 	}
 	uk_fetch_add_relax(&bp_exited, 1);
 	uk_thread_exit();
@@ -457,14 +446,11 @@ static void a2a_round_send(struct wctx *c, unsigned int round)
 	unsigned int dst;
 	unsigned int i;
 
-	for (dst = 0; dst < XC_NCPUS; dst++)
-	{
+	for (dst = 0; dst < XC_NCPUS; dst++) {
 		if (dst == c->cpu || !uk_cpumask_test_cpu(dst, &xc_onmask))
 			continue;
-		for (i = 0; i < A2A_MSGS; i++)
-		{
-			struct xmsg *m =
-				 & msgpool[c->poolbase + produced + i];
+		for (i = 0; i < A2A_MSGS; i++) {
+			struct xmsg *m = &msgpool[c->poolbase + produced + i];
 
 			m->x.fn = xcb;
 			m->x.arg = NULL;
@@ -480,10 +466,8 @@ static void a2a_round_send(struct wctx *c, unsigned int round)
 			m->seq = (round - 1) * A2A_MSGS + i;
 			m->t0 = 0;
 			UK_ASSERT(uk_xcpu_send(dst, &m->x) == 0);
-			
 		}
 		produced += A2A_MSGS;
-		
 	}
 }
 
@@ -493,17 +477,14 @@ static __noreturn void a2a_worker(void *argp)
 	unsigned int seen = 0;
 
 	uk_fetch_add(&w_pinned, 1);
-	while (!uk_load_n(&w_stop))
-	{
-		while (uk_load_n(&a2a_round) == seen &&
-		 !uk_load_n(&w_stop))
+	while (!uk_load_n(&w_stop)) {
+		while (uk_load_n(&a2a_round) == seen && !uk_load_n(&w_stop))
 			uk_sched_thread_sleep(100000LL);
 		if (uk_load_n(&w_stop))
 			break;
 		seen = uk_load_n(&a2a_round);
 		a2a_round_send(c, seen);
 		uk_fetch_add(&a2a_exit, 1);
-		
 	}
 	uk_fetch_add(&w_exited, 1);
 	uk_thread_exit();
@@ -513,9 +494,8 @@ static int a2a_spawn(unsigned int *n)
 {
 	unsigned int cpu;
 
-	 *n = 0;
-	for (cpu = 0; cpu < XC_NCPUS; cpu++)
-	{
+	*n = 0;
+	for (cpu = 0; cpu < XC_NCPUS; cpu++) {
 		struct uk_sched *s;
 		struct uk_thread *t;
 
@@ -523,14 +503,13 @@ static int a2a_spawn(unsigned int *n)
 			continue;
 		s = sched_of(cpu);
 		if (!s)
-			return - ENODEV;
+			return -ENODEV;
 		a2a_ctx[cpu].poolbase = cpu * (XC_NCPUS - 1) * A2A_MSGS;
-		t = spawn_pinned(s, a2a_worker, &a2a_ctx[cpu],
-			 "xc_a2a", cpu, &a2a_ctx[cpu]);
+		t = spawn_pinned(s, a2a_worker, &a2a_ctx[cpu], "xc_a2a", cpu,
+				 &a2a_ctx[cpu]);
 		if (!t)
-			return - ENOMEM;
+			return -ENOMEM;
 		(*n)++;
-		
 	}
 	return 0;
 }
@@ -549,10 +528,10 @@ static int a2a_wait_delivery(__u64 cum_per_dst)
 		if (!uk_cpumask_test_cpu(cpu, &xc_onmask))
 			continue;
 		if (xwait_u64(&rx_total[cpu], cum_per_dst, XTEST_TMO)) {
-			uk_pr_err("ukxcpu a2a: deliv stuck cpu%u have=%llu want=%llu\n",
+			uk_pr_err("ukxcpu a2a: deliv stuck cpu%u have=%llu "
+				  "want=%llu\n",
 				  cpu,
-				  (unsigned long long)
-				  uk_load_n(&rx_total[cpu]),
+				  (unsigned long long)uk_load_n(&rx_total[cpu]),
 				  (unsigned long long)cum_per_dst);
 			for (src = 0; src < XC_NCPUS; src++) {
 				if (src == cpu)
@@ -576,22 +555,17 @@ static int a2a_order_ok(unsigned int per_pair)
 	unsigned int dst, src;
 
 	if (uk_load_n(&rx_bad_dst) || uk_load_n(&rx_bad_src) ||
-	 uk_load_n(&rx_bad_seq))
-		return - 1;
-	for (dst = 0; dst < XC_NCPUS; dst++)
-	{
+	    uk_load_n(&rx_bad_seq))
+		return -1;
+	for (dst = 0; dst < XC_NCPUS; dst++) {
 		if (!uk_cpumask_test_cpu(dst, &xc_onmask))
 			continue;
-		for (src = 0; src < XC_NCPUS; src++)
-		{
-			if (src == dst ||
-			 !uk_cpumask_test_cpu(src, &xc_onmask))
+		for (src = 0; src < XC_NCPUS; src++) {
+			if (src == dst || !uk_cpumask_test_cpu(src, &xc_onmask))
 				continue;
 			if (uk_load_n(&rx_next[dst][src]) != per_pair)
-				return - 2;
-			
+				return -2;
 		}
-		
 	}
 	return 0;
 }
@@ -602,17 +576,15 @@ static int a2a_order_ok(unsigned int per_pair)
  * `pace_ns` spaces the sends apart when non-zero.
  */
 static void xsend_seq(unsigned int dst, unsigned int poolbase,
-		 unsigned int base, unsigned int n, int pace_ns)
+		      unsigned int base, unsigned int n, int pace_ns)
 {
 	unsigned int i;
 	__nsec t_next = 0;
 
-	for (i = 0; i < n; i++)
-	{
+	for (i = 0; i < n; i++) {
 		struct xmsg *m = &msgpool[poolbase + i];
 
-		if (pace_ns > 0)
-		{
+		if (pace_ns > 0) {
 			__nsec now;
 
 			if (!t_next)
@@ -620,7 +592,6 @@ static void xsend_seq(unsigned int dst, unsigned int poolbase,
 			t_next += pace_ns;
 			while ((now = ukplat_monotonic_clock()) < t_next)
 				uk_arch_spinwait();
-			
 		}
 		m->x.fn = xcb;
 		m->x.arg = NULL;
@@ -629,7 +600,6 @@ static void xsend_seq(unsigned int dst, unsigned int poolbase,
 		m->seq = base + i;
 		m->t0 = ukplat_monotonic_clock();
 		UK_ASSERT(uk_xcpu_send(dst, &m->x) == 0);
-		
 	}
 }
 
@@ -637,16 +607,14 @@ static void xsend_seq(unsigned int dst, unsigned int poolbase,
  * handshake counters, then wait for the worker to confirm it runs on
  * `dst` before the case floods it.
  */
-static int spawn_wait_one(struct uk_sched *s,
-			 __noreturn void (*fn)(void *),
-			 const char *name, unsigned int dst,
-			 struct wctx *slot)
+static int spawn_wait_one(struct uk_sched *s, __noreturn void (*fn)(void *),
+			  const char *name, unsigned int dst, struct wctx *slot)
 {
 	uk_store_n(&w_stop, 0);
 	uk_store_n(&w_exited, 0);
 	uk_store_n(&w_pinned, 0);
 	if (!spawn_pinned(s, fn, slot, name, dst, slot))
-		return - ENOMEM;
+		return -ENOMEM;
 	return xwait_u64(&w_pinned, 1, XTEST_TMO);
 }
 
@@ -750,14 +718,13 @@ static int ipi_target_handler(void *arg __maybe_unused)
 
 void uk_xcpu_test_producer_hook(void)
 {
-	if (uk_xcpu_self() != xc_self ||
-	    uk_load_n(&irq_test_armed) != 1)
+	if (uk_xcpu_self() != xc_self || uk_load_n(&irq_test_armed) != 1)
 		return;
 	uk_store_n(&irq_test_armed, 2);
 	uk_store_n(&irq_test_masked, uk_lcpu_irqs_disabled());
 	uk_store_n(&irq_test_ipirc,
-		   uk_pal_except_send_ipi(uk_pcpuvar_current_get(
-					  uk_pcpuvar_cpu_id), XTEST_IRQ));
+		   uk_pal_except_send_ipi(
+		       uk_pcpuvar_current_get(uk_pcpuvar_cpu_id), XTEST_IRQ));
 }
 
 static int irq_reentry_handler(void *arg __maybe_unused)
@@ -769,9 +736,7 @@ static int irq_reentry_handler(void *arg __maybe_unused)
 	return 1;
 }
 #else
-void uk_xcpu_test_producer_hook(void)
-{
-}
+void uk_xcpu_test_producer_hook(void) {}
 #endif
 
 /* ------------------------------ cases ---------------------------- */
@@ -798,10 +763,9 @@ UK_TESTCASE(ukxcpu, test_clock_monotonic_smp)
 		UK_TEST_EXPECT_NOT_NULL(s);
 		if (!s)
 			return;
-		UK_TEST_EXPECT_NOT_NULL(spawn_pinned(s, clock_worker,
-						     &clock_ctx[cpu],
-						     "xc_clock", cpu,
-						     &clock_ctx[cpu]));
+		UK_TEST_EXPECT_NOT_NULL(
+		    spawn_pinned(s, clock_worker, &clock_ctx[cpu], "xc_clock",
+				 cpu, &clock_ctx[cpu]));
 		count++;
 	}
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, count, XTEST_TMO), 0);
@@ -820,8 +784,8 @@ UK_TESTCASE(ukxcpu, test_clock_monotonic_smp)
 	}
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&clock_done, count, XTEST_TMO), 0);
 	uk_pr_err("ukxcpu test: clock backwards=%llu readers=%u reads=%u\n",
-		  (unsigned long long)uk_load_n(&clock_backwards),
-		  count + 1, CLOCK_READS);
+		  (unsigned long long)uk_load_n(&clock_backwards), count + 1,
+		  CLOCK_READS);
 	UK_TEST_EXPECT(uk_load_n(&clock_backwards) == 0);
 }
 
@@ -842,7 +806,7 @@ UK_TESTCASE(ukxcpu, test_args_and_init)
 
 	uk_xcpu_get_stats(&st);
 	UK_TEST_EXPECT(uk_xcpu_work_pending() == 0 ||
-		 uk_xcpu_work_pending() == 1);
+		       uk_xcpu_work_pending() == 1);
 	UK_TEST_EXPECT(uk_xcpu_target_halting(xc_self) == 0);
 	UK_TEST_EXPECT(uk_xcpu_target_halting(XC_NCPUS + 1) == 0);
 }
@@ -870,8 +834,8 @@ UK_TESTCASE(ukxcpu, test_pending_hint_at_drain_limit)
 	uk_store_n(&hint_rc, -1);
 	uk_store_n(&hint_done, 0);
 	uk_store_n(&w_pinned, 0);
-	UK_TEST_EXPECT_NOT_NULL(spawn_pinned(s, hint_worker, &hint_ctx,
-					     "xc_hint", src, &hint_ctx));
+	UK_TEST_EXPECT_NOT_NULL(
+	    spawn_pinned(s, hint_worker, &hint_ctx, "xc_hint", src, &hint_ctx));
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, 1, XTEST_TMO), 0);
 	/* Prevent an interrupt from consuming the test hook before the
 	 * explicit drain whose bounded exit we are testing.
@@ -918,18 +882,17 @@ UK_TESTCASE(ukxcpu, test_ipi_exact_destination)
 	for (cpu = 0; cpu < XC_NCPUS; cpu++) {
 		if (!uk_cpumask_test_cpu(cpu, &xc_onmask))
 			continue;
-		rc = uk_pal_except_send_ipi(uk_pcpuvar_lval(cpu,
-							 uk_pcpuvar_cpu_id),
-					    XTEST_IRQ);
+		rc = uk_pal_except_send_ipi(
+		    uk_pcpuvar_lval(cpu, uk_pcpuvar_cpu_id), XTEST_IRQ);
 		UK_TEST_EXPECT_SNUM_EQ(rc, 0);
-		UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&ipi_target_hits[cpu], 1,
-						 XTEST_TMO), 0);
+		UK_TEST_EXPECT_SNUM_EQ(
+		    xwait_u64(&ipi_target_hits[cpu], 1, XTEST_TMO), 0);
 	}
 	for (cpu = 0; cpu < XC_NCPUS; cpu++)
 		UK_TEST_EXPECT(uk_load_n(&ipi_target_hits[cpu]) ==
 			       (uk_cpumask_test_cpu(cpu, &xc_onmask) ? 1 : 0));
-	UK_TEST_EXPECT_SNUM_EQ(uk_intctlr_irq_unregister(XTEST_IRQ,
-						       ipi_target_handler), 0);
+	UK_TEST_EXPECT_SNUM_EQ(
+	    uk_intctlr_irq_unregister(XTEST_IRQ, ipi_target_handler), 0);
 }
 
 UK_TESTCASE(ukxcpu, test_irq_reentrant_producer)
@@ -948,7 +911,8 @@ UK_TESTCASE(ukxcpu, test_irq_reentrant_producer)
 	if (!s)
 		return;
 	UK_TEST_EXPECT_SNUM_EQ(spawn_wait_one(s, yielder_worker, "xc_irq2",
-					     irq_test_dst, &irq_reentry_ctx), 0);
+					      irq_test_dst, &irq_reentry_ctx),
+			       0);
 	uk_store_n(&irq_test_armed, 0);
 	uk_store_n(&irq_test_masked, 0);
 	uk_store_n(&irq_test_ipirc, -1);
@@ -971,18 +935,19 @@ UK_TESTCASE(ukxcpu, test_irq_reentrant_producer)
 	rc = uk_xcpu_send(irq_test_dst, &msgpool[0].x);
 	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&irq_test_done, 1, XTEST_TMO), 0);
-	uk_pr_err("ukxcpu test: irq source=%u handler=%u dst=%u masked=%d ipirc=%d sendrc=%d\n",
+	uk_pr_err("ukxcpu test: irq source=%u handler=%u dst=%u masked=%d "
+		  "ipirc=%d sendrc=%d\n",
 		  xc_self, uk_load_n(&irq_test_handler_cpu), irq_test_dst,
 		  uk_load_n(&irq_test_masked), uk_load_n(&irq_test_ipirc),
 		  uk_load_n(&irq_test_sendrc));
 	UK_TEST_EXPECT(uk_load_n(&irq_test_masked) != 0);
 	UK_TEST_EXPECT_SNUM_EQ(uk_load_n(&irq_test_ipirc), 0);
 	UK_TEST_EXPECT_SNUM_EQ(uk_load_n(&irq_test_sendrc), 0);
-	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&rx_total[irq_test_dst], 2,
-					 XTEST_TMO), 0);
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&rx_total[irq_test_dst], 2, XTEST_TMO),
+			       0);
 	UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
-	UK_TEST_EXPECT_SNUM_EQ(uk_intctlr_irq_unregister(XTEST_IRQ,
-						       irq_reentry_handler), 0);
+	UK_TEST_EXPECT_SNUM_EQ(
+	    uk_intctlr_irq_unregister(XTEST_IRQ, irq_reentry_handler), 0);
 	UK_TEST_EXPECT_SNUM_EQ(stop_workers(1), 0);
 }
 #endif
@@ -1004,8 +969,8 @@ UK_TESTCASE(ukxcpu, test_send_irq_state)
 	UK_TEST_EXPECT_NOT_NULL(s);
 	if (!s)
 		return;
-	UK_TEST_EXPECT_SNUM_EQ(spawn_wait_one(s, yielder_worker, "xc_irq",
-					     dst, &irq_ctx), 0);
+	UK_TEST_EXPECT_SNUM_EQ(
+	    spawn_wait_one(s, yielder_worker, "xc_irq", dst, &irq_ctx), 0);
 	msgpool[0].x.fn = xcb;
 	msgpool[0].src = xc_self;
 	msgpool[0].dst = dst;
@@ -1035,25 +1000,23 @@ UK_TESTCASE(ukxcpu, test_spsc_fifo)
 	unsigned int dst;
 
 	xc_setup();
-	if (xc_skip_up())
-	{
+	if (xc_skip_up()) {
 		uk_pr_err("ukxcpu: UP image, cross-CPU cases skipped\n");
 		UK_TEST_EXPECT(1);
 		return;
-		
 	}
 	dst = (xc_self + 1) % XC_NCPUS;
 	s = sched_of(dst);
 	UK_TEST_EXPECT_NOT_NULL(s);
 	if (!s)
 		return;
-	UK_TEST_EXPECT_SNUM_EQ(spawn_wait_one(s, yielder_worker, "xc_yld",
-						 dst, &spsc_ctx), 0);
+	UK_TEST_EXPECT_SNUM_EQ(
+	    spawn_wait_one(s, yielder_worker, "xc_yld", dst, &spsc_ctx), 0);
 
-	 /* The consumer alternates scheduler entry and idle halt, so
-		 * both the drain-point route and the coalesced-IPI route are
-		 * exercised; either must deliver FIFO.
-		 */
+	/* The consumer alternates scheduler entry and idle halt, so
+	 * both the drain-point route and the coalesced-IPI route are
+	 * exercised; either must deliver FIFO.
+	 */
 	xsend_seq(dst, 0, 0, 200, 2000);
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&rx_total[dst], 200, XTEST_TMO), 0);
 	UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
@@ -1070,11 +1033,9 @@ UK_TESTCASE(ukxcpu, test_all_to_all)
 	__u64 cum;
 
 	xc_setup();
-	if (xc_skip_up())
-	{
+	if (xc_skip_up()) {
 		UK_TEST_EXPECT(1);
 		return;
-		
 	}
 	uk_store_n(&w_stop, 0);
 	uk_store_n(&w_exited, 0);
@@ -1083,8 +1044,8 @@ UK_TESTCASE(ukxcpu, test_all_to_all)
 	uk_store_n(&a2a_exit, 0);
 	UK_TEST_EXPECT_SNUM_EQ(a2a_spawn(&nw), 0);
 	UK_TEST_EXPECT_SNUM_EQ((long)nw, (long)xc_ncpu);
-	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, (__u64)xc_ncpu,
-					 XTEST_TMO), 0);
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, (__u64)xc_ncpu, XTEST_TMO),
+			       0);
 
 	uk_xcpu_get_stats(&st0);
 	uk_store_n(&a2a_round, 1);
@@ -1093,8 +1054,8 @@ UK_TESTCASE(ukxcpu, test_all_to_all)
 
 		if (rc)
 			uk_pr_err("ukxcpu a2a: senders stuck: exit=%llu/%u\n",
-				  (unsigned long long)
-				  uk_load_n(&a2a_exit), xc_ncpu);
+				  (unsigned long long)uk_load_n(&a2a_exit),
+				  xc_ncpu);
 		UK_TEST_EXPECT_SNUM_EQ(rc, 0);
 	}
 	cum = (__u64)(xc_ncpu - 1) * A2A_MSGS;
@@ -1106,7 +1067,8 @@ UK_TESTCASE(ukxcpu, test_all_to_all)
 	 * a halt, so the per-message IPI ratio must stay below 1 -
 	 * asserted here.
 	 */
-	uk_pr_err("ukxcpu a2a: %llu msgs ipi_sent +%llu ipi_rx +%llu ovf +%llu bad_seq +%llu\n",
+	uk_pr_err("ukxcpu a2a: %llu msgs ipi_sent +%llu ipi_rx +%llu ovf +%llu "
+		  "bad_seq +%llu\n",
 		  (unsigned long long)cum * xc_ncpu,
 		  (unsigned long long)(st1.ipi_sent - st0.ipi_sent),
 		  (unsigned long long)(st1.ipi_rx - st0.ipi_rx),
@@ -1114,40 +1076,33 @@ UK_TESTCASE(ukxcpu, test_all_to_all)
 		  (unsigned long long)uk_load_n(&rx_bad_seq));
 	UK_TEST_EXPECT(st1.ipi_sent - st0.ipi_sent < cum * xc_ncpu);
 
-	 /* Settle every CPU's inbound traffic, then check order. */
+	/* Settle every CPU's inbound traffic, then check order. */
 	UK_TEST_EXPECT_SNUM_EQ(xdrain_all(), 0);
-	
+
 	{
 		unsigned int dst, src, bad = 0;
 
 		UK_TEST_EXPECT(uk_load_n(&rx_bad_dst) == 0);
 		UK_TEST_EXPECT(uk_load_n(&rx_bad_src) == 0);
 		UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
-		for (dst = 0; dst < XC_NCPUS; dst++)
-		{
+		for (dst = 0; dst < XC_NCPUS; dst++) {
 			if (!uk_cpumask_test_cpu(dst, &xc_onmask))
 				continue;
-			for (src = 0; src < XC_NCPUS; src++)
-			{
+			for (src = 0; src < XC_NCPUS; src++) {
 				if (src == dst ||
-				 !uk_cpumask_test_cpu(src, &xc_onmask))
+				    !uk_cpumask_test_cpu(src, &xc_onmask))
 					continue;
-				if (uk_load_n(&rx_next[dst][src]) !=
-				 A2A_MSGS)
-				{
+				if (uk_load_n(&rx_next[dst][src]) != A2A_MSGS) {
 					bad++;
-					uk_pr_err("ukxcpu a2a: pair[%u][%u] next=%u want=%u\n",
+					uk_pr_err("ukxcpu a2a: pair[%u][%u] "
+						  "next=%u want=%u\n",
 						  src, dst,
 						  uk_load_n(&rx_next[dst][src]),
 						  (unsigned int)A2A_MSGS);
-					
 				}
-				
 			}
-			
 		}
 		UK_TEST_EXPECT_SNUM_EQ((long)bad, 0);
-		
 	}
 	for (cpu = 0; cpu < XC_NCPUS; cpu++)
 		if (uk_cpumask_test_cpu(cpu, &xc_onmask))
@@ -1158,17 +1113,15 @@ UK_TESTCASE(ukxcpu, test_all_to_all)
 
 UK_TESTCASE(ukxcpu, test_ring_full_overflow)
 {
-#define RF_BURST	(CONFIG_LIBUKXCPU_RING_SIZE + 16)
+#define RF_BURST (CONFIG_LIBUKXCPU_RING_SIZE + 16)
 	struct uk_xcpu_stats st0, st1;
 	struct uk_sched *s;
 	unsigned int dst;
 
 	xc_setup();
-	if (xc_skip_up())
-	{
+	if (xc_skip_up()) {
 		UK_TEST_EXPECT(1);
 		return;
-		
 	}
 	dst = (xc_self + 1) % XC_NCPUS;
 	s = sched_of(dst);
@@ -1177,40 +1130,328 @@ UK_TESTCASE(ukxcpu, test_ring_full_overflow)
 		return;
 	uk_store_n(&rf_go, 0);
 	uk_store_n(&rf_ready, 0);
-	UK_TEST_EXPECT_SNUM_EQ(spawn_wait_one(s, rfspec_worker, "xc_rfs",
-						 dst, &rf_ctx), 0);
-	 /* Wait for the worker to confirm its spin phase: from here on
-		 * the target provably has no drain point (no schedule(), no
-		 * halt: the halt intent is never armed while a thread runs),
-		 * so the pair ring must fill and the overflow must take the
-		 * rest, counted, with nothing delivered yet.
-		 */
+	UK_TEST_EXPECT_SNUM_EQ(
+	    spawn_wait_one(s, rfspec_worker, "xc_rfs", dst, &rf_ctx), 0);
+	/* Wait for the worker to confirm its spin phase: from here on
+	 * the target provably has no drain point (no schedule(), no
+	 * halt: the halt intent is never armed while a thread runs),
+	 * so the pair ring must fill and the overflow must take the
+	 * rest, counted, with nothing delivered yet.
+	 */
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&rf_ready, 1, XTEST_TMO), 0);
 
 	uk_xcpu_get_stats(&st0);
 	xsend_seq(dst, 0, 0, RF_BURST, 0);
 	uk_xcpu_get_stats(&st1);
 	UK_TEST_EXPECT_SNUM_EQ((long)(st1.sent - st0.sent),
-			(long) CONFIG_LIBUKXCPU_RING_SIZE);
+			       (long)CONFIG_LIBUKXCPU_RING_SIZE);
 	UK_TEST_EXPECT_SNUM_EQ((long)(st1.overflowed - st0.overflowed),
-			(long)(RF_BURST - CONFIG_LIBUKXCPU_RING_SIZE));
+			       (long)(RF_BURST - CONFIG_LIBUKXCPU_RING_SIZE));
 	UK_TEST_EXPECT_SNUM_EQ((long)uk_load_n(&rx_total[dst]), 0);
-	 /* The target is busy, not halted: zero IPIs. */
+	/* The target is busy, not halted: zero IPIs. */
 	UK_TEST_EXPECT_SNUM_EQ((long)(st1.ipi_sent - st0.ipi_sent), 0);
 
-	 /* Release: the worker's first yield enters schedule(), which
-		 * must take the whole burst out in per-pair FIFO order -
-		 * ring first, overflow list second.
-		 */
+	/* Release: the worker's first yield enters schedule(), which
+	 * must take the whole burst out in per-pair FIFO order -
+	 * ring first, overflow list second.
+	 */
 	uk_store_n(&rf_go, 1);
-	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&rx_total[dst], RF_BURST,
-					 XTEST_TMO), 0);
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&rx_total[dst], RF_BURST, XTEST_TMO),
+			       0);
 	UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
 	UK_TEST_EXPECT_SNUM_EQ((long)uk_load_n(&rx_next[dst][xc_self]),
-			(long) RF_BURST);
+			       (long)RF_BURST);
 
 	UK_TEST_EXPECT_SNUM_EQ(stop_workers(1), 0);
 #undef RF_BURST
+}
+
+/* ---- PAL notification-failure recovery --------------------------- */
+
+/* Fault injection backing `xcpu_raise()` in xcpu.c (consulted only
+ * when CONFIG_LIBUKXCPU_TEST builds the hook in): the next raise
+ * attempt reports -EBUSY without touching the ICR, simulating the
+ * PAL refusing the command after the message was published and the
+ * halt token consumed. The transport must still deliver.
+ */
+static volatile int inj_armed;
+
+int uk_xcpu_test_ipi_fail(void)
+{
+	if (uk_load_n(&inj_armed) > 0) {
+		uk_store_n(&inj_armed, uk_load_n(&inj_armed) - 1);
+		return 1;
+	}
+	return 0;
+}
+
+#if CONFIG_LIBUKXCPU_TEST
+#define IPIF_ROUNDS 8
+#define IPIF_BURST 16
+#define IPIF_POOLBASE 5120 /* distinct from the other cases' slots */
+
+static volatile int ipif_go;
+static volatile __u64 ipif_done, ipif_armed;
+static unsigned int ipif_seqbase;
+static struct wctx ipif_ctx;
+
+static __noreturn void ipif_worker(void *argp __maybe_unused)
+{
+	unsigned int i;
+
+	uk_fetch_add(&w_pinned, 1);
+	for (;;) {
+		while (!uk_load_n(&ipif_go) && !uk_load_n(&w_stop))
+			uk_sched_thread_sleep(100000LL);
+		if (uk_load_n(&w_stop))
+			break;
+		/* Only fault-inject when the target's halt intent is
+		 * actually armed: otherwise no raise is attempted at
+		 * all and the injection would leak into a later case.
+		 */
+		for (i = 0; i < 2000000U && !uk_xcpu_target_halting(xc_self);
+		     i++)
+			uk_arch_spinwait();
+		if (uk_xcpu_target_halting(xc_self)) {
+			uk_fetch_add(&ipif_armed, 1);
+			uk_store_n(&inj_armed, 1);
+		}
+		xsend_seq(xc_self, IPIF_POOLBASE + ipif_seqbase, ipif_seqbase,
+			  IPIF_BURST, 0);
+		uk_store_n(&inj_armed, 0);
+		uk_store_n(&ipif_go, 0);
+		uk_fetch_add(&ipif_done, 1);
+	}
+	uk_fetch_add_relax(&w_exited, 1);
+	uk_thread_exit();
+}
+
+/* A -EBUSY after publish and halt-token consumption must not strand a
+ * message on a halted target: the durable pending bit plus the
+ * producer's deferred wake retry must deliver every round, in order,
+ * within the barrier timeout. N rounds, target halted at publish time.
+ */
+UK_TESTCASE(ukxcpu, test_ipi_send_failure_recovery)
+{
+	struct uk_xcpu_stats st0, st1;
+	struct uk_sched *s;
+	unsigned int prod, rounds, armed_rounds;
+	__u64 nf_d = 0, rec_d = 0, ipi_d = 0;
+
+	xc_setup();
+	if (xc_skip_up()) {
+		UK_TEST_EXPECT(1);
+		return;
+	}
+	prod = (xc_self + 1) % XC_NCPUS;
+	s = sched_of(prod);
+	UK_TEST_EXPECT_NOT_NULL(s);
+	if (!s)
+		return;
+	uk_store_n(&ipif_go, 0);
+	uk_store_n(&ipif_done, 0);
+	uk_store_n(&ipif_armed, 0);
+	uk_store_n(&inj_armed, 0);
+	uk_store_n(&w_stop, 0);
+	uk_store_n(&w_exited, 0);
+	uk_store_n(&w_pinned, 0);
+	UK_TEST_EXPECT_NOT_NULL(spawn_pinned(s, ipif_worker, &ipif_ctx,
+					     "xc_ipif", prod, &ipif_ctx));
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, 1, XTEST_TMO), 0);
+
+	for (rounds = 0; rounds < IPIF_ROUNDS; rounds++) {
+		__u64 want = (__u64)(rounds + 1) * IPIF_BURST;
+
+		ipif_seqbase = rounds * IPIF_BURST;
+		uk_xcpu_get_stats(&st0);
+		uk_store_n(&ipif_go, 1);
+		/* Block main: the idle loop arms and halts; the
+		 * producer floods into the halt window with the PAL
+		 * raise forced to fail for the episode's first send.
+		 */
+		uk_sched_thread_sleep(20000000LL);
+		{
+			int rc1 =
+			    xwait_u64(&ipif_done, (__u64)rounds + 1, XTEST_TMO);
+			int rc2 =
+			    xwait_u64(&rx_total[xc_self], want, XTEST_TMO);
+
+			if (rc1 || rc2)
+				uk_pr_err(
+				    "ukxcpu ipif: r%u stuck rc1=%d rc2=%d "
+				    "done=%llu rx=%llu want=%llu inj=%d\n",
+				    rounds, rc1, rc2,
+				    (unsigned long long)uk_load_n(&ipif_done),
+				    (unsigned long long)uk_load_n(
+					&rx_total[xc_self]),
+				    (unsigned long long)want,
+				    uk_load_n(&inj_armed));
+			UK_TEST_EXPECT_SNUM_EQ(rc1, 0);
+			UK_TEST_EXPECT_SNUM_EQ(rc2, 0);
+		}
+		uk_xcpu_get_stats(&st1);
+		nf_d += st1.notify_failed - st0.notify_failed;
+		rec_d += st1.notify_recovered - st0.notify_recovered;
+		ipi_d += st1.ipi_sent - st0.ipi_sent;
+	}
+	armed_rounds = (unsigned int)uk_load_n(&ipif_armed);
+	uk_pr_err("ukxcpu ipif: %u x burst %d into halted CPU -> armed %u "
+		  "notify_failed +%llu notify_recovered +%llu ipi_sent +%llu\n",
+		  IPIF_ROUNDS, IPIF_BURST, armed_rounds,
+		  (unsigned long long)nf_d, (unsigned long long)rec_d,
+		  (unsigned long long)ipi_d);
+	/* The halt windows were real (observed at least half the
+	 * rounds), every forced failure was recovered by a deferred
+	 * retry, and delivery stayed FIFO.
+	 */
+	UK_TEST_EXPECT(armed_rounds * 2 >= IPIF_ROUNDS);
+	UK_TEST_EXPECT(nf_d >= 1);
+	UK_TEST_EXPECT(rec_d >= nf_d);
+	UK_TEST_EXPECT(ipi_d >= rec_d);
+	UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_load_n(&rx_next[xc_self][prod]),
+			       (long)(IPIF_ROUNDS * IPIF_BURST));
+
+	uk_store_n(&w_stop, 1);
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_exited, 1, XTEST_TMO), 0);
+	uk_xcpu_drain_self();
+}
+#endif /* CONFIG_LIBUKXCPU_TEST */
+
+/* ---- true 2-core contention: saturated rings both directions ----- */
+
+#define SAT_BURST (4 * CONFIG_LIBUKXCPU_RING_SIZE)
+#define SAT_ROUNDS 8
+#define SAT_POOLBASE 6144 /* 2 workers x SAT_BURST slots */
+
+static volatile unsigned int sat_round;
+static volatile __u64 sat_done;
+
+/* `peer` is the other worker's CPU: each worker floods the other 4x
+ * over ring capacity with no yield in between, so the pair ring
+ * provably fills and the counted overflow list takes the rest -
+ * simultaneously in both directions. Slots are recycled only after
+ * the round barrier proved the previous round was consumed.
+ */
+struct sat_wctx {
+	struct wctx w;
+	unsigned int peer;
+};
+static struct sat_wctx sat_ctx[XC_NCPUS];
+
+static __noreturn void sat_worker(void *argp)
+{
+	struct sat_wctx *c = argp;
+	unsigned int seen = 0;
+
+	uk_fetch_add(&w_pinned, 1);
+	while (!uk_load_n(&w_stop)) {
+		while (uk_load_n(&sat_round) == seen && !uk_load_n(&w_stop))
+			uk_sched_thread_sleep(100000LL);
+		if (uk_load_n(&w_stop))
+			break;
+		seen = uk_load_n(&sat_round);
+		xsend_seq(c->peer, c->w.poolbase, (seen - 1) * SAT_BURST,
+			  SAT_BURST, 0);
+		uk_fetch_add(&sat_done, 1);
+	}
+	uk_fetch_add(&w_exited, 1);
+	uk_thread_exit();
+}
+
+UK_TESTCASE(ukxcpu, test_two_cpu_saturation)
+{
+	struct uk_xcpu_stats st0, st1;
+	unsigned int ca = XC_NCPUS, cb = XC_NCPUS, cpu, idx = 0, round;
+	int rc = 0;
+
+	xc_setup();
+	if (xc_skip_up()) {
+		UK_TEST_EXPECT(1);
+		return;
+	}
+	for (cpu = 0; cpu < XC_NCPUS && idx < 2; cpu++) {
+		if (!uk_cpumask_test_cpu(cpu, &xc_onmask))
+			continue;
+		if (idx == 0)
+			ca = cpu;
+		else
+			cb = cpu;
+		idx++;
+	}
+	UK_TEST_EXPECT_SNUM_EQ((long)ca, (long)0);
+	UK_TEST_EXPECT_SNUM_EQ((long)cb, (long)1);
+	uk_store_n(&w_stop, 0);
+	uk_store_n(&w_exited, 0);
+	uk_store_n(&w_pinned, 0);
+	uk_store_n(&sat_round, 0);
+	uk_store_n(&sat_done, 0);
+	sat_ctx[ca].peer = cb;
+	sat_ctx[cb].peer = ca;
+	sat_ctx[ca].w.poolbase = SAT_POOLBASE;
+	sat_ctx[cb].w.poolbase = SAT_POOLBASE + SAT_BURST;
+	sat_ctx[ca].w.cpu = ca;
+	sat_ctx[cb].w.cpu = cb;
+	UK_TEST_EXPECT_NOT_NULL(spawn_pinned(sched_of(ca), sat_worker,
+					     &sat_ctx[ca], "xc_sat_a", ca,
+					     &sat_ctx[ca].w));
+	UK_TEST_EXPECT_NOT_NULL(spawn_pinned(sched_of(cb), sat_worker,
+					     &sat_ctx[cb], "xc_sat_b", cb,
+					     &sat_ctx[cb].w));
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, 2, XTEST_TMO), 0);
+
+	uk_xcpu_get_stats(&st0);
+	for (round = 1; round <= SAT_ROUNDS; round++) {
+		uk_store_n(&sat_done, 0);
+		uk_store_n(&sat_round, round);
+		if (xwait_u64(&sat_done, 2, XTEST_TMO)) {
+			uk_pr_err("ukxcpu sat: r%u senders stuck done=%llu\n",
+				  round,
+				  (unsigned long long)uk_load_n(&sat_done));
+			rc = -1;
+			break;
+		}
+		/* Barrier: every CPU takes in its inbound traffic,
+		 * then the receiver counters are final.
+		 */
+		if (xdrain_all()) {
+			rc = -2;
+			break;
+		}
+		if (uk_load_n(&rx_total[ca]) != (__u64)round * SAT_BURST ||
+		    uk_load_n(&rx_total[cb]) != (__u64)round * SAT_BURST) {
+			uk_pr_err("ukxcpu sat: r%u rx cpu%u=%llu cpu%u=%llu "
+				  "want=%llu\n",
+				  round, ca,
+				  (unsigned long long)uk_load_n(&rx_total[ca]),
+				  cb,
+				  (unsigned long long)uk_load_n(&rx_total[cb]),
+				  (unsigned long long)round * SAT_BURST);
+			rc = -3;
+			break;
+		}
+	}
+	uk_xcpu_get_stats(&st1);
+	uk_pr_err("ukxcpu sat: %u x %u msgs both ways -> ovf +%llu sent +%llu "
+		  "bad_seq +%llu rc=%d\n",
+		  SAT_ROUNDS, SAT_BURST,
+		  (unsigned long long)(st1.overflowed - st0.overflowed),
+		  (unsigned long long)(st1.sent - st0.sent),
+		  (unsigned long long)uk_load_n(&rx_bad_seq), rc);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	/* Both directions saturated their rings: the overflow path is
+	 * provably exercised (2 x rounds x (4-1) x ring size).
+	 */
+	UK_TEST_EXPECT(st1.overflowed - st0.overflowed > 0);
+	UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
+	UK_TEST_EXPECT(uk_load_n(&rx_bad_dst) == 0);
+	UK_TEST_EXPECT(uk_load_n(&rx_bad_src) == 0);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_load_n(&rx_next[ca][cb]),
+			       (long)(SAT_ROUNDS * SAT_BURST));
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_load_n(&rx_next[cb][ca]),
+			       (long)(SAT_ROUNDS * SAT_BURST));
+
+	UK_TEST_EXPECT_SNUM_EQ(stop_workers(2), 0);
 }
 
 /* ---- IPI coalescing against the halting CPU ---------------------- */
@@ -1230,7 +1471,7 @@ UK_TESTCASE(ukxcpu, test_ring_full_overflow)
  */
 #define COAL_BURST 64
 #define COAL_ROUNDS 16
-#define COAL_POOLBASE 4096	/* remote from all other cases' slots */
+#define COAL_POOLBASE 4096 /* remote from all other cases' slots */
 
 static volatile int pr_go;
 static volatile __u64 pr_done, pr_armed;
@@ -1253,13 +1494,13 @@ static __noreturn void prod_worker(void *argp __maybe_unused)
 		 * tens of ms; a miss only makes the episode ride
 		 * the deadline wake instead of the IPI.
 		 */
-		for (i = 0; i < 2000000U &&
-		     !uk_xcpu_target_halting(xc_self); i++)
+		for (i = 0; i < 2000000U && !uk_xcpu_target_halting(xc_self);
+		     i++)
 			uk_arch_spinwait();
 		if (uk_xcpu_target_halting(xc_self))
 			uk_fetch_add(&pr_armed, 1);
-		xsend_seq(xc_self, COAL_POOLBASE + pr_seqbase,
-			  pr_seqbase, COAL_BURST, 0);
+		xsend_seq(xc_self, COAL_POOLBASE + pr_seqbase, pr_seqbase,
+			  COAL_BURST, 0);
 		uk_store_n(&pr_go, 0);
 		uk_fetch_add(&pr_done, 1);
 	}
@@ -1290,8 +1531,8 @@ UK_TESTCASE(ukxcpu, test_ipi_coalescing)
 	uk_store_n(&w_stop, 0);
 	uk_store_n(&w_exited, 0);
 	uk_store_n(&w_pinned, 0);
-	UK_TEST_EXPECT_NOT_NULL(spawn_pinned(s, prod_worker, &pr_ctx,
-					     "xc_prod", prod, &pr_ctx));
+	UK_TEST_EXPECT_NOT_NULL(
+	    spawn_pinned(s, prod_worker, &pr_ctx, "xc_prod", prod, &pr_ctx));
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, 1, XTEST_TMO), 0);
 
 	/* Episodes: arm-and-flood from the producer while this
@@ -1312,19 +1553,20 @@ UK_TESTCASE(ukxcpu, test_ipi_coalescing)
 		 */
 		uk_sched_thread_sleep(20000000LL);
 		{
-			int rc1 = xwait_u64(&pr_done, (__u64)rounds + 1,
-					    XTEST_TMO);
-			int rc2 = xwait_u64(&rx_total[xc_self], want,
-					    XTEST_TMO);
+			int rc1 =
+			    xwait_u64(&pr_done, (__u64)rounds + 1, XTEST_TMO);
+			int rc2 =
+			    xwait_u64(&rx_total[xc_self], want, XTEST_TMO);
 
 			if (rc1 || rc2)
-				uk_pr_err("ukxcpu coal: r%u stuck rc1=%d rc2=%d pr=%llu rx=%llu want=%llu\n",
-					  rounds, rc1, rc2,
-					  (unsigned long long)
-					  uk_load_n(&pr_done),
-					  (unsigned long long)
-					  uk_load_n(&rx_total[xc_self]),
-					  (unsigned long long)want);
+				uk_pr_err(
+				    "ukxcpu coal: r%u stuck rc1=%d rc2=%d "
+				    "pr=%llu rx=%llu want=%llu\n",
+				    rounds, rc1, rc2,
+				    (unsigned long long)uk_load_n(&pr_done),
+				    (unsigned long long)uk_load_n(
+					&rx_total[xc_self]),
+				    (unsigned long long)want);
 			UK_TEST_EXPECT_SNUM_EQ(rc1, 0);
 			UK_TEST_EXPECT_SNUM_EQ(rc2, 0);
 		}
@@ -1333,22 +1575,20 @@ UK_TESTCASE(ukxcpu, test_ipi_coalescing)
 		ipirx_d += st1.ipi_rx - st0.ipi_rx;
 	}
 	armed_rounds = (unsigned int)uk_load_n(&pr_armed);
-	uk_pr_err("ukxcpu coalesce: %u x burst %d into halted CPU -> armed %u ipi_sent +%llu ipi_rx +%llu\n",
+	uk_pr_err("ukxcpu coalesce: %u x burst %d into halted CPU -> armed %u "
+		  "ipi_sent +%llu ipi_rx +%llu\n",
 		  COAL_ROUNDS, COAL_BURST, armed_rounds,
-		  (unsigned long long)ipi_d,
-		  (unsigned long long)ipirx_d);
+		  (unsigned long long)ipi_d, (unsigned long long)ipirx_d);
 	/* The halt window is real (the producer saw it most
 	 * rounds) and it is used (IPIs were raised and taken),
 	 * with a coalescing ratio far under one per message.
 	 */
 	UK_TEST_EXPECT(armed_rounds * 2 >= COAL_ROUNDS);
 	UK_TEST_EXPECT(ipi_d >= 1);
-	UK_TEST_EXPECT(ipi_d <
-		       (__u64)COAL_BURST * COAL_ROUNDS / 2);
+	UK_TEST_EXPECT(ipi_d < (__u64)COAL_BURST * COAL_ROUNDS / 2);
 	UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
-	UK_TEST_EXPECT_SNUM_EQ(
-		(long)uk_load_n(&rx_next[xc_self][prod]),
-		(long)(COAL_ROUNDS * COAL_BURST));
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_load_n(&rx_next[xc_self][prod]),
+			       (long)(COAL_ROUNDS * COAL_BURST));
 
 	uk_store_n(&w_stop, 1);
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_exited, 1, XTEST_TMO), 0);
@@ -1375,11 +1615,9 @@ UK_TESTCASE(ukxcpu, test_p99_busy_target)
 	__s64 v;
 
 	xc_setup();
-	if (xc_skip_up())
-	{
+	if (xc_skip_up()) {
 		UK_TEST_EXPECT(1);
 		return;
-		
 	}
 	dst = (xc_self + 1) % XC_NCPUS;
 	s = sched_of(dst);
@@ -1389,21 +1627,20 @@ UK_TESTCASE(ukxcpu, test_p99_busy_target)
 	uk_store_n(&bp_stop, 0);
 	uk_store_n(&bp_exited, 0);
 	uk_store_n(&bp_cycles, 0);
-	UK_TEST_EXPECT_SNUM_EQ(spawn_wait_one(s, busy_worker, "xc_busy",
-						 dst, &bp_ctx), 0);
+	UK_TEST_EXPECT_SNUM_EQ(
+	    spawn_wait_one(s, busy_worker, "xc_busy", dst, &bp_ctx), 0);
 	uk_sched_thread_sleep(1000000LL);
 
-	 /* Measurement: clock delta from enqueue (t0 stamped just
-		 * before uk_xcpu_send) to the callback executing on the
-		 * target. Bound mechanism: the target's next schedule() entry
-		 * - the busy worker's cadence is ~100 us crunch + ~50 us
-		 * parked, so the expected worst case is one cadence period
-		 * plus wake noise. (A never-yielding spinner on a cooperative
-		 * scheduler has no bound; that is a scheduler property and
-		 * documented with the transport.)
-		 */
-	for (i = 0; i < P99_MSGS; i++)
-	{
+	/* Measurement: clock delta from enqueue (t0 stamped just
+	 * before uk_xcpu_send) to the callback executing on the
+	 * target. Bound mechanism: the target's next schedule() entry
+	 * - the busy worker's cadence is ~100 us crunch + ~50 us
+	 * parked, so the expected worst case is one cadence period
+	 * plus wake noise. (A never-yielding spinner on a cooperative
+	 * scheduler has no bound; that is a scheduler property and
+	 * documented with the transport.)
+	 */
+	for (i = 0; i < P99_MSGS; i++) {
 		struct xmsg *m = &msgpool[i];
 
 		m->x.fn = xcb_lat;
@@ -1413,43 +1650,39 @@ UK_TESTCASE(ukxcpu, test_p99_busy_target)
 		m->seq = i;
 		m->t0 = ukplat_monotonic_clock();
 		UK_ASSERT(uk_xcpu_send(dst, &m->x) == 0);
-		 /* Pace the arrivals slower than the target cadence so
-				 * the ring never fills: the number then measures the
-				 * drain bound, not queueing.
-				 */
-		
+		/* Pace the arrivals slower than the target cadence so
+		 * the ring never fills: the number then measures the
+		 * drain bound, not queueing.
+		 */
+
 		{
 			__nsec tend = m->t0 + 25000LL;
 
 			while (ukplat_monotonic_clock() < tend)
 				uk_arch_spinwait();
-			
 		}
-		
 	}
-	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&rx_total[dst], P99_MSGS,
-					 XTEST_TMO), 0);
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&rx_total[dst], P99_MSGS, XTEST_TMO),
+			       0);
 	UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
 
-	 /* Insertion sort of the samples (512 entries). */
-	for (i = 1; i < P99_MSGS; i++)
-	{
+	/* Insertion sort of the samples (512 entries). */
+	for (i = 1; i < P99_MSGS; i++) {
 		v = uk_load_n(&p99_lat[i]);
 		for (j = i; j > 0 && uk_load_n(&p99_lat[j - 1]) > v; j--)
 			p99_lat[j] = p99_lat[j - 1];
 		p99_lat[j] = v;
-		
 	}
-	uk_pr_err("ukxcpu p99: %d handoffs to busy target p50 %lld ns p99 %lld ns max %lld ns yields %llu\n",
+	uk_pr_err("ukxcpu p99: %d handoffs to busy target p50 %lld ns p99 %lld "
+		  "ns max %lld ns yields %llu\n",
 		  P99_MSGS, (long long)uk_load_n(&p99_lat[P99_MSGS / 2]),
 		  (long long)uk_load_n(&p99_lat[P99_MSGS * 99 / 100]),
 		  (long long)uk_load_n(&p99_lat[P99_MSGS - 1]),
 		  (unsigned long long)uk_load_n(&bp_cycles));
-	 /* Bound check: one cadence period (~150 us) plus generous
-		 * hypervisor noise; 5 ms is a hard regression tripwire.
-		 */
-	UK_TEST_EXPECT(uk_load_n(&p99_lat[P99_MSGS * 99 / 100]) <
-		 5000000LL);
+	/* Bound check: one cadence period (~150 us) plus generous
+	 * hypervisor noise; 5 ms is a hard regression tripwire.
+	 */
+	UK_TEST_EXPECT(uk_load_n(&p99_lat[P99_MSGS * 99 / 100]) < 5000000LL);
 
 	uk_store_n(&bp_stop, 1);
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&bp_exited, 1, XTEST_TMO), 0);
@@ -1464,11 +1697,9 @@ UK_TESTCASE(ukxcpu, test_soak_all_to_all)
 	__u64 cum;
 
 	xc_setup();
-	if (xc_skip_up())
-	{
+	if (xc_skip_up()) {
 		UK_TEST_EXPECT(1);
 		return;
-		
 	}
 	uk_store_n(&w_stop, 0);
 	uk_store_n(&w_exited, 0);
@@ -1476,40 +1707,38 @@ UK_TESTCASE(ukxcpu, test_soak_all_to_all)
 	uk_store_n(&a2a_round, 0);
 	uk_store_n(&a2a_exit, 0);
 	UK_TEST_EXPECT_SNUM_EQ(a2a_spawn(&nw), 0);
-	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, (__u64)xc_ncpu,
-					 XTEST_TMO), 0);
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, (__u64)xc_ncpu, XTEST_TMO),
+			       0);
 
 	t0 = ukplat_monotonic_clock();
 	deadline = t0 + (__nsec)CONFIG_LIBUKXCPU_SOAK_SECS * 1000000000LL;
 	t_print = t0 + 30000000000LL;
 
-	while (ukplat_monotonic_clock() < deadline)
-	{
+	while (ukplat_monotonic_clock() < deadline) {
 		round++;
 		uk_store_n(&a2a_exit, 0);
 		uk_store_n(&a2a_round, round);
-		UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&a2a_exit, (__u64)xc_ncpu,
-						 XTEST_TMO), 0);
+		UK_TEST_EXPECT_SNUM_EQ(
+		    xwait_u64(&a2a_exit, (__u64)xc_ncpu, XTEST_TMO), 0);
 		cum = (__u64)round * (xc_ncpu - 1) * A2A_MSGS;
 		UK_TEST_EXPECT_SNUM_EQ(a2a_wait_delivery(cum), 0);
 
-		if (ukplat_monotonic_clock() >= t_print)
-		{
+		if (ukplat_monotonic_clock() >= t_print) {
 			struct uk_xcpu_stats st;
 
 			uk_xcpu_get_stats(&st);
 			t_print += 30000000000LL;
-			uk_pr_err("ukxcpu soak: %llu s rounds %u msgs_per_dst %llu ovf %llu ipi_sent %llu bad_seq %llu\n",
-				  (unsigned long long)
-				  ((ukplat_monotonic_clock() - t0) /
-				   1000000000LL),
-				  round, (unsigned long long)cum,
-				  (unsigned long long)st.overflowed,
-				  (unsigned long long)st.ipi_sent,
-				  (unsigned long long)uk_load_n(&rx_bad_seq));
-			
+			uk_pr_err(
+			    "ukxcpu soak: %llu s rounds %u msgs_per_dst %llu "
+			    "ovf %llu ipi_sent %llu bad_seq %llu\n",
+			    (unsigned long long)((ukplat_monotonic_clock() -
+						  t0) /
+						 1000000000LL),
+			    round, (unsigned long long)cum,
+			    (unsigned long long)st.overflowed,
+			    (unsigned long long)st.ipi_sent,
+			    (unsigned long long)uk_load_n(&rx_bad_seq));
 		}
-		
 	}
 
 	cum = (__u64)round * (xc_ncpu - 1) * A2A_MSGS;
@@ -1518,8 +1747,8 @@ UK_TESTCASE(ukxcpu, test_soak_all_to_all)
 		if (uk_cpumask_test_cpu(cpu, &xc_onmask))
 			UK_TEST_EXPECT(uk_load_n(&rx_total[cpu]) == cum);
 	UK_TEST_EXPECT_SNUM_EQ(a2a_order_ok(round * A2A_MSGS), 0);
-	uk_pr_err("ukxcpu soak: %u rounds x %u CPUs clean over %d s\n",
-		 round, xc_ncpu, CONFIG_LIBUKXCPU_SOAK_SECS);
+	uk_pr_err("ukxcpu soak: %u rounds x %u CPUs clean over %d s\n", round,
+		  xc_ncpu, CONFIG_LIBUKXCPU_SOAK_SECS);
 
 	UK_TEST_EXPECT_SNUM_EQ(stop_workers(xc_ncpu), 0);
 }
