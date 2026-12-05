@@ -37,6 +37,8 @@
 #ifndef __LIBUKALLOCPOOL_H__
 #define __LIBUKALLOCPOOL_H__
 
+#include <stdbool.h>
+
 #include <uk/alloc.h>
 
 #ifdef __cplusplus
@@ -51,7 +53,7 @@ struct uk_allocpool;
  * alignment is what makes the span mergeable later on.
  * [Ticket 30f5e4b2de]
  */
-#define UK_ALLOCPOOL_ARENA_ALIGN_2MB	((__sz)(2 * 1024 * 1024))
+#define UK_ALLOCPOOL_ARENA_ALIGN_2MB ((__sz)(2 * 1024 * 1024))
 
 /**
  * SMP USE MODEL - per-queue (single-owner) pools:
@@ -80,8 +82,7 @@ struct uk_allocpool;
  * @return
  *  Number of bytes needed for pool allocation.
  */
-__sz uk_allocpool_reqmem(unsigned int obj_count, __sz obj_len,
-			 __sz obj_align);
+__sz uk_allocpool_reqmem(unsigned int obj_count, __sz obj_len, __sz obj_align);
 
 /**
  * Allocates a memory pool on a parent allocator.
@@ -99,8 +100,8 @@ __sz uk_allocpool_reqmem(unsigned int obj_count, __sz obj_len,
  *  - pointer to allocated pool.
  */
 struct uk_allocpool *uk_allocpool_alloc(struct uk_alloc *parent,
-					unsigned int obj_count,
-					__sz obj_len, __sz obj_align);
+					unsigned int obj_count, __sz obj_len,
+					__sz obj_align);
 
 /**
  * Allocates a memory pool on a parent allocator, backed by a single
@@ -160,8 +161,8 @@ void uk_allocpool_free(struct uk_allocpool *p);
  *  - (NULL): Not enough memory for pool.
  *  - pointer to initializes pool.
  */
-struct uk_allocpool *uk_allocpool_init(void *base, __sz len,
-				       __sz obj_len, __sz obj_align);
+struct uk_allocpool *uk_allocpool_init(void *base, __sz len, __sz obj_len,
+				       __sz obj_align);
 
 /**
  * Return uk_alloc compatible interface for allocpool.
@@ -207,6 +208,28 @@ unsigned int uk_allocpool_maxcount(struct uk_allocpool *p);
 __sz uk_allocpool_objlen(struct uk_allocpool *p);
 
 /**
+ * Check whether an address is an object slot of the pool's arena.
+ *
+ * An address qualifies only if it points at the start of an object
+ * slot: at or after the first slot (the arena starts after the pool
+ * header and its padding), fully inside the arena, aligned to the
+ * object alignment and on the object stride. In particular, addresses
+ * inside the pool header or between two slots are rejected. This is
+ * the check the CONFIG_LIBUKALLOCPOOL_SANITY path asserts on returned
+ * objects; callers can also use it as a cheap pre-free guard.
+ * [Ticket 4ca1128fb3]
+ *
+ * @param p
+ *  Pointer to memory pool.
+ * @param obj
+ *  Address to check.
+ * @return
+ *  - true: obj is an object slot of this pool's arena.
+ *  - false: obj is not.
+ */
+bool uk_allocpool_obj_in_arena(struct uk_allocpool *p, const void *obj);
+
+/**
  * Get one object from a pool.
  * HINT: It is recommended to use this call instead of uk_malloc() whenever
  *       feasible. This call is avoiding indirections.
@@ -232,8 +255,8 @@ void *uk_allocpool_take(struct uk_allocpool *p);
  * @return
  *  Number of successfully allocated objects on the given array.
  */
-unsigned int uk_allocpool_take_batch(struct uk_allocpool *p,
-				     void *obj[], unsigned int count);
+unsigned int uk_allocpool_take_batch(struct uk_allocpool *p, void *obj[],
+				     unsigned int count);
 
 /**
  * Return one object back to a pool.
@@ -258,8 +281,8 @@ void uk_allocpool_return(struct uk_allocpool *p, void *obj);
  * @param count
  *  Number of objects that are on the array.
  */
-void uk_allocpool_return_batch(struct uk_allocpool *p,
-			       void *obj[], unsigned int count);
+void uk_allocpool_return_batch(struct uk_allocpool *p, void *obj[],
+			       unsigned int count);
 
 /**
  * Bind a pool to the CPU that will run the queue using it. Steady-state
