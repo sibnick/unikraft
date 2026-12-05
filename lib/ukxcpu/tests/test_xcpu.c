@@ -9,11 +9,13 @@
  * uktest suite for lib/ukxcpu. [Ticket 684061b6f5]
  *
  * Cases: argument contract and stats; per-pair FIFO to a remote
- * consumer; all-to-all messaging across every online CPU; ring-full
- * overflow accounting with FIFO preserved; IPI coalescing against a
- * halted target; p99 handoff latency against a deliberately busy
- * (crunch + yield cadence) target; and an optional time-bounded
- * all-to-all soak (CONFIG_LIBUKXCPU_SOAK_SECS).
+ * consumer; all-to-all messaging across every online CPU; per-CPU
+ * stats decomposition (totals equal the sum of the per-CPU rows and
+ * attribute the right traffic); ring-full overflow accounting with
+ * FIFO preserved; IPI coalescing against a halted target; p99
+ * handoff latency against a deliberately busy (crunch + yield
+ * cadence) target; and an optional time-bounded all-to-all soak
+ * (CONFIG_LIBUKXCPU_SOAK_SECS).
  *
  * Ordering is verified per (src, dst) pair with strictly increasing
  * sequence numbers checked by the destination CPU in the callback -
@@ -1109,6 +1111,137 @@ UK_TESTCASE(ukxcpu, test_all_to_all)
 			UK_TEST_EXPECT(uk_load_n(&rx_total[cpu]) == cum);
 
 	UK_TEST_EXPECT_SNUM_EQ(stop_workers(xc_ncpu), 0);
+}
+
+/* Per-CPU stats decomposition. [Ticket 004dc02ae4]
+ *
+ * Under a concurrent all-to-all round the totals from
+ * `uk_xcpu_get_stats()` must equal the sum of the rows from
+ * `uk_xcpu_get_cpu_stats()` field by field, and every row must
+ * attribute exactly the traffic its CPU moved: each online CPU's
+ * `sent` delta is what its pinned producer published, its `drained`
+ * delta is what it received (ring plus overflow), and the rows of
+ * CPUs that never ran stay zero. The comparison runs after
+ * `stop_workers()`: its delivery barrier SEQ_CST-orders every bump
+ * before the acks this case waits on, so the deltas are committed,
+ * not in flight.
+ */
+UK_TESTCASE(ukxcpu, test_stats_per_cpu)
+{
+	struct uk_xcpu_stats st0, st1, c0[XC_NCPUS], c1[XC_NCPUS];
+	struct uk_xcpu_stats sum;
+	unsigned int nw = 0, cpu;
+	__u64 cum;
+
+	xc_setup();
+	if (xc_skip_up()) {
+		UK_TEST_EXPECT(1);
+		return;
+	}
+	{
+		struct uk_xcpu_stats dummy;
+
+		UK_TEST_EXPECT_SNUM_EQ(uk_xcpu_get_cpu_stats(XC_NCPUS, &dummy),
+				       -EINVAL);
+		UK_TEST_EXPECT_SNUM_EQ(uk_xcpu_get_cpu_stats(0, NULL), -EINVAL);
+	}
+	uk_store_n(&w_stop, 0);
+	uk_store_n(&w_exited, 0);
+	uk_store_n(&w_pinned, 0);
+	uk_store_n(&a2a_round, 0);
+	uk_store_n(&a2a_exit, 0);
+	UK_TEST_EXPECT_SNUM_EQ(a2a_spawn(&nw), 0);
+	UK_TEST_EXPECT_SNUM_EQ((long)nw, (long)xc_ncpu);
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, (__u64)xc_ncpu, XTEST_TMO),
+			       0);
+
+	uk_xcpu_get_stats(&st0);
+	for (cpu = 0; cpu < XC_NCPUS; cpu++)
+		UK_TEST_EXPECT_SNUM_EQ(uk_xcpu_get_cpu_stats(cpu, &c0[cpu]), 0);
+
+	uk_store_n(&a2a_round, 1);
+	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&a2a_exit, (__u64)xc_ncpu, XTEST_TMO),
+			       0);
+	cum = (__u64)(xc_ncpu - 1) * A2A_MSGS;
+	UK_TEST_EXPECT_SNUM_EQ(a2a_wait_delivery(cum), 0);
+	/* Quiescence: workers stopped, every CPU's traffic taken in,
+	 * counters final.
+	 */
+	UK_TEST_EXPECT_SNUM_EQ(stop_workers(xc_ncpu), 0);
+
+	uk_xcpu_get_stats(&st1);
+	for (cpu = 0; cpu < XC_NCPUS; cpu++)
+		UK_TEST_EXPECT_SNUM_EQ(uk_xcpu_get_cpu_stats(cpu, &c1[cpu]), 0);
+
+	/* Sum identity field by field (catches a row missing from the
+	 * totals, e.g. an NCPUS bound off by one).
+	 */
+	sum.sent = sum.overflowed = sum.drained = 0;
+	sum.ipi_sent = sum.ipi_rx = sum.halts = 0;
+	sum.notify_failed = sum.notify_recovered = 0;
+	for (cpu = 0; cpu < XC_NCPUS; cpu++) {
+		sum.sent += c1[cpu].sent - c0[cpu].sent;
+		sum.overflowed += c1[cpu].overflowed - c0[cpu].overflowed;
+		sum.drained += c1[cpu].drained - c0[cpu].drained;
+		sum.ipi_sent += c1[cpu].ipi_sent - c0[cpu].ipi_sent;
+		sum.ipi_rx += c1[cpu].ipi_rx - c0[cpu].ipi_rx;
+		sum.halts += c1[cpu].halts - c0[cpu].halts;
+		sum.notify_failed +=
+		    c1[cpu].notify_failed - c0[cpu].notify_failed;
+		sum.notify_recovered +=
+		    c1[cpu].notify_recovered - c0[cpu].notify_recovered;
+	}
+	UK_TEST_EXPECT(st1.sent - st0.sent == sum.sent);
+	UK_TEST_EXPECT(st1.overflowed - st0.overflowed == sum.overflowed);
+	UK_TEST_EXPECT(st1.drained - st0.drained == sum.drained);
+	UK_TEST_EXPECT(st1.ipi_sent - st0.ipi_sent == sum.ipi_sent);
+	UK_TEST_EXPECT(st1.ipi_rx - st0.ipi_rx == sum.ipi_rx);
+	UK_TEST_EXPECT(st1.halts - st0.halts == sum.halts);
+	UK_TEST_EXPECT(st1.notify_failed - st0.notify_failed ==
+		       sum.notify_failed);
+	UK_TEST_EXPECT(st1.notify_recovered - st0.notify_recovered ==
+		       sum.notify_recovered);
+
+	/* Attribution: rows say who did what. */
+	for (cpu = 0; cpu < XC_NCPUS; cpu++) {
+		__u64 d_sent = c1[cpu].sent - c0[cpu].sent;
+		__u64 d_drained = c1[cpu].drained - c0[cpu].drained;
+		__u64 d_ovf = c1[cpu].overflowed - c0[cpu].overflowed;
+
+		uk_pr_err("ukxcpu statsum: cpu%u on=%d sent %llu drained %llu "
+			  "ovf %llu\n",
+			  cpu, uk_cpumask_test_cpu(cpu, &xc_onmask) ? 1 : 0,
+			  (unsigned long long)d_sent,
+			  (unsigned long long)d_drained,
+			  (unsigned long long)d_ovf);
+		if (uk_cpumask_test_cpu(cpu, &xc_onmask)) {
+			/* Producer side: every published message is
+			 * counted once, into `sent` (ring) or
+			 * `overflowed` (list). Consumer side: every
+			 * received message was dequeued on this row.
+			 */
+			UK_TEST_EXPECT(d_sent + d_ovf == cum);
+			UK_TEST_EXPECT(d_drained == cum);
+		} else {
+			UK_TEST_EXPECT(d_sent == 0);
+			UK_TEST_EXPECT(d_drained == 0);
+			UK_TEST_EXPECT(d_ovf == 0);
+			UK_TEST_EXPECT(c1[cpu].ipi_sent == c0[cpu].ipi_sent);
+		}
+	}
+	/* Every published message - ring-published or overflowed -
+	 * was dequeued for execution by quiescence.
+	 */
+	UK_TEST_EXPECT(st1.drained - st0.drained ==
+		       (st1.sent - st0.sent) +
+			   (st1.overflowed - st0.overflowed));
+	uk_pr_err(
+	    "ukxcpu statsum: %llu sent, %llu ovf, %llu drained, rows=%u ok\n",
+	    (unsigned long long)(st1.sent - st0.sent),
+	    (unsigned long long)(st1.overflowed - st0.overflowed),
+	    (unsigned long long)(st1.drained - st0.drained), xc_ncpu);
+
+	UK_TEST_EXPECT(uk_load_n(&rx_bad_seq) == 0);
 }
 
 UK_TESTCASE(ukxcpu, test_ring_full_overflow)
