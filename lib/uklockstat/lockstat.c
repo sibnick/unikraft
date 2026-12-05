@@ -25,13 +25,14 @@
 #include <uk/lockstat.h>
 
 static const char *const lockstat_names[UK_LS_COUNT] = {
-	[UK_LS_ALLOCBBUDDY]     = "ukallocbbuddy b->lock",
-	[UK_LS_FALLOCBUDDY]     = "ukfallocbuddy bfa->lock",
-	[UK_LS_VMEM_VAS]        = "ukvmem vma-tree (per-VAS)",
-	[UK_LS_PAGING]          = "ukpaging paging_lock",
-	[UK_LS_SCHED_QLOCK]     = "schedcoop qlock",
-	[UK_LS_SCHED_MIGRATION] = "uksched migration lock",
-	[UK_LS_MPI_MBOX]        = "ukmpi mbox lock",
+    [UK_LS_ALLOCBBUDDY] = "ukallocbbuddy b->lock",
+    [UK_LS_FALLOCBUDDY] = "ukfallocbuddy bfa->lock",
+    [UK_LS_VMEM_VAS] = "ukvmem vma-tree (per-VAS)",
+    [UK_LS_PAGING] = "ukpaging paging_lock",
+    [UK_LS_SCHED_QLOCK] = "schedcoop qlock",
+    [UK_LS_SCHED_MIGRATION] = "uksched migration lock",
+    [UK_LS_MPI_MBOX] = "ukmpi mbox lock",
+    [UK_LS_ALLOCPOOL_XCPU] = "ukallocpool xcpu ingress lock",
 };
 
 /* Pad one cache line per family: the plain 3-field struct is 24 B,
@@ -151,7 +152,8 @@ static int lockstat_init(struct uk_init_ctx *ictx __unused)
 		(__u64)ukplat_monotonic_clock() +
 		(__u64)CONFIG_LIBUKLOCKSTAT_DUMP_DELAY_SEC * 1000000000ULL;
 	if (!s) {
-		uk_pr_warn("lockstat: no scheduler yet, dump thread not started\n");
+		uk_pr_warn(
+		    "lockstat: no scheduler yet, dump thread not started\n");
 		return 0;
 	}
 	if (!uk_sched_thread_create_fn0(s, lockstat_dump_thread, 0x0, 0x0,

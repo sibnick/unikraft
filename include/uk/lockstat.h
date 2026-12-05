@@ -26,13 +26,14 @@
  * lib/uklockstat/lockstat.c. [Ticket afeafc9837]
  */
 enum uk_lockstat_id {
-	UK_LS_ALLOCBBUDDY = 0,   /* ukallocbbuddy b->lock            */
-	UK_LS_FALLOCBUDDY,       /* ukfallocbuddy bfa->lock          */
-	UK_LS_VMEM_VAS,          /* ukvmem per-VAS vma-tree (outer)  */
-	UK_LS_PAGING,            /* ukpaging paging_lock             */
-	UK_LS_SCHED_QLOCK,       /* schedcoop per-CPU qlock          */
-	UK_LS_SCHED_MIGRATION,   /* uksched affinity migration lock  */
-	UK_LS_MPI_MBOX,          /* ukmpi mailbox ring lock          */
+	UK_LS_ALLOCBBUDDY = 0, /* ukallocbbuddy b->lock            */
+	UK_LS_FALLOCBUDDY,     /* ukfallocbuddy bfa->lock          */
+	UK_LS_VMEM_VAS,	       /* ukvmem per-VAS vma-tree (outer)  */
+	UK_LS_PAGING,	       /* ukpaging paging_lock             */
+	UK_LS_SCHED_QLOCK,     /* schedcoop per-CPU qlock          */
+	UK_LS_SCHED_MIGRATION, /* uksched affinity migration lock  */
+	UK_LS_MPI_MBOX,	       /* ukmpi mailbox ring lock          */
+	UK_LS_ALLOCPOOL_XCPU,  /* ukallocpool per-pool xcpu_lock   */
 	UK_LS_COUNT
 };
 

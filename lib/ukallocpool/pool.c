@@ -47,6 +47,7 @@
 #include <uk/arch.h>
 #include <uk/arch/spinlock.h>
 #include <uk/lcpu/except.h>
+#include <uk/lockstat.h>
 #include <uk/pcpuvar.h>
 #endif /* CONFIG_HAVE_SMP */
 
@@ -222,6 +223,21 @@ static inline unsigned int _pool_current_cpu(void)
 	} while (0)
 #endif /* !CONFIG_HAVE_SMP */
 
+/* Ingress-lock acquisition under the IRQ-off spinlock discipline the
+ * callers already hold, instrumented with a uklockstat slot when the
+ * knob is enabled so tests can count acquisitions per batch. Only the
+ * object-staging acquisitions are instrumented; the drain's counter
+ * re-check lock is not. [Ticket 4ca1128fb3]
+ */
+#if CONFIG_HAVE_SMP
+#if CONFIG_LIBUKLOCKSTAT
+#define POOL_XCPU_LOCK(p)                                                      \
+	uk_lockstat_spin_lock(&(p)->xcpu_lock, UK_LS_ALLOCPOOL_XCPU)
+#else /* !CONFIG_LIBUKLOCKSTAT */
+#define POOL_XCPU_LOCK(p) ukarch_spin_lock(&(p)->xcpu_lock)
+#endif /* !CONFIG_LIBUKLOCKSTAT */
+#endif /* CONFIG_HAVE_SMP */
+
 /* Number of objects available for retrieval: on the owner's free list
  * or still staged on the cross-CPU ingress list.
  */
@@ -313,7 +329,7 @@ static void _xcpu_drain(struct uk_allocpool *p)
 	 */
 	flags = uk_lcpu_save_irqf();
 	UK_INIT_LIST_HEAD(&drained);
-	ukarch_spin_lock(&p->xcpu_lock);
+	POOL_XCPU_LOCK(p);
 	if (p->xcpu_count != 0) {
 		uk_list_splice_init(&p->xcpu_free, &drained);
 		p->xcpu_count = 0;
@@ -352,7 +368,7 @@ static void _return_obj(struct uk_allocpool *p, void *obj)
 		unsigned long flags;
 
 		flags = uk_lcpu_save_irqf();
-		ukarch_spin_lock(&p->xcpu_lock);
+		POOL_XCPU_LOCK(p);
 		entry = &((struct free_obj *)obj)->list;
 		uk_list_add(entry, &p->xcpu_free);
 		p->xcpu_count++;
@@ -506,7 +522,33 @@ void uk_allocpool_return_batch(struct uk_allocpool *p, void *obj[],
 	UK_ASSERT(p);
 	UK_ASSERT(obj);
 
-	for (i = 0; i < count; ++i)
+#if CONFIG_HAVE_SMP
+	if (count > 0 && unlikely(_pool_current_cpu() != p->owner_id)) {
+		unsigned long flags;
+
+		/* Stage the whole batch under a single ingress-lock
+		 * acquisition instead of locking per object: the
+		 * ownership verdict is a property of this CPU, not of
+		 * the object, so it cannot differ between the batch's
+		 * entries. Sanity-check every object before taking the
+		 * lock (the checks are read-only). [Ticket 4ca1128fb3]
+		 */
+		for (i = 0; i < count; i++)
+			_assert_obj_in_arena(p, obj[i]);
+
+		flags = uk_lcpu_save_irqf();
+		POOL_XCPU_LOCK(p);
+		for (i = 0; i < count; i++)
+			uk_list_add(&((struct free_obj *)obj[i])->list,
+				    &p->xcpu_free);
+		p->xcpu_count += count;
+		ukarch_spin_unlock(&p->xcpu_lock);
+		uk_lcpu_restore_irqf(flags);
+		return;
+	}
+#endif /* CONFIG_HAVE_SMP */
+
+	for (i = 0; i < count; i++)
 		_return_obj(p, obj[i]);
 }
 
@@ -717,6 +759,8 @@ void uk_allocpool_free(struct uk_allocpool *p)
 {
 	struct uk_alloc *a;
 	int rc;
+
+	UK_ASSERT(p);
 
 	/* If we do not have a parent, this pool was created with
 	 * uk_allocpool_init(). Such a pool cannot be free'd with
