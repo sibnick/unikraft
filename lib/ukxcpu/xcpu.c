@@ -116,13 +116,19 @@ struct uk_xcpu_ovf {
 		 sizeof(struct uk_list_head) - sizeof(unsigned int)];
 } __align(UK_ARCH_CACHE_LINE_SIZE);
 
-/* Consumer-private drain guard: prevents an IPI handler from
- * re-entering a drain already in flight on the same CPU. Only the
- * owning CPU touches its own slot.
+/* Consumer-private drain guard + producer-private deferred-wake mask:
+ * `in_drain` prevents an IPI handler from re-entering a drain already
+ * in flight on the same CPU. `retry_wake` records targets whose
+ * coalesced IPI the PAL refused after this CPU published a message
+ * and consumed the target's halt token: the notification is owed and
+ * this CPU retries it at its next scheduler entry or pre-halt pass
+ * (see uk_xcpu_wake_retry()). Only the owning CPU touches either
+ * field, with maskable interrupts off where it matters.
  */
 struct uk_xcpu_dctx {
+	volatile __u64 retry_wake;
 	unsigned char in_drain;
-	char pad[UK_ARCH_CACHE_LINE_SIZE - 1];
+	char pad[UK_ARCH_CACHE_LINE_SIZE - sizeof(__u64) - 1];
 } __align(UK_ARCH_CACHE_LINE_SIZE);
 
 static struct uk_xcpu_pair uk_xcpu_pairs[UK_XCPU_NCPUS][UK_XCPU_NCPUS] __align(
@@ -168,6 +174,8 @@ void uk_xcpu_get_stats(struct uk_xcpu_stats *st)
 	st->ipi_sent = uk_load_n(&uk_xcpu_stats.ipi_sent);
 	st->ipi_rx = uk_load_n(&uk_xcpu_stats.ipi_rx);
 	st->halts = uk_load_n(&uk_xcpu_stats.halts);
+	st->notify_failed = uk_load_n(&uk_xcpu_stats.notify_failed);
+	st->notify_recovered = uk_load_n(&uk_xcpu_stats.notify_recovered);
 }
 
 static int uk_xcpu_ipi_rx(void *args __maybe_unused)
@@ -200,8 +208,9 @@ int uk_xcpu_init(void)
 		rc = uk_intctlr_irq_register(CONFIG_LIBUKXCPU_IPC_IRQ,
 					     uk_xcpu_ipi_rx, NULL);
 		if (rc) {
-			uk_pr_warn("ukxcpu: IPI IRQ %d registration failed (%d)\n",
-				   CONFIG_LIBUKXCPU_IPC_IRQ, rc);
+			uk_pr_warn(
+			    "ukxcpu: IPI IRQ %d registration failed (%d)\n",
+			    CONFIG_LIBUKXCPU_IPC_IRQ, rc);
 			goto out_unlock;
 		}
 		uk_arch_wmb();
@@ -216,7 +225,71 @@ out_unlock:
 
 #if CONFIG_LIBUKXCPU_TEST
 extern void uk_xcpu_test_producer_hook(void);
+/* Force the next raise attempts to fail without touching the ICR:
+ * simulates a PAL that does not accept the command, exactly the
+ * -EBUSY-after-publish case the deferred-wake retry must survive.
+ */
+extern int uk_xcpu_test_ipi_fail(void);
 #endif
+
+/* Raise the coalesced IPI on `dst`'s LAPIC. */
+static int xcpu_raise(unsigned int dst)
+{
+#if CONFIG_LIBUKXCPU_TEST
+	if (uk_xcpu_test_ipi_fail())
+		return -EBUSY;
+#endif
+	return uk_pal_except_send_ipi(uk_pcpuvar_lval(dst, uk_pcpuvar_cpu_id),
+				      CONFIG_LIBUKXCPU_IPC_IRQ);
+}
+
+/* Retry the coalesced IPIs this CPU owed but the PAL refused:
+ * `uk_xcpu_send()` publishes the message, consumes the target's halt
+ * token, and then a failed raise leaves the token spent with no
+ * interrupt in flight. The pending bit is durable, so the message is
+ * safe; what is owed is the wake. Record the target here and retry it
+ * from this CPU's next scheduler entry or pre-halt pass. Sending an
+ * extra IPI to a target that has meanwhile woken (or been woken by a
+ * later successful sender) is harmless: the handler drains and finds
+ * nothing. A target that went fully offline cannot receive anything
+ * anymore, so its bit is dropped with the same semantics as any other
+ * traffic it left behind.
+ */
+void uk_xcpu_wake_retry(void)
+{
+	unsigned int me = uk_xcpu_self();
+	struct uk_xcpu_dctx *d = &uk_xcpu_dctx[me];
+	unsigned long flags;
+	__u64 owed;
+
+	if (unlikely(!uk_load_n(&uk_xcpu_ready) || me >= UK_XCPU_NCPUS))
+		return;
+	if (uk_load_n(&d->retry_wake) == 0)
+		return;
+
+	/* Take the whole mask: a concurrent send on this CPU cannot
+	 * race (same CPU), and maskable-IRQ senders are serialized by
+	 * the IRQ-off window, so this is a plain ownership exchange.
+	 */
+	flags = uk_lcpu_save_irqf();
+	owed = uk_exchange_n(&d->retry_wake, 0);
+	while (owed) {
+		unsigned int dst = __builtin_ctzll(owed);
+		struct uk_lcpu *lcpu = &uk_pcpuvar_lval(dst, uk_lcpus);
+
+		owed &= ~((__u64)1 << dst);
+		if (uk_load_n(&lcpu->state) < UK_LCPU_STATE_INIT)
+			continue;
+		if (xcpu_raise(dst) == 0) {
+			uk_fetch_add_relax(&uk_xcpu_stats.ipi_sent, 1);
+			uk_fetch_add_relax(&uk_xcpu_stats.notify_recovered, 1);
+		} else {
+			/* Still owed: keep the bit for a later pass. */
+			uk_or(&d->retry_wake, (__u64)1 << dst);
+		}
+	}
+	uk_lcpu_restore_irqf(flags);
+}
 
 /* Publish into the pair ring. Only ever called by the pair's
  * producer; `tail` and the slot write are ours, `head` is a
@@ -300,11 +373,22 @@ int uk_xcpu_send(unsigned int dst, struct uk_xcpu_msg *msg)
 		 */
 		struct uk_lcpu *lcpu = &uk_pcpuvar_lval(dst, uk_lcpus);
 
-		if (uk_load_n(&lcpu->state) >= UK_LCPU_STATE_INIT &&
-		    uk_pal_except_send_ipi(
-			uk_pcpuvar_lval(dst, uk_pcpuvar_cpu_id),
-			CONFIG_LIBUKXCPU_IPC_IRQ) == 0)
-			uk_fetch_add_relax(&uk_xcpu_stats.ipi_sent, 1);
+		if (uk_load_n(&lcpu->state) >= UK_LCPU_STATE_INIT) {
+			if (xcpu_raise(dst) == 0) {
+				uk_fetch_add_relax(&uk_xcpu_stats.ipi_sent, 1);
+			} else {
+				/* The token is spent and no interrupt
+				 * is in flight: the wake is owed. The
+				 * message itself is safe (published,
+				 * pending bit durable); hand the retry
+				 * to this CPU's deferred-wake mask.
+				 */
+				uk_or(&uk_xcpu_dctx[src].retry_wake,
+				      (__u64)1 << dst);
+				uk_fetch_add_relax(&uk_xcpu_stats.notify_failed,
+						   1);
+			}
+		}
 	}
 
 	uk_lcpu_restore_irqf(flags);
@@ -461,7 +545,8 @@ static void xcpu_drain_run(unsigned int me, int bounded)
 
 		if (work) {
 			if (bounded && ++pass >= UK_XCPU_DRAIN_PASSES) {
-				/* A scan may have missed a concurrent publisher. */
+				/* A scan may have missed a concurrent
+				 * publisher. */
 				uk_or(&uk_xcpu_pending[me].v, ~(__u64)0);
 				break;
 			}
@@ -515,6 +600,14 @@ int uk_xcpu_halt_pre(void)
 
 	if (unlikely(!uk_load_n(&uk_xcpu_ready) || me >= UK_XCPU_NCPUS))
 		return 0;
+
+	/* Do not sleep owing a wake: a notification this CPU failed to
+	 * raise must reach the target before this CPU stops running,
+	 * so the target's wait is bounded by the retry pass below (or
+	 * by the target's own bounded halt) instead of by this CPU's
+	 * next unrelated wake. [Ticket 684061b6f5]
+	 */
+	uk_xcpu_wake_retry();
 
 	/* Publish the halt intent with a full fence before reading
 	 * the hint: this is the consumer side of the Dekker pair with

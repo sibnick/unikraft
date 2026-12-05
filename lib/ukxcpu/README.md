@@ -33,8 +33,12 @@ bounded delivery latency. A destination that is offline cannot receive a
 message: the caller is responsible for ensuring the target stays online.
 
 An IPI registration failure prevents transport initialization. A later
-platform IPI-send failure after a message was published is not currently
-recovered: the send API has already transferred ownership and does not report
-that notification failure. In particular, a halted target might then require a
-separate wakeup. This remains a liveness limitation and must be addressed
-before relying on the transport for safety-critical wakeups.
+platform IPI-send failure after a message was published does not lose the
+message: the send has already transferred ownership, the target's pending bit
+is durable, and the failing CPU records the owed wake in a producer-private
+retry mask. The producer retries the notification at its next scheduler entry
+and before it halts (`uk_xcpu_wake_retry()`), so the target does not depend on
+a second sender arriving. Independently, a halted target on a multicore image
+wakes at its idle-poll bound and drains the durable pending hint, so delivery
+latency stays bounded even if every retry were to fail. `notify_failed` and
+`notify_recovered` in the transport stats count these events.
