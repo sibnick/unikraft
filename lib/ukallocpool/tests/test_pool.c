@@ -19,6 +19,7 @@
 #include <uk/alloc_impl.h>
 #include <uk/allocpool.h>
 #include <uk/essentials.h>
+#include <uk/lockstat.h>
 #include <uk/plat/time.h>
 #include <uk/print.h>
 #include <uk/test.h>
@@ -319,6 +320,108 @@ UK_TESTCASE(ukallocpool, test_xcpu_return)
 	UK_TEST_EXPECT_PTR_EQ(uk_allocpool_take(p), obj);
 	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
 			       (long)(uk_allocpool_maxcount(p) - 1));
+}
+
+#define XCPU_BATCH 8
+
+/* Foreign-CPU batch return: one ingress-lock acquisition for the whole
+ * batch, all objects staged, drained and handed back intact. With the
+ * uklockstat knob on, the acquisition counts are measured directly:
+ * the batch takes 1, per-object returns take one each.
+ * [Ticket 4ca1128fb3]
+ */
+UK_TESTCASE(ukallocpool, test_xcpu_return_batch)
+{
+	struct uk_allocpool *p;
+	void *objs[XCPU_BATCH], *taken[XCPU_BATCH];
+	unsigned int self, i, j;
+#if CONFIG_LIBUKLOCKSTAT
+	struct uk_lockstat_snapshot before, after;
+#endif /* CONFIG_LIBUKLOCKSTAT */
+
+	p = uk_allocpool_init(test_arena, TEST_ARENA_LEN, TEST_OBJ_LEN,
+			      TEST_OBJ_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+	self = uk_allocpool_owner(p);
+
+	UK_TEST_EXPECT_SNUM_EQ(
+	    (long)uk_allocpool_take_batch(p, objs, XCPU_BATCH),
+	    (long)XCPU_BATCH);
+
+	/* Re-bind to a foreign owner: the whole batch is staged on the
+	 * ingress list in one go.
+	 */
+	UK_TEST_EXPECT_SNUM_EQ(uk_allocpool_set_owner(p, FAKE_REMOTE_OWNER), 0);
+#if CONFIG_LIBUKLOCKSTAT
+	{
+		UK_TEST_EXPECT_SNUM_EQ(
+		    uk_lockstat_read(UK_LS_ALLOCPOOL_XCPU, &before), 0);
+		uk_allocpool_return_batch(p, objs, XCPU_BATCH);
+		UK_TEST_EXPECT_SNUM_EQ(
+		    uk_lockstat_read(UK_LS_ALLOCPOOL_XCPU, &after), 0);
+		/* Whole batch, one lock. The per-object loop this
+		 * replaces took XCPU_BATCH acquisitions here.
+		 */
+		UK_TEST_EXPECT_SNUM_EQ((long)(after.acq - before.acq), 1);
+	}
+#else  /* !CONFIG_LIBUKLOCKSTAT */
+	uk_allocpool_return_batch(p, objs, XCPU_BATCH);
+#endif /* !CONFIG_LIBUKLOCKSTAT */
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)uk_allocpool_maxcount(p));
+
+	/* Owner re-bind and drain: every object comes back exactly
+	 * once. (The drain prepends the staged list onto the owner's
+	 * LIFO list as a block, so a batch returns in staging order;
+	 * check the set, not the order.)
+	 */
+	UK_TEST_EXPECT_SNUM_EQ(uk_allocpool_set_owner(p, self), 0);
+	UK_TEST_EXPECT_SNUM_EQ(
+	    (long)uk_allocpool_take_batch(p, taken, XCPU_BATCH),
+	    (long)XCPU_BATCH);
+	for (i = 0; i < XCPU_BATCH; i++) {
+		for (j = 0; j < XCPU_BATCH; j++)
+			if (taken[i] == objs[j])
+				objs[j] = NULL; /* consume, no re-use */
+		UK_TEST_EXPECT_NOT_NULL(taken[i]);
+	}
+	for (i = 0; i < XCPU_BATCH; i++)
+		UK_TEST_EXPECT_NULL(objs[i]); /* all consumed once */
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)(uk_allocpool_maxcount(p) - XCPU_BATCH));
+
+#if CONFIG_LIBUKLOCKSTAT
+	/* Re-stage the same objects one by one: one acquisition each,
+	 * proving the batch case above is really the batching.
+	 */
+	UK_TEST_EXPECT_SNUM_EQ(uk_allocpool_set_owner(p, FAKE_REMOTE_OWNER), 0);
+	{
+		UK_TEST_EXPECT_SNUM_EQ(
+		    uk_lockstat_read(UK_LS_ALLOCPOOL_XCPU, &before), 0);
+		for (i = 0; i < XCPU_BATCH; i++)
+			uk_allocpool_return(p, taken[i]);
+		UK_TEST_EXPECT_SNUM_EQ(
+		    uk_lockstat_read(UK_LS_ALLOCPOOL_XCPU, &after), 0);
+		UK_TEST_EXPECT_SNUM_EQ((long)(after.acq - before.acq),
+				       (long)XCPU_BATCH);
+	}
+	/* The owner drain takes the ingress lock at least once. */
+	UK_TEST_EXPECT_SNUM_EQ(uk_allocpool_set_owner(p, self), 0);
+	UK_TEST_EXPECT_SNUM_EQ(uk_lockstat_read(UK_LS_ALLOCPOOL_XCPU, &before),
+			       0);
+	UK_TEST_EXPECT_SNUM_EQ(
+	    (long)uk_allocpool_take_batch(p, taken, XCPU_BATCH),
+	    (long)XCPU_BATCH);
+	UK_TEST_EXPECT_SNUM_EQ(uk_lockstat_read(UK_LS_ALLOCPOOL_XCPU, &after),
+			       0);
+	UK_TEST_EXPECT_SNUM_GE((long)(after.acq - before.acq), 1);
+#endif /* CONFIG_LIBUKLOCKSTAT */
+	/* Put the objects back one last time: on the common tail
+	 * taken[] holds them in both configurations.
+	 */
+	uk_allocpool_return_batch(p, taken, XCPU_BATCH);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)uk_allocpool_maxcount(p));
 }
 #endif /* CONFIG_HAVE_SMP */
 
