@@ -82,6 +82,7 @@ struct uk_aio_ctx {
 	unsigned int nused;	/* reserved + ready slots */
 	bool live;		/* false after io_destroy */
 	unsigned int refs;	/* protected by uk_aio_slots_lock */
+	struct uk_alloc *a;	/* allocator used; immutable once published */
 	struct uk_aio_event *ring;
 };
 
@@ -125,8 +126,8 @@ static void uk_aio_ctx_put(struct uk_aio_ctx *ctx)
 	ukarch_spin_unlock(&uk_aio_slots_lock);
 
 	if (freeme) {
-		uk_free(uk_alloc_get_default(), ring);
-		uk_free(uk_alloc_get_default(), ctx);
+		uk_free(ctx->a, ring);
+		uk_free(ctx->a, ctx);
 	}
 }
 
@@ -162,6 +163,13 @@ UK_SYSCALL_R_DEFINE(int, io_setup, unsigned int, nr_events, aio_context_t *,
 	ctx->nused = 0;
 	ctx->live = true;
 	ctx->refs = 1;
+	/* Remember the allocating allocator: the default can be cut over
+	 * (uk_alloc_set_default()) or unregistered (uk_alloc_unregister())
+	 * while the context is alive, and uk_free() through the wrong
+	 * allocator corrupts the heap that owns the object.
+	 * [Ticket 8a428c9cdd]
+	 */
+	ctx->a = a;
 
 	ukarch_spin_lock(&uk_aio_slots_lock);
 	for (i = 0; i < UK_AIO_NR_SLOTS; i++) {
