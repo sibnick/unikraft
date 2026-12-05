@@ -16,6 +16,7 @@
 
 #if CONFIG_LIBUKLOCKSTAT
 
+#include <uk/arch.h>
 #include <uk/init.h>
 #include <uk/sched.h>
 #include <uk/sched_impl.h>
@@ -32,7 +33,15 @@ static const char *const lockstat_names[UK_LS_COUNT] = {
 	[UK_LS_MPI_MBOX]        = "ukmpi mbox lock",
 };
 
-struct uk_lockstat_counter {
+/* Pad one cache line per family: the plain 3-field struct is 24 B,
+ * so unrelated lock families land on shared 64-byte lines and every
+ * acquire bounces that line between cores through the LOCK XADDs
+ * (false sharing). Padding removes the cross-family bouncing. A
+ * per-CPU counter split would also absorb same-family contention
+ * but is a redesign (readers and the dump must sum shards) and is
+ * deliberately out of scope here. [Ticket e3952f3330]
+ */
+struct __align(UK_ARCH_CACHE_LINE_SIZE) uk_lockstat_counter {
 	__u64 acq;
 	__u64 failed;
 	__u64 cycles;
@@ -41,6 +50,9 @@ struct uk_lockstat_counter {
 /* A libatomic fallback could sleep or take an unknown lock in IRQ context. */
 _Static_assert(__atomic_always_lock_free(sizeof(__u64), 0),
 	       "uklockstat requires lock-free 64-bit atomics");
+_Static_assert(sizeof(struct uk_lockstat_counter) ==
+	       UK_ARCH_CACHE_LINE_SIZE,
+	       "uklockstat counters must be one cache line each");
 static struct uk_lockstat_counter lockstat_counters[UK_LS_COUNT];
 
 void uk_lockstat_add(int id, __u64 acquire_cycles, int failed)
