@@ -200,7 +200,8 @@ config LIBUKBOOT_INITSECONDARY
 config LIBUKBOOT_SECONDARY_IDLE_HALT
 	bool "Park idle secondary CPUs (halt instead of busy-yield)"
 	depends on HAVE_SMP && LIBUKBOOT_INITSECONDARY
-	default y
+	default y if KVM_X86_LAPIC_ONESHOT || !PLAT_KVM || !ARCH_X86_64
+	default n
 	help
 	  When a secondary CPU has nothing runnable, park its "init"
 	  context so the scheduler selects its idle thread, which halts
@@ -210,10 +211,20 @@ config LIBUKBOOT_SECONDARY_IDLE_HALT
 	  thread near 100% even with no work (ticket 8d3389743a). The idle
 	  path halts on a bounded poll deadline that also drains the
 	  cross-CPU inbox and retries a work steal, so a secondary must be
-	  able to wake on that deadline: enable
-	  CONFIG_KVM_X86_LAPIC_ONESHOT (the i8254 tick reaches only the
-	  boot CPU). Disable to restore the always-hot secondary that
-	  busy-yields between hand-offs.
+	  able to wake on that deadline by itself.
+	  This defaults to y only where such a per-core wake source
+	  exists: with CONFIG_KVM_X86_LAPIC_ONESHOT=y on KVM x86_64 (the
+	  i8254 tick reaches only the boot CPU, and uk_sched_kick_cpu()
+	  deliberately sends no IPI, so without the one-shot a halted
+	  secondary stalls silently - inbox drains, affinity migrations,
+	  sleep-queue expiries and steal retries all stop, ticket
+	  ee5f64f07f); on ARM every core has its own generic timer; on
+	  Xen each vCPU owns its HYPERVISOR_set_timer_op deadline. A KVM
+	  x86_64 build that leaves the one-shot at n therefore defaults
+	  to the always-hot busy-yielding secondary instead; enable this
+	  option explicitly there only together with the one-shot. The
+	  boot code warns once per secondary if this is on without a KVM
+	  x86_64 per-core wake.
 
 config LIBUKBOOT_MAINTHREAD
 	bool "Run application main in own thread"
