@@ -572,8 +572,42 @@ static __noreturn void uk_secondary_entry(struct uk_lcpu *this_lcpu)
 
 	uk_lcpu_enable_irq();
 
+#if CONFIG_LIBUKBOOT_SECONDARY_IDLE_HALT
+	/*
+	 * Hand this CPU over to its halting idle thread instead of
+	 * busy-yielding here. [Ticket 8d3389743a]
+	 *
+	 * The bare `while (1) uk_sched_yield()` left this context - the
+	 * scheduler's always-runnable "init" thread - as schedule()'s
+	 * fallback pick on every pass (the `next = prev` branch), so the
+	 * core re-entered the scheduler in a tight loop and its QEMU vCPU
+	 * thread burned a full host core even with no work. It also meant
+	 * the halting `idle_thread_fn` never ran on a secondary: only the
+	 * BSP ever halted (it parks its own init context on the shutdown
+	 * semaphore, so its scheduler falls back to the idle thread, which
+	 * halts with a bounded poll deadline - the path that drains the
+	 * cross-CPU inbox and retries a work steal). Do the same here:
+	 * block this init context and yield once. With `prev` blocked and
+	 * nothing else runnable, schedule() picks the idle thread, which
+	 * halts the core on its bounded deadline; when a real thread lands
+	 * here the idle thread yields to it, and when the queues empty it
+	 * re-halts. The init context stays blocked (nothing wakes it), so
+	 * the core is driven only by real threads plus the halting idle
+	 * thread - which is what drops its host CPU usage toward zero on
+	 * a quiet CPU. A KVM x86 secondary gets no i8254 tick (the timer
+	 * is routed to the boot CPU), so honouring that bounded deadline
+	 * needs the per-vCPU LAPIC one-shot wake,
+	 * CONFIG_KVM_X86_LAPIC_ONESHOT; without it a halted secondary would
+	 * never re-poll its inbox or retry a steal.
+	 */
+	while (1) {
+		uk_thread_block(uk_thread_current());
+		uk_sched_yield();
+	}
+#else
 	while (1)
 		uk_sched_yield();
+#endif
 }
 
 static void secondary_cpus_init(struct uk_alloc *a)

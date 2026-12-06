@@ -197,6 +197,24 @@ config LIBUKBOOT_INITSECONDARY
 	  (thread-safe) heap; per-core heap partitions, if carved,
 	  stay reserved for the application.
 
+config LIBUKBOOT_SECONDARY_IDLE_HALT
+	bool "Park idle secondary CPUs (halt instead of busy-yield)"
+	depends on HAVE_SMP && LIBUKBOOT_INITSECONDARY
+	default y
+	help
+	  When a secondary CPU has nothing runnable, park its "init"
+	  context so the scheduler selects its idle thread, which halts
+	  the core instead of busy-yielding it in the init context forever.
+	  A bare busy-yield keeps the always-runnable init thread as the
+	  scheduler's fallback pick, so every secondary pegs its host vCPU
+	  thread near 100% even with no work (ticket 8d3389743a). The idle
+	  path halts on a bounded poll deadline that also drains the
+	  cross-CPU inbox and retries a work steal, so a secondary must be
+	  able to wake on that deadline: enable
+	  CONFIG_KVM_X86_LAPIC_ONESHOT (the i8254 tick reaches only the
+	  boot CPU). Disable to restore the always-hot secondary that
+	  busy-yields between hand-offs.
+
 config LIBUKBOOT_MAINTHREAD
 	bool "Run application main in own thread"
 	depends on LIBUKBOOT_INITSCHED && LIBUKBOOT_INITALLOC
