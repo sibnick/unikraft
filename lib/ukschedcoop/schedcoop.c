@@ -298,7 +298,19 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
  * with this CPU's `qlock` not held; interrupts off by the caller.
  * Returns non-zero if a thread landed on this scheduler.
  */
-static int schedcoop_dbg_no_steal = 0;
+/* CONTROL: steal OFF by default. Hardware bisection (ticket cd32a82a39,
+ * spot c6i.xlarge, wrk -t8 -c64 60s, stock 3c6b170 app) proved the
+ * work-stealing machinery (INTRO 6b26dcfb, first buildable 11352561) is
+ * the ENA sustained-load datapath regression: #28 serves 34,923/35,160
+ * req/60s clean, #30 wedges at 20,576 + 62 read errors with connection
+ * death on the next cell, and #32 crashes the zero-load boot on the
+ * steal_to queued-state assert. Real ENA MSI-X wake timing relinks
+ * queue state between the steal dequeue and the move; the posix-only
+ * filters do not remove the IRQ-masked scan path that starves ENA queue
+ * interrupts under load. Keep steal off until the steal/wake race is
+ * fixed properly.
+ */
+static int schedcoop_dbg_no_steal = 1;
 
 static int schedcoop_try_steal(struct schedcoop *c)
 {
@@ -692,12 +704,12 @@ static void schedcoop_schedule(struct uk_sched *s)
 		 */
 		if (!next->started)
 			uk_lcpu_restore_irqf(flags);
-		/* [Ticket 8921c68fee] The next thread may run in an
-		 * address space whose mappings other CPUs changed while
-		 * this CPU was halted (skipped by IPI shootdown) or
-		 * IRQ-masked: drop stale TLB entries before handing the
-		 * CPU to user code.
-		 */
+			/* [Ticket 8921c68fee] The next thread may run in an
+			 * address space whose mappings other CPUs changed while
+			 * this CPU was halted (skipped by IPI shootdown) or
+			 * IRQ-masked: drop stale TLB entries before handing the
+			 * CPU to user code.
+			 */
 #if CONFIG_LIBUKPAGING
 		uk_paging_tlb_self_fence();
 #endif /* CONFIG_LIBUKPAGING */
