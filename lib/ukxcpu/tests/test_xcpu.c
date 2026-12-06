@@ -1145,9 +1145,10 @@ UK_TESTCASE(ukxcpu, test_all_to_all)
 UK_TESTCASE(ukxcpu, test_stats_per_cpu)
 {
 	struct uk_xcpu_stats st0, st1, c0[XC_NCPUS], c1[XC_NCPUS];
+	struct uk_xcpu_stats p0[XC_NCPUS], p1[XC_NCPUS];
 	struct uk_xcpu_stats sum;
 	unsigned int nw = 0, cpu;
-	__u64 cum;
+	__u64 cum, h0p, h0c, h1p, h1c;
 
 	xc_setup();
 	if (xc_skip_up()) {
@@ -1171,6 +1172,12 @@ UK_TESTCASE(ukxcpu, test_stats_per_cpu)
 	UK_TEST_EXPECT_SNUM_EQ(xwait_u64(&w_pinned, (__u64)xc_ncpu, XTEST_TMO),
 			       0);
 
+	/* Read rows before and after each aggregate: only `halts` moves
+	 * after the barrier (idle path, not traffic), so bracket it.
+	 * [Ticket 1d3b822b00]
+	 */
+	for (cpu = 0; cpu < XC_NCPUS; cpu++)
+		UK_TEST_EXPECT_SNUM_EQ(uk_xcpu_get_cpu_stats(cpu, &p0[cpu]), 0);
 	uk_xcpu_get_stats(&st0);
 	for (cpu = 0; cpu < XC_NCPUS; cpu++)
 		UK_TEST_EXPECT_SNUM_EQ(uk_xcpu_get_cpu_stats(cpu, &c0[cpu]), 0);
@@ -1185,6 +1192,8 @@ UK_TESTCASE(ukxcpu, test_stats_per_cpu)
 	 */
 	UK_TEST_EXPECT_SNUM_EQ(stop_workers(xc_ncpu), 0);
 
+	for (cpu = 0; cpu < XC_NCPUS; cpu++)
+		UK_TEST_EXPECT_SNUM_EQ(uk_xcpu_get_cpu_stats(cpu, &p1[cpu]), 0);
 	uk_xcpu_get_stats(&st1);
 	for (cpu = 0; cpu < XC_NCPUS; cpu++)
 		UK_TEST_EXPECT_SNUM_EQ(uk_xcpu_get_cpu_stats(cpu, &c1[cpu]), 0);
@@ -1207,12 +1216,30 @@ UK_TESTCASE(ukxcpu, test_stats_per_cpu)
 		sum.notify_recovered +=
 		    c1[cpu].notify_recovered - c0[cpu].notify_recovered;
 	}
+	h0p = h0c = h1p = h1c = 0;
+	for (cpu = 0; cpu < XC_NCPUS; cpu++) {
+		h0p += p0[cpu].halts;
+		h0c += c0[cpu].halts;
+		h1p += p1[cpu].halts;
+		h1c += c1[cpu].halts;
+	}
 	UK_TEST_EXPECT(st1.sent - st0.sent == sum.sent);
 	UK_TEST_EXPECT(st1.overflowed - st0.overflowed == sum.overflowed);
 	UK_TEST_EXPECT(st1.drained - st0.drained == sum.drained);
 	UK_TEST_EXPECT(st1.ipi_sent - st0.ipi_sent == sum.ipi_sent);
 	UK_TEST_EXPECT(st1.ipi_rx - st0.ipi_rx == sum.ipi_rx);
-	UK_TEST_EXPECT(st1.halts - st0.halts == sum.halts);
+	/* `halts` is bumped by the idle path (uk_xcpu_halt_pre), not the
+	 * transport, so unlike the delivery-driven fields it keeps advancing
+	 * after stop_workers(): an exact delta match across two independent
+	 * read passes (get_stats sums the rows in its own loop, the rows are
+	 * read again here) is unsound once idle CPUs actually halt. Check the
+	 * aggregate delta as a monotonic range bracketed by the row reads on
+	 * either side of each aggregate read: [h1p-h0c, h1c-h0p]. A lost or
+	 * double-counted row still falls outside it.
+	 * [Ticket 1d3b822b00]
+	 */
+	UK_TEST_EXPECT(st1.halts - st0.halts >= h1p - h0c &&
+		       st1.halts - st0.halts <= h1c - h0p);
 	UK_TEST_EXPECT(st1.notify_failed - st0.notify_failed ==
 		       sum.notify_failed);
 	UK_TEST_EXPECT(st1.notify_recovered - st0.notify_recovered ==
