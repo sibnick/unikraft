@@ -600,6 +600,22 @@ static __noreturn void uk_secondary_entry(struct uk_lcpu *this_lcpu)
 	 * CONFIG_KVM_X86_LAPIC_ONESHOT; without it a halted secondary would
 	 * never re-poll its inbox or retry a steal.
 	 */
+	/*
+	 * Loud guard: Kconfig defaults this park to n unless a per-core wake
+	 * source exists [Ticket ee5f64f07f]; reaching here with
+	 * CONFIG_KVM_X86_LAPIC_ONESHOT off on KVM x86_64 means it was forced
+	 * on by hand. The i8254 tick reaches only cpu 0 and
+	 * `uk_sched_kick_cpu()` deliberately sends no IPI, so the bounded
+	 * idle deadline of this core would never fire again: name the trap
+	 * once per secondary on the console instead of stalling silently.
+	 * Use uk_pr_err, not uk_pr_warn: the default build level is ERR, so
+	 * a WARN would be compiled out entirely (lib/ukprint print.h).
+	 */
+#if CONFIG_ARCH_X86_64 && CONFIG_PLAT_KVM && !CONFIG_KVM_X86_LAPIC_ONESHOT
+	uk_pr_err("ukboot: cpu %u halts on idle (CONFIG_LIBUKBOOT_SECONDARY_IDLE_HALT=y) but has no per-CPU wake source: the i8254 tick reaches only cpu 0 and CONFIG_KVM_X86_LAPIC_ONESHOT is off. This core can stall silently (inbox drains, affinity migrations, sleep expiries and steal retries stop). Set CONFIG_LIBUKBOOT_SECONDARY_IDLE_HALT=n (busy-yield) or CONFIG_KVM_X86_LAPIC_ONESHOT=y.\n",
+		  cpu);
+#endif /* CONFIG_ARCH_X86_64 && CONFIG_PLAT_KVM && !KVM_X86_LAPIC_ONESHOT */
+
 	while (1) {
 		uk_thread_block(uk_thread_current());
 		uk_sched_yield();
