@@ -312,11 +312,15 @@ void uk_sched_kick_cpu(int cpu);
  * but honors an explicit destination.
  *
  * The caller must have taken `thread` out of its scheduler's run or
- * sleep queue (it owns the `queue` link, `queued == NONE`), must hold
- * the migration lock, and must run with interrupts off. The migration
- * lock held across dequeue and move is what closes the window against
- * cross-CPU wakes: without it a wake landing between the two would
- * re-link the thread on the source while the move transfers ownership.
+ * sleep queue and marked it `UK_THREAD_QUEUED_STEAL` for the whole
+ * window (`queued` names the caller as the sole owner of the `queue`
+ * link), must hold the migration lock, and must run with interrupts
+ * off. The migration lock held across dequeue and move keeps every
+ * locked relink path (wakes, affinity moves, terminate) out of the
+ * window; the STEAL marker makes the window safe even against a relink
+ * that skipped the lock: such a relink consumes the wake and performs
+ * no list operation on a steal-owned thread instead of re-queueing it
+ * while the move transfers ownership. [Ticket 839d290d]
  *
  * @return
  *   - (0):  Moved onto `dst`

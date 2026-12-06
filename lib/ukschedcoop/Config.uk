@@ -7,3 +7,8 @@ config LIBUKSCHEDCOOP
 	# [Ticket 8921c68fee] The SMP scheduler drives ukpaging's TLB
 	# epoch fence (ack pending shootdowns at every schedule()/halt).
 	# Pull in ukpaging so those symbols always exist in an SMP build.
+
+config LIBUKSCHEDCOOP_TEST
+	bool "Enable tests"
+	default n
+	select LIBUKTEST
