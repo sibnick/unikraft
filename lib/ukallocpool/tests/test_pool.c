@@ -272,6 +272,135 @@ UK_TESTCASE(ukallocpool, test_obj_in_arena)
 	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p), (long)max);
 }
 
+/*
+ * Regression case for ticket b244dd1987: p->obj_len is ALIGN_UP(obj_len,
+ * obj_align) and only guaranteed to be a multiple of obj_align, not a
+ * power of two. The arena check's slot-stride predicate used IS_ALIGNED(),
+ * which is bitwise and only valid on powers of two, so legitimate slots of
+ * a non-power-of-two stride pool were rejected: under
+ * CONFIG_LIBUKALLOCPOOL_SANITY=y a plain take()/return() churn of such a
+ * pool tripped UK_ASSERT in _assert_obj_in_arena() on the first non-slot-0
+ * return. uk_netbuf-class pools (obj_len 1536, align 8) hit exactly this.
+ *
+ * The churn comes first on purpose: on an unfixed SANITY=y build it hits
+ * the UK_ASSERT verbatim (serial CRASH, the ticket's claim), while an
+ * unfixed non-SANITY build falls through to the predicate checks below
+ * and reports the plain test failures.
+ */
+#define NP2_ALIGN 8
+#define NP2_LEN_1536 1536
+#define NP2_LEN_24 24
+static char np2_arena[16384] __align(4096);
+
+UK_TESTCASE(ukallocpool, test_obj_stride_npow2)
+{
+	struct uk_allocpool *p;
+	void *objs[4], *first;
+	__sz obj_len;
+	unsigned int i, k, max;
+	__uptr top;
+
+	/* --- 1536 B objects, 8 B alignment: stride 0x600, not pow2 --- */
+	p = uk_allocpool_init(np2_arena, sizeof(np2_arena), NP2_LEN_1536,
+			      NP2_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+	obj_len = uk_allocpool_objlen(p);
+	UK_TEST_EXPECT_SNUM_EQ((long)obj_len, NP2_LEN_1536);
+	UK_TEST_EXPECT(!POWER_OF_2(obj_len));
+	max = uk_allocpool_maxcount(p);
+	UK_TEST_EXPECT_SNUM_GE((long)max, 4);
+
+	/* Normal churn on the owner CPU: take 4 slots, return them in
+	 * slot order. Slot 0 (offset 0) passed the old bitwise check;
+	 * slot 1 (offset 1536) fails it: (0x600 & ~0x5FF) == 0x200 !=
+	 * 0x600. Unfixed + SANITY=y: UK_ASSERT fires on the obj[1]
+	 * return. Unfixed + no SANITY: execution reaches the checks
+	 * below. [Ticket b244dd1987]
+	 */
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_take_batch(p, objs, 4), 4);
+	first = objs[0];
+	UK_TEST_EXPECT_SNUM_EQ((__uptr)((char *)objs[1] - (char *)first),
+			       (long)NP2_LEN_1536);
+	for (i = 0; i < 4; i++)
+		uk_allocpool_return(p, objs[i]);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p), (long)max);
+
+	/* The predicate must accept every legitimate slot ... */
+	for (k = 0; k < 4; k++)
+		UK_TEST_EXPECT(uk_allocpool_obj_in_arena(
+		    p, (char *)first + (__sz)k * obj_len));
+	/* ... and still reject addresses aligned to obj_align but off
+	 * the obj_len stride. Note 8 is not a multiple of the 0x600
+	 * stride's low-bit pattern, so the old bitwise check rejected
+	 * some legit slots and this one too: reject the off-stride
+	 * address by construction here, the 24 B pool below shows the
+	 * false-accept direction of the same broken predicate.
+	 */
+	UK_TEST_EXPECT(
+	    !uk_allocpool_obj_in_arena(p, (char *)first + obj_len + NP2_ALIGN));
+
+	/* Upper bound in subtraction form: the last legitimate slot is
+	 * accepted, one slot past the arena end is not.
+	 */
+	UK_TEST_EXPECT(uk_allocpool_obj_in_arena(
+	    p, (char *)first + ((__sz)max - 1) * obj_len));
+	UK_TEST_EXPECT(
+	    !uk_allocpool_obj_in_arena(p, (char *)first + (__sz)max * obj_len));
+
+	/* Near-top address (Defect 2 probe): the predicate is pure
+	 * arithmetic and never dereferences, so an address just below
+	 * UINTPTR_MAX can be fed directly. Request the smallest legal
+	 * object: MIN_OBJ_LEN (sizeof(struct uk_list_head), 16 B on
+	 * 64-bit) clamps the length up to a power-of-two stride, so the
+	 * stride predicate is exact under the old bitwise form too and
+	 * the wrap is the sole deciding check: the last stride address
+	 * before the wrap satisfies every old check (its `+ obj_len`
+	 * sum wraps below POOL_END) and is accepted. Not reachable from
+	 * any real unikraft allocation (the heap sits at low addresses)
+	 * - this is a soundness probe of the public predicate against a
+	 * corrupted caller pointer. [Ticket b244dd1987]
+	 */
+	p = uk_allocpool_init(np2_arena, sizeof(np2_arena), NP2_ALIGN,
+			      NP2_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+	obj_len = uk_allocpool_objlen(p);
+	UK_TEST_EXPECT(POWER_OF_2(obj_len));
+	first = uk_allocpool_take(p);
+	UK_TEST_EXPECT_NOT_NULL(first);
+	top = (__uptr)first +
+	      ((((__uptr) ~0UL - (__uptr)first) / obj_len) * obj_len);
+	UK_TEST_EXPECT(top + obj_len < top); /* the probe really wraps */
+	UK_TEST_EXPECT(!uk_allocpool_obj_in_arena(p, (void *)top));
+	uk_allocpool_return(p, first);
+
+	/* --- 24 B objects, 8 B alignment: stride 24, odd multiple --- */
+	p = uk_allocpool_init(np2_arena, sizeof(np2_arena), NP2_LEN_24,
+			      NP2_ALIGN);
+	UK_TEST_EXPECT_NOT_NULL(p);
+	obj_len = uk_allocpool_objlen(p);
+	UK_TEST_EXPECT_SNUM_EQ((long)obj_len, NP2_LEN_24);
+	UK_TEST_EXPECT(!POWER_OF_2(obj_len));
+
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_take_batch(p, objs, 4), 4);
+	first = objs[0];
+	for (i = 0; i < 4; i++)
+		uk_allocpool_return(p, objs[i]);
+	UK_TEST_EXPECT_SNUM_EQ((long)uk_allocpool_availcount(p),
+			       (long)uk_allocpool_maxcount(p));
+
+	/* Legit slots: the old check rejected slot 1 (24 & ~23 == 8 !=
+	 * 24), slot 2 (48 & ~23 == 32 != 48) and slot 3 (72 & ~23 == 64
+	 * != 72) while accepting slot 4 (96). */
+	for (k = 0; k < 4; k++)
+		UK_TEST_EXPECT(uk_allocpool_obj_in_arena(
+		    p, (char *)first + (__sz)k * obj_len));
+	/* False-accept direction: first + 32 is obj_align-aligned but
+	 * off the 24 B stride, and the old bitwise check ACCEPTED it
+	 * (32 & ~23 == 32). A corrupted pointer landing there sailed
+	 * through the SANITY guard into the free list. */
+	UK_TEST_EXPECT(!uk_allocpool_obj_in_arena(p, (char *)first + 32));
+}
+
 #if CONFIG_HAVE_SMP
 /* Sentinel owner: a CPU index no real CPU can ever have (CPU_MAXCOUNT
  * is tiny), so returns always take the cross-CPU ingress path and the
