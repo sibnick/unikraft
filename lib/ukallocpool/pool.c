@@ -257,11 +257,13 @@ bool uk_allocpool_obj_in_arena(struct uk_allocpool *p, const void *obj)
 {
 	__uptr obj_ptr;
 	__uptr start;
+	__uptr end;
 
 	UK_ASSERT(p);
 
 	obj_ptr = (__uptr)obj;
 	start = (__uptr)ARENA_START(p);
+	end = (__uptr)POOL_END(p);
 
 	if (unlikely(!obj))
 		return false;
@@ -273,7 +275,13 @@ bool uk_allocpool_obj_in_arena(struct uk_allocpool *p, const void *obj)
 	if (obj_ptr < start)
 		return false;
 
-	if (obj_ptr + p->obj_len > (__uptr)POOL_END(p))
+	/* Upper bound in subtraction form: obj_ptr is caller-supplied,
+	 * so the old sum form (obj_ptr + obj_len > end) could wrap near
+	 * UINTPTR_MAX and read as inside the arena. end - start >=
+	 * obj_len always (uk_allocpool_init() guarantees obj_count >= 1)
+	 * so the subtraction below cannot underflow. [Ticket b244dd1987]
+	 */
+	if (obj_ptr - start > end - start - p->obj_len)
 		return false;
 
 	if (!IS_ALIGNED(obj_ptr, p->obj_align))
@@ -282,8 +290,15 @@ bool uk_allocpool_obj_in_arena(struct uk_allocpool *p, const void *obj)
 	/* Slots sit at start + k * obj_len: an address aligned to
 	 * obj_align but off the obj_len stride is between two slots and
 	 * can never have been handed out. [Ticket 4ca1128fb3]
+	 *
+	 * obj_len is ALIGN_UP(obj_len, obj_align) and only guaranteed
+	 * to be a multiple of obj_align, NOT a power of two (e.g. 1536
+	 * with align 8), so the stride test must be a modulo: IS_ALIGNED
+	 * is bitwise and only valid on powers of two - it rejected
+	 * legitimate slots (0x600 & ~0x5FF == 0x200) and accepted
+	 * off-stride ones (32 & ~23 == 32). [Ticket b244dd1987]
 	 */
-	if (!IS_ALIGNED(obj_ptr - start, p->obj_len))
+	if ((obj_ptr - start) % p->obj_len != 0)
 		return false;
 
 	return true;
