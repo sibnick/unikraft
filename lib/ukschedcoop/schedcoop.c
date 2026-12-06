@@ -216,12 +216,23 @@ UK_TAILQ_HEAD(move_list, struct uk_thread);
  *
  * Locking: the whole steal - candidate dequeue, ownership transfer,
  * destination enqueue - runs under the affinity migration lock, the
- * same lock every cross-CPU wake holds, so no wake can relink the
- * candidate onto its source in the window between dequeue and move.
+ * same lock every cross-CPU wake holds, so no locked relink can relink
+ * the candidate onto its source in the window between dequeue and move.
  * Victim `qlock`s are taken strictly below it, matching the
  * migration-lock-outside-`qlock` order the wake path uses; this CPU's
  * own `qlock` is never held here (callers run before their pick's
  * queue-lock section).
+ *
+ * Ownership marker [Ticket 839d290d]: across that window the victim
+ * carries `UK_THREAD_QUEUED_STEAL` - it owns no queue link and the
+ * link belongs to the steal - instead of a bare NONE that nothing else
+ * can tell apart from a thread a relink is free to re-queue. A relink
+ * that arrives without the migration lock (the crash mode hardware
+ * proved at ticket cd32a82a39: ENA MSI-X wake timing landing inside
+ * the dequeue->move window on a scheduler generation whose guards were
+ * not yet complete) sees the marker, consumes the wake deadline, and
+ * performs no list operation: the stale relink is harmless by
+ * construction, not asserted away.
  */
 #define UK_SCHEDCOOP_STEAL_COOLDOWN_NS 20000LL
 
@@ -264,11 +275,24 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 		if (!uk_thread_is_runnable(t) || uk_thread_is_exited(t) ||
 		    uk_thread_is_executing(t) || t->ctx_dirty || !t->started ||
 		    t->migrate_pending ||
-		    /* [Ticket 8921c68fee] Kernel threads only: every
-		     * JVM-corruption death so far involved a migrated
-		     * posix clone thread.
+		    /* Victim set [Ticket 839d290d, design 48629827]:
+		     * only posix process threads that opted in
+		     * (`posix_only == UK_THREAD_POSIX_LIVE`, raised by
+		     * clone.c once the child's TLS and execution
+		     * context exist) may be moved. Kernel threads own
+		     * per-CPU datapath state - per-core stack state,
+		     * per-core heaps, RX-queue pollers - and moving one
+		     * corrupts the state of both cores: the hardware
+		     * bisection of ticket cd32a82a39 proved the
+		     * kernel-inclusive victim set fatal to the ENA RX
+		     * path (sustained-load wedge at tip, boot crash at
+		     * #32). f3be2552 inverted this filter to "kernel
+		     * threads only" while driving the paging epoch
+		     * work; that inversion is the tail-era re-arm the
+		     * bisect could not otherwise explain. Restore the
+		     * documented design (48629827, thread.h).
 		     */
-		    t->posix_only != 0 ||
+		    t->posix_only != UK_THREAD_POSIX_LIVE ||
 		    (t->name && strcmp(t->name, "init") == 0) ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
@@ -276,7 +300,12 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	}
 	if (pick) {
 		UK_TAILQ_REMOVE(&v->run_queue, pick, queue);
-		pick->queued = UK_THREAD_QUEUED_NONE;
+		/* Steal-window ownership: the link belongs to this
+		 * steal until `uk_sched_thread_steal_to()` lands the
+		 * thread; relinks must reject this state. [Ticket
+		 * 839d290d]
+		 */
+		pick->queued = UK_THREAD_QUEUED_STEAL;
 		ukarch_spin_unlock(&v->qlock);
 		uk_lcpu_restore_irqf(flags);
 		return pick;
@@ -292,14 +321,18 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	{
 		if (!t->wakeup_time || t->wakeup_time > now ||
 		    uk_thread_is_exited(t) || t->ctx_dirty || !t->started ||
-		    t->migrate_pending || t->posix_only != 0 ||
+		    t->migrate_pending ||
+		    t->posix_only != UK_THREAD_POSIX_LIVE ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
 		pick = t;
 	}
 	if (pick) {
 		UK_TAILQ_REMOVE(&v->sleep_queue, pick, queue);
-		pick->queued = UK_THREAD_QUEUED_NONE;
+		/* Steal-window ownership, see the run-queue branch.
+		 * [Ticket 839d290d]
+		 */
+		pick->queued = UK_THREAD_QUEUED_STEAL;
 		pick->wakeup_time = 0LL;
 		uk_thread_set_runnable(pick);
 	}
@@ -361,8 +394,6 @@ static int schedcoop_try_steal(struct schedcoop *c)
 		 * `uk_sched_thread_steal_to()`); it cannot get lost.
 		 */
 		rc = uk_sched_thread_steal_to(t, &c->sched);
-		{
-		}
 		if (rc == 0)
 			moved = 1;
 		break;
@@ -889,12 +920,16 @@ void schedcoop_thread_woken_ops(struct uk_sched *s, struct uk_thread *t)
 	/* This is the cross-CPU wake path the queue lock exists for. */
 	flags = uk_lcpu_save_irqf();
 	ukarch_spin_lock(&c->qlock);
-	if (t->queued == UK_THREAD_QUEUED_MOVE) {
-		/* Mid affinity move (or parked for one): the thread
-		 * belongs to no queue right now, its links are owned by
-		 * the move. Consume the deadline so the destination
-		 * re-queues it runnable when it lands, but touch no
-		 * list.
+	if (t->queued == UK_THREAD_QUEUED_MOVE ||
+	    t->queued == UK_THREAD_QUEUED_STEAL) {
+		/* Mid affinity move (or parked for one), or inside a
+		 * work-steal window: the thread belongs to no queue
+		 * right now, its link is owned by the mover. Consume
+		 * the deadline so the destination re-queues it runnable
+		 * when it lands, but touch no list. The STEAL case is
+		 * what makes a relink that skipped the migration lock
+		 * harmless instead of corrupting queued-state in the
+		 * steal's dequeue->move window. [Ticket 839d290d]
 		 */
 		t->wakeup_time = 0LL;
 	} else {
