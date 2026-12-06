@@ -1236,10 +1236,22 @@ UK_TESTCASE(ukxcpu, test_stats_per_cpu)
 	 * aggregate delta as a monotonic range bracketed by the row reads on
 	 * either side of each aggregate read: [h1p-h0c, h1c-h0p]. A lost or
 	 * double-counted row still falls outside it.
-	 * [Ticket 1d3b822b00]
+	 * [Ticket 8d3389743a]
+	 *
+	 * Write the bracket without unsigned subtraction on either
+	 * side: with __u64 counters, `a - b >= c - d` silently wraps if
+	 * a counter ever regressed (which is exactly the bug class this
+	 * check exists to catch), and a wrapped lower bound passes
+	 * vacuously. The rows and the aggregate are monotone across
+	 * their read passes, so check the monotonicity explicitly and
+	 * compare the equivalent integer relation via cross-addition,
+	 * whose 2^64 headroom no realistic halt count reaches.
+	 * [Ticket 7b247c4eac]
 	 */
-	UK_TEST_EXPECT(st1.halts - st0.halts >= h1p - h0c &&
-		       st1.halts - st0.halts <= h1c - h0p);
+	UK_TEST_EXPECT(st1.halts >= st0.halts && h1p >= h0c &&
+		       h1c >= h0p);
+	UK_TEST_EXPECT(st1.halts + h0c >= st0.halts + h1p &&
+		       st1.halts + h0p <= st0.halts + h1c);
 	UK_TEST_EXPECT(st1.notify_failed - st0.notify_failed ==
 		       sum.notify_failed);
 	UK_TEST_EXPECT(st1.notify_recovered - st0.notify_recovered ==

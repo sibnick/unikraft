@@ -370,8 +370,20 @@ int uk_sched_thread_steal_to(struct uk_thread *thread, struct uk_sched *dst)
 	UK_ASSERT(uk_thread_is_runnable(thread));
 	UK_ASSERT(thread->queued == UK_THREAD_QUEUED_STEAL);
 
-	if (!thread->sched || thread->sched == dst)
-		return 1;
+	/* The source scheduler is pinned for the whole steal window:
+	 * the caller picked `thread` off a *different* scheduler's queue
+	 * (try_steal skips its own) under the migration lock and holds
+	 * that lock from the STEAL-marked dequeue through this move, so
+	 * no rehome, move or free path can have touched thread->sched
+	 * meanwhile - it names the source queue's owner, which is not
+	 * `dst`. The old `return 1` for a violated shape was unreachable
+	 * for every caller and, unlike a move_thread() failure (which
+	 * re-queues on the source), it would have leaked the thread
+	 * unqueued and STEAL-marked. State the invariant where the
+	 * contract lives; move_thread() below asserts the same.
+	 * [Ticket 7b247c4eac]
+	 */
+	UK_ASSERT(thread->sched && thread->sched != dst);
 
 	return move_thread(thread, dst, true);
 }
