@@ -585,12 +585,14 @@ static int vmem_vma_split_vmas(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	return 0;
 }
 
-/* Argument list is empty to accept (and ignore) any number of args.
- *
- * Do not convert to `uk_vma_op_deny(void)` no matter how much your static code
- * checker screams at you.
- */
-int uk_vma_op_deny()
+int uk_vma_op_deny_split(struct uk_vma *vma __unused, __vaddr_t vaddr __unused,
+			 struct uk_vma **new_vma __unused)
+{
+	return -EPERM;
+}
+
+int uk_vma_op_deny_merge(struct uk_vma *vma __unused,
+			 struct uk_vma *next __unused)
 {
 	return -EPERM;
 }
