@@ -119,6 +119,11 @@ ldmxcsr_rval_addr:
 	testl	$(UK_ARCH_X86_64_CPUID7_EBX_AVX512F), %ebx
 	jz	\fail_label
 
+	/* XGETBV/XSETBV raise #UD unless CR4.OSXSAVE is set */
+	movq	%cr4, %rdi
+	testl	$(UK_ARCH_X86_64_CR4_OSXSAVE), %edi
+	jz	\fail_label
+
 	movq	%rcx, %rdi
 	xorl	%ecx, %ecx
 	xgetbv
