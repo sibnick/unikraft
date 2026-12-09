@@ -1,0 +1,33 @@
+$(eval $(call addlib_s,libmimalloc,$(CONFIG_LIBMIMALLOC)))
+
+# Public frontend header only; vendored headers stay private to the lib
+CINCLUDES-$(CONFIG_LIBMIMALLOC)	+= -I$(LIBMIMALLOC_BASE)/include
+CXXINCLUDES-$(CONFIG_LIBMIMALLOC)	+= -I$(LIBMIMALLOC_BASE)/include
+
+# Vendored mimalloc build flags (library mode, kernel tuning):
+#  - MI_UNIKRAFT: selects src/prim/unikraft/prim.c in prim.c (port patch)
+#  - MI_SECURE/MI_DEBUG off: no guard pages, no assertions in the hot path
+#  - -include uk_compat.h: thread-id hook before mimalloc's prim.h
+#  - compat/include adds the kernel <stdatomic.h> shim (-nostdinc build)
+LIBMIMALLOC_CFLAGS-y += -I$(LIBMIMALLOC_BASE)/mimalloc/include
+LIBMIMALLOC_CFLAGS-y += -I$(LIBMIMALLOC_BASE)/mimalloc/src
+LIBMIMALLOC_CFLAGS-y += -I$(LIBMIMALLOC_BASE)/compat/include
+LIBMIMALLOC_CFLAGS-y += -include $(LIBMIMALLOC_BASE)/uk_compat.h
+LIBMIMALLOC_CFLAGS-y += -DMI_UNIKRAFT=1 -DMI_SECURE=0 -DMI_DEBUG=0 -DNDEBUG
+# Segments: the upstream default 32 MiB is huge for a physically-backed
+# unikernel heap. 4 MiB is the minimum this release allows (commit-mask
+# granularity); it maps to order-10 buddy chunks: cheap to find, natural
+# TLB entries, pulled on demand per thread heap.
+LIBMIMALLOC_CFLAGS-y += -DMI_SEGMENT_SHIFT=22
+# Vendored sources keep upstream formatting and warn loudly under the
+# kernel's -Wextra; keep the noise out of our own tree, not upstream.
+LIBMIMALLOC_CFLAGS-y += -Wno-unused-function -Wno-unused-parameter
+LIBMIMALLOC_CFLAGS-y += -Wno-missing-field-initializers
+LIBMIMALLOC_CFLAGS-y += -Wno-address-of-packed-member
+
+LIBMIMALLOC_SRCS-y += $(LIBMIMALLOC_BASE)/mi_lib.c
+LIBMIMALLOC_SRCS-y += $(LIBMIMALLOC_BASE)/ukmimalloc.c
+
+ifneq ($(filter y,$(CONFIG_LIBMIMALLOC_TEST) $(CONFIG_LIBUKTEST_ALL)),)
+	LIBMIMALLOC_SRCS-y += $(LIBMIMALLOC_BASE)/tests/test_mimalloc.c
+endif

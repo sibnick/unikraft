@@ -258,12 +258,17 @@ static inline bool uk_thread_in_waitq(struct uk_thread *thread)
 /* Values for `struct uk_thread.queued`: which scheduler list currently
  * links the thread's `queue` entry, or marks it as in-flight through a
  * migration inbox (chained through `queue.tqe_next` by the affinity
- * code until the destination CPU drains it). [Ticket 0b5fc23821]
+ * code until the destination CPU drains it), or names the work-steal in
+ * progress that owns the link between the steal's dequeue and its move.
+ * [Ticket 0b5fc23821, Ticket 839d290d]
  */
 #define UK_THREAD_QUEUED_NONE 0	 /* belongs to no queue */
 #define UK_THREAD_QUEUED_RUN 1	 /* on the scheduler's run queue */
 #define UK_THREAD_QUEUED_SLEEP 2 /* on the scheduler's sleep queue */
 #define UK_THREAD_QUEUED_MOVE 3	 /* mid affinity move / inbox */
+#define UK_THREAD_QUEUED_STEAL 4 /* dequeued by work stealing, link owned
+				  * by the steal until the move lands
+				  */
 
 #define uk_thread_is_exited(t) ((t)->flags & UK_THREADF_EXITED)
 #define uk_thread_is_runnable(t)                                               \

@@ -51,9 +51,15 @@
 #include <uk/atomic.h>
 #include <uk/arch/spinlock.h>
 #include <uk/sched_impl.h>
+#if CONFIG_LIBUKLOCKSTAT
+#include <uk/lockstat.h>
+#endif
 #if CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKXCPU
+#include <uk/xcpu.h>
+#endif /* CONFIG_LIBUKXCPU */
 #include <uk/schedcoop.h>
 #include <uk/essentials.h>
 #include <string.h>
@@ -166,7 +172,16 @@ static void schedcoop_runq_requeue(struct schedcoop *c, struct uk_thread *t)
 	unsigned long flags;
 
 	flags = uk_lcpu_save_irqf();
+#if CONFIG_LIBUKLOCKSTAT
+	/* Representative qlock site: the cross-CPU wake requeue. This is
+	 * the path a producer on another CPU hits when it feeds cpu0's run
+	 * queue, so its contention is the sched wake-contention signal.
+	 * [Ticket afeafc9837]
+	 */
+	uk_lockstat_spin_lock(&c->qlock, UK_LS_SCHED_QLOCK);
+#else
 	ukarch_spin_lock(&c->qlock);
+#endif
 	UK_ASSERT(t->queued == UK_THREAD_QUEUED_NONE ||
 		  t->queued == UK_THREAD_QUEUED_MOVE);
 	UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
@@ -201,12 +216,23 @@ UK_TAILQ_HEAD(move_list, struct uk_thread);
  *
  * Locking: the whole steal - candidate dequeue, ownership transfer,
  * destination enqueue - runs under the affinity migration lock, the
- * same lock every cross-CPU wake holds, so no wake can relink the
- * candidate onto its source in the window between dequeue and move.
+ * same lock every cross-CPU wake holds, so no locked relink can relink
+ * the candidate onto its source in the window between dequeue and move.
  * Victim `qlock`s are taken strictly below it, matching the
  * migration-lock-outside-`qlock` order the wake path uses; this CPU's
  * own `qlock` is never held here (callers run before their pick's
  * queue-lock section).
+ *
+ * Ownership marker [Ticket 839d290d]: across that window the victim
+ * carries `UK_THREAD_QUEUED_STEAL` - it owns no queue link and the
+ * link belongs to the steal - instead of a bare NONE that nothing else
+ * can tell apart from a thread a relink is free to re-queue. A relink
+ * that arrives without the migration lock (the crash mode hardware
+ * proved at ticket cd32a82a39: ENA MSI-X wake timing landing inside
+ * the dequeue->move window on a scheduler generation whose guards were
+ * not yet complete) sees the marker, consumes the wake deadline, and
+ * performs no list operation: the stale relink is harmless by
+ * construction, not asserted away.
  */
 #define UK_SCHEDCOOP_STEAL_COOLDOWN_NS 20000LL
 
@@ -249,11 +275,24 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 		if (!uk_thread_is_runnable(t) || uk_thread_is_exited(t) ||
 		    uk_thread_is_executing(t) || t->ctx_dirty || !t->started ||
 		    t->migrate_pending ||
-		    /* [Ticket 8921c68fee] Kernel threads only: every
-		     * JVM-corruption death so far involved a migrated
-		     * posix clone thread.
+		    /* Victim set [Ticket 839d290d, design 48629827]:
+		     * only posix process threads that opted in
+		     * (`posix_only == UK_THREAD_POSIX_LIVE`, raised by
+		     * clone.c once the child's TLS and execution
+		     * context exist) may be moved. Kernel threads own
+		     * per-CPU datapath state - per-core stack state,
+		     * per-core heaps, RX-queue pollers - and moving one
+		     * corrupts the state of both cores: the hardware
+		     * bisection of ticket cd32a82a39 proved the
+		     * kernel-inclusive victim set fatal to the ENA RX
+		     * path (sustained-load wedge at tip, boot crash at
+		     * #32). f3be2552 inverted this filter to "kernel
+		     * threads only" while driving the paging epoch
+		     * work; that inversion is the tail-era re-arm the
+		     * bisect could not otherwise explain. Restore the
+		     * documented design (48629827, thread.h).
 		     */
-		    t->posix_only != 0 ||
+		    t->posix_only != UK_THREAD_POSIX_LIVE ||
 		    (t->name && strcmp(t->name, "init") == 0) ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
@@ -261,7 +300,12 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	}
 	if (pick) {
 		UK_TAILQ_REMOVE(&v->run_queue, pick, queue);
-		pick->queued = UK_THREAD_QUEUED_NONE;
+		/* Steal-window ownership: the link belongs to this
+		 * steal until `uk_sched_thread_steal_to()` lands the
+		 * thread; relinks must reject this state. [Ticket
+		 * 839d290d]
+		 */
+		pick->queued = UK_THREAD_QUEUED_STEAL;
 		ukarch_spin_unlock(&v->qlock);
 		uk_lcpu_restore_irqf(flags);
 		return pick;
@@ -277,14 +321,18 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	{
 		if (!t->wakeup_time || t->wakeup_time > now ||
 		    uk_thread_is_exited(t) || t->ctx_dirty || !t->started ||
-		    t->migrate_pending || t->posix_only != 0 ||
+		    t->migrate_pending ||
+		    t->posix_only != UK_THREAD_POSIX_LIVE ||
 		    !uk_thread_affinity_allows(t, cpu))
 			continue;
 		pick = t;
 	}
 	if (pick) {
 		UK_TAILQ_REMOVE(&v->sleep_queue, pick, queue);
-		pick->queued = UK_THREAD_QUEUED_NONE;
+		/* Steal-window ownership, see the run-queue branch.
+		 * [Ticket 839d290d]
+		 */
+		pick->queued = UK_THREAD_QUEUED_STEAL;
 		pick->wakeup_time = 0LL;
 		uk_thread_set_runnable(pick);
 	}
@@ -346,8 +394,6 @@ static int schedcoop_try_steal(struct schedcoop *c)
 		 * `uk_sched_thread_steal_to()`); it cannot get lost.
 		 */
 		rc = uk_sched_thread_steal_to(t, &c->sched);
-		{
-		}
 		if (rc == 0)
 			moved = 1;
 		break;
@@ -376,6 +422,23 @@ static void schedcoop_schedule(struct uk_sched *s)
 #if CONFIG_LIBUKPAGING
 	uk_paging_tlb_self_fence();
 #endif /* CONFIG_LIBUKPAGING */
+
+	/* Drain point 1/3 (cross-CPU transport, lib/ukxcpu): a busy
+	 * target drains messages here, at worst at the next scheduler
+	 * entry. The drain holds no queue lock; uk_xcpu callbacks
+	 * bring their own locks (<uk/xcpu.h> contract), so the queue
+	 * lock discipline of ticket 0b5fc23821 is untouched.
+	 * [Ticket 684061b6f5]
+	 */
+#if CONFIG_LIBUKXCPU
+	if (unlikely(uk_xcpu_work_pending()))
+		uk_xcpu_drain_self();
+	/* Deferred-wake retry (lib/ukxcpu): cheap when nothing is owed;
+	 * picks up coalesced IPIs a previous publish could not raise.
+	 * [Ticket 684061b6f5]
+	 */
+	uk_xcpu_wake_retry();
+#endif /* CONFIG_LIBUKXCPU */
 
 	now = ukplat_monotonic_clock();
 	prev = uk_thread_current();
@@ -412,7 +475,14 @@ static void schedcoop_schedule(struct uk_sched *s)
 		schedcoop_try_steal(c);
 	}
 
+#if CONFIG_LIBUKLOCKSTAT
+	/* Representative qlock site: the per-CPU schedule() pick region.
+	 * [Ticket afeafc9837]
+	 */
+	uk_lockstat_spin_lock(&c->qlock, UK_LS_SCHED_QLOCK);
+#else
 	ukarch_spin_lock(&c->qlock);
+#endif
 
 	/* Examine all sleeping threads.
 	 * Wake up expired ones and find the time when the next timeout expires.
@@ -692,12 +762,12 @@ static void schedcoop_schedule(struct uk_sched *s)
 		 */
 		if (!next->started)
 			uk_lcpu_restore_irqf(flags);
-		/* [Ticket 8921c68fee] The next thread may run in an
-		 * address space whose mappings other CPUs changed while
-		 * this CPU was halted (skipped by IPI shootdown) or
-		 * IRQ-masked: drop stale TLB entries before handing the
-		 * CPU to user code.
-		 */
+			/* [Ticket 8921c68fee] The next thread may run in an
+			 * address space whose mappings other CPUs changed while
+			 * this CPU was halted (skipped by IPI shootdown) or
+			 * IRQ-masked: drop stale TLB entries before handing the
+			 * CPU to user code.
+			 */
 #if CONFIG_LIBUKPAGING
 		uk_paging_tlb_self_fence();
 #endif /* CONFIG_LIBUKPAGING */
@@ -850,12 +920,16 @@ void schedcoop_thread_woken_ops(struct uk_sched *s, struct uk_thread *t)
 	/* This is the cross-CPU wake path the queue lock exists for. */
 	flags = uk_lcpu_save_irqf();
 	ukarch_spin_lock(&c->qlock);
-	if (t->queued == UK_THREAD_QUEUED_MOVE) {
-		/* Mid affinity move (or parked for one): the thread
-		 * belongs to no queue right now, its links are owned by
-		 * the move. Consume the deadline so the destination
-		 * re-queues it runnable when it lands, but touch no
-		 * list.
+	if (t->queued == UK_THREAD_QUEUED_MOVE ||
+	    t->queued == UK_THREAD_QUEUED_STEAL) {
+		/* Mid affinity move (or parked for one), or inside a
+		 * work-steal window: the thread belongs to no queue
+		 * right now, its link is owned by the mover. Consume
+		 * the deadline so the destination re-queues it runnable
+		 * when it lands, but touch no list. The STEAL case is
+		 * what makes a relink that skipped the migration lock
+		 * harmless instead of corrupting queued-state in the
+		 * steal's dequeue->move window. [Ticket 839d290d]
 		 */
 		t->wakeup_time = 0LL;
 	} else {
@@ -896,7 +970,7 @@ static __noreturn void idle_thread_fn(void *argp)
 	struct schedcoop *c = (struct schedcoop *)argp;
 	__nsec now, wake_up_time;
 	struct uk_thread *first;
-	unsigned long flags, ifq;
+	unsigned long flags;
 
 	UK_ASSERT(c);
 
@@ -913,23 +987,27 @@ static __noreturn void idle_thread_fn(void *argp)
 		 *	  thread.
 		 * NOTE:  This idle thread must be non-blocking so that the
 		 *        scheduler has always something to schedule.
-		 * Lock discipline [Ticket 8921c68fee]: the idle loop is
-		 * the only queue-lock user that reaches it with
-		 * interrupts live. Interrupt handlers wake threads
-		 * through the global migration lock and then take this
-		 * scheduler's queue lock; an interrupt landing here
-		 * while the idle thread holds the queue lock would
-		 * spin on locks held by the very code it interrupted,
-		 * and a second CPU's handler waiting for this queue
-		 * lock closes the cycle: a permanent four-CPU
-		 * lockup. Mask interrupts across the section, matching
-		 * every other queue-lock user.
+		 * Lock discipline [Ticket 8921c68fee]: interrupt handlers
+		 * wake threads through the global migration lock and then
+		 * take this scheduler's queue lock; an interrupt landing
+		 * here while the idle thread holds the queue lock would
+		 * spin on locks held by the very code it interrupted, and
+		 * a second CPU's handler waiting for this queue lock
+		 * closes the cycle: a permanent four-CPU lockup. The
+		 * loop-head save above already masks interrupts across
+		 * every queue-lock section of this loop, matching every
+		 * other queue-lock user. [Ticket 7b247c4eac: this scan
+		 * used to carry a nested uk_lcpu_save_irqf()/
+		 * uk_lcpu_restore_irqf() pair of its own, with a comment
+		 * claiming the idle loop reached qlock with interrupts
+		 * live - the upstream loop-head mask (fb7c79653) makes
+		 * that impossible: the nested save could only ever save
+		 * an already-disabled state and its restore was a no-op.
+		 * Removed as redundant.]
 		 */
-		ifq = uk_lcpu_save_irqf();
 		ukarch_spin_lock(&c->qlock);
 		first = UK_TAILQ_FIRST(&c->run_queue);
 		ukarch_spin_unlock(&c->qlock);
-		uk_lcpu_restore_irqf(ifq);
 
 		if (uk_sched_thread_gc(&c->sched) > 0 || first ||
 		    uk_load_n(&c->mbox)) {
@@ -987,7 +1065,37 @@ static __noreturn void idle_thread_fn(void *argp)
 				wake_up_time = cap;
 		}
 
+		/* Decide on the halt deadline first, and only then
+		 * arm the xcpu halt intent: `uk_xcpu_halt_pre()`
+		 * counts an entered halt as soon as the pending hint
+		 * is clear, so calling it on a pass whose deadline
+		 * had already expired counted a halt that was never
+		 * taken and armed an intent the same pass then had
+		 * to unwind. With the decision first, an expired
+		 * pass arms nothing (senders see no stale "halted"
+		 * signal) and counts nothing, and its inbound
+		 * traffic waits only for the schedule-entry drain of
+		 * the `schedcoop_yield()` below - the ordinary
+		 * bound for a busy CPU. [Ticket 004dc02ae4]
+		 *
+		 * Drain point 2/3: on a pass that will halt, the
+		 * last scan before halting, plus the Dekker pairing
+		 * with `uk_xcpu_send()`: either the sender sees this
+		 * CPU's armed halt intent and raises the coalesced
+		 * IPI, or this CPU sees the pending hint and drains
+		 * instead of halting. If traffic keeps arriving, do
+		 * not halt at all: unwind the flags saved at the
+		 * loop head and re-enter the idle loop. [Ticket
+		 * 684061b6f5]
+		 */
 		if (!wake_up_time || wake_up_time > now) {
+#if CONFIG_LIBUKXCPU
+			if (uk_xcpu_halt_pre()) {
+				uk_lcpu_restore_irqf(flags);
+				continue;
+			}
+#endif /* CONFIG_LIBUKXCPU */
+
 			/* [Ticket 8921c68fee] A halted CPU cannot use a
 			 * stale translation, and gating frame recycling
 			 * on its acknowledgment would pin the epoch for
@@ -1013,6 +1121,23 @@ static __noreturn void idle_thread_fn(void *argp)
 
 			/* handle pending events if any */
 			uk_lcpu_irqs_handle_pending();
+
+			/* Drain point 3/3 companion: clear the halt
+			 * intent now that the halt returned and take
+			 * in anything published during the wake race
+			 * (the IPI that woke us drained from the IPI
+			 * handler itself; this catches the messages
+			 * that published after that drain).
+			 * [Ticket 684061b6f5]
+			 */
+#if CONFIG_LIBUKXCPU
+			uk_xcpu_halt_post();
+#endif /* CONFIG_LIBUKXCPU */
+		} else {
+			/* The deadline expired during this pass: no
+			 * halt, and with the intent never armed there
+			 * is nothing to unwind. [Ticket 004dc02ae4]
+			 */
 		}
 
 		uk_lcpu_restore_irqf(flags);
@@ -1096,6 +1221,17 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a, struct uk_alloc *sa,
 		      schedcoop_thread_woken_isr, schedcoop_idle_thread, a, sa,
 		      auxsa, tls_a);
 	c->sched.thread_inbox = schedcoop_thread_inbox;
+
+	/* [Ticket 684061b6f5] Every CPU creates exactly one schedcoop,
+	 * so this brings the cross-CPU transport up on every CPU: the
+	 * first instance registers the coalesced IPI handler, the
+	 * rest are cheap no-ops.
+	 */
+#if CONFIG_LIBUKXCPU
+	if (uk_xcpu_init() != 0)
+		uk_pr_warn("ukxcpu: transport init failed; "
+			   "cross-CPU delivery disabled\n");
+#endif /* CONFIG_LIBUKXCPU */
 
 	/* Add idle thread to the scheduler's thread list */
 	UK_TAILQ_INSERT_TAIL(&c->sched.thread_list, &c->idle, thread_list);

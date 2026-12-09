@@ -105,6 +105,16 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
  *
  * If `lock` evaluates true, it will be released before sleeping with
  * `unlock_fn` and re-acquired after wakeup with `lock_fn`.
+ *
+ * The thread is never linked in `wq` while it runs on the CPU: on
+ * each wakeup its ticket is unlinked before `lock_fn()` re-acquires
+ * `lock`, because `lock_fn()` may itself have to wait on another
+ * queue (uk_rwlock_rlock(), as ukfile's pollq uses it) and a thread
+ * owns only one wait ticket. Re-checking `condition` and re-linking
+ * happen atomically under the queue lock and the re-acquired `lock`,
+ * so a wake-up landing in the unlinked window cannot be lost: the
+ * state change behind it is either visible to `condition` or
+ * happens only after we re-linked. [Ticket 5c8d6c3f46]
  */
 #define _uk_waitq_wait_until(wq, condition, deadline, clock_expr,	\
 			     lock_fn, unlock_fn, lock)			\
@@ -129,7 +139,12 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 			if ((lock))					\
 				unlock_fn((lock));			\
 			uk_sched_yield();				\
-			/* Awoken */					\
+			/* Awoken. Unlink the ticket before re-acquiring	\
+			 * `lock`: lock_fn() may itself queue this thread on	\
+			 * another waitq and we own a single ticket. */	\
+			_uk_waitq_lock((wq), _uk_waitq_flags);		\
+			_uk_waitq_remove(_uk_waitq_current);	\
+			_uk_waitq_unlock((wq), _uk_waitq_flags);	\
 			if ((lock))					\
 				lock_fn((lock));			\
 			_uk_waitq_lock((wq), _uk_waitq_flags);		\
@@ -139,10 +154,10 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 				_uk_waitq_timedout = 1;			\
 				break;					\
 			}						\
-			/* Still need to wait; back to sleep */		\
+			/* Still need to wait; relink, back to sleep */	\
+			_uk_waitq_add((wq), _uk_waitq_current);	\
 		}							\
-		/* No more waiting, remove from queue & exit */		\
-		_uk_waitq_remove(_uk_waitq_current);			\
+		/* Out of the sleep loop; ticket already unlinked */	\
 		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
 		break;							\
 	}								\
@@ -174,14 +189,16 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 	if ((lock))							\
 		unlock_fn((lock));					\
 	uk_sched_yield();						\
-	/* Awoken */							\
-	if ((lock))							\
-		lock_fn((lock));					\
-	_uk_waitq_lock((wq), _uk_waitq_flags);				\
+	/* Awoken. Unlink before re-acquiring `lock`:	\
+	 * `lock_fn()` may itself wait on another queue	\
+	 * and a thread owns only one wait ticket.	\
+	 * [Ticket 5c8d6c3f46] */	\
 	if ((deadline) && ((clock_expr) >= (deadline)))			\
 		_uk_waitq_timedout = 1;					\
 	_uk_waitq_remove(_uk_waitq_current);				\
 	_uk_waitq_unlock((wq), _uk_waitq_flags);			\
+	if ((lock))							\
+		lock_fn((lock));					\
 									\
 	_uk_waitq_timedout;						\
 })

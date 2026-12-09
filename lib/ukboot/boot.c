@@ -44,6 +44,7 @@
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/falloc.h>
 #include <uk/paging.h>
+#include <uk/pt.h>
 #ifdef CONFIG_LIBUKVMEM
 #include <uk/vmem.h>
 #endif /* CONFIG_LIBUKVMEM */
@@ -71,6 +72,11 @@
 #ifndef uk_alloc_init_default
 #define uk_alloc_init_default uk_alloc_init
 #endif
+#if CONFIG_LIBMIMALLOC
+/* Heap-init split: general-purpose mimalloc heap layered on top of the
+ * early heap. [Ticket 26eb5c4d50] */
+#include <uk/mimalloc.h>
+#endif /* CONFIG_LIBMIMALLOC */
 #if CONFIG_LIBUKBOOT_ALLOCSTACK
 #include <uk/allocstack.h>
 #if CONFIG_LIBUKBOOT_ALLOCSTACK_PREMAP_ORDER
@@ -196,8 +202,11 @@ static unsigned int percore_heap_ncores(void)
  * Carve one partition from the largest free memory region for each
  * non-boot core. This function must run before uk_alloc_init() in
  * heap_init(), since the default allocator takes ownership of the
- * remaining free regions afterwards.
+ * remaining free regions afterwards. Only the non-paging heap path
+ * consumes free regions that way; the paging path uses
+ * percore_heap_init_paging() below. [Ticket d826397430]
  */
+#ifndef CONFIG_LIBUKBOOT_HEAP_BASE
 static void percore_heap_init(void)
 {
 	struct ukplat_memregion_desc *md;
@@ -291,6 +300,116 @@ static void percore_heap_init(void)
 		uk_pr_info("ukboot: per-core heap: no partition carved\n");
 	}
 }
+#endif /* !CONFIG_LIBUKBOOT_HEAP_BASE */
+
+#ifdef CONFIG_LIBUKBOOT_HEAP_BASE
+/*
+ * Paging variant of the per-core carve. With CONFIG_LIBUKBOOT_HEAP_BASE
+ * the frame allocator already owns every free page, so the memregion
+ * carve above would double-allocate: ukplat_memregion_alloc() does not
+ * remove frames from the frame allocator, and heap_init() below maps
+ * the default heap straight out of that allocator. Take the partitions
+ * from the frame allocator instead, before heap_init() sizes the
+ * default heap from the remaining free frames.
+ *
+ * The partition frames are reached through the direct map, which
+ * uk_paging_init() maps read-write over all physical memory when
+ * CONFIG_LIBUKPAGING_DIRECTMAP is set. That symbol is architecture
+ * driven (always on for x86_64/arm64); without it the partition
+ * addresses could not be used, so report the feature unavailable
+ * rather than hand out unmapped ranges. [Ticket d826397430]
+ */
+static void percore_heap_init_paging(struct uk_pagetable *pt)
+{
+#if !CONFIG_LIBUKPAGING_DIRECTMAP
+	(void)pt;
+	uk_pr_info("ukboot: per-core heap: not available without the "
+		   "direct map\n");
+#else
+	unsigned int ncores = percore_heap_ncores();
+	__sz part;
+
+	if (ncores < 2)
+		return;
+
+	/* Per-core share of the free frames. Frame allocators hand
+	 * out single aligned power-of-two blocks (the buddy one up to
+	 * CONFIG_LIBUKFALLOCBUDDY_MAX_ALLOC_ORDER), so start from the
+	 * largest power of two not exceeding the share and halve on
+	 * failure until the partition floor is reached. [Ticket
+	 * d826397430]
+	 */
+	part = pt->fa->free_memory / ncores;
+	while (part & (part - 1))
+		part &= part - 1;
+	part = UK_PAL_PAGE_ALIGN_DOWN(part);
+	if (part < UK_PERCORE_HEAP_MIN_SIZE) {
+		uk_pr_info("ukboot: per-core heap disabled: "
+			  "partition size %lu too small\n",
+			(unsigned long)part);
+		return;
+	}
+
+	for (;;) {
+		unsigned int i, taken = 0;
+
+		for (i = 1; i < ncores; i++) {
+			__paddr_t paddr = UK_PAGING_PADDR_ANY;
+			__vaddr_t vaddr;
+			int rc;
+
+			rc = pt->fa->falloc(pt->fa, &paddr,
+					    part >> UK_PAGING_PAGE_SHIFT,
+					    FALLOC_FLAG_ALIGNED);
+			if (unlikely(rc))
+				break;
+
+			vaddr = uk_pt_frame_vaddr(paddr);
+			percore_heap_parts[i - 1].base = (__uptr)vaddr;
+			percore_heap_parts[i - 1].len = part;
+			percore_heap_count = taken = i;
+
+			uk_pr_info("ukboot: per-core heap: partition %u "
+				  "%p+%lu for core %u\n",
+				(unsigned int)(i - 1), (void *)vaddr,
+				(unsigned long)part, (unsigned int)i);
+		}
+		if (taken + 1 == ncores) {
+			uk_pr_info("ukboot: per-core heap: %u partition(s) "
+				  "of %lu bytes for %u core(s); "
+				  "core 0 keeps the default region\n",
+				(unsigned int)taken,
+				(unsigned long)part, ncores);
+			return;
+		}
+
+		/* Carve failed part-way through. Return the taken
+		 * frames and retry with a half-sized partition, or
+		 * give up once that would drop below the floor: the
+		 * default heap then gets the whole remainder.
+		 * [Ticket d826397430]
+		 */
+		uk_pr_warn("ukboot: per-core heap: carve failed for core %u of %u; unwinding\n",
+			   taken + 1, ncores);
+		while (taken > 0) {
+			pt->fa->ffree(pt->fa,
+				      uk_pt_frame_paddr((__vaddr_t)
+					percore_heap_parts[taken - 1].base),
+				      part >> UK_PAGING_PAGE_SHIFT);
+			percore_heap_parts[taken - 1].base = 0;
+			percore_heap_parts[taken - 1].len = 0;
+			taken--;
+		}
+		percore_heap_count = 0;
+		if (part < UK_PERCORE_HEAP_MIN_SIZE * 2) {
+			uk_pr_info("ukboot: per-core heap: no partition carved\n");
+			return;
+		}
+		part >>= 1;
+	}
+#endif /* !CONFIG_LIBUKPAGING_DIRECTMAP */
+}
+#endif /* CONFIG_LIBUKBOOT_HEAP_BASE */
 
 unsigned int uk_percore_heap_count(void)
 {
@@ -453,8 +572,58 @@ static __noreturn void uk_secondary_entry(struct uk_lcpu *this_lcpu)
 
 	uk_lcpu_enable_irq();
 
+#if CONFIG_LIBUKBOOT_SECONDARY_IDLE_HALT
+	/*
+	 * Hand this CPU over to its halting idle thread instead of
+	 * busy-yielding here. [Ticket 8d3389743a]
+	 *
+	 * The bare `while (1) uk_sched_yield()` left this context - the
+	 * scheduler's always-runnable "init" thread - as schedule()'s
+	 * fallback pick on every pass (the `next = prev` branch), so the
+	 * core re-entered the scheduler in a tight loop and its QEMU vCPU
+	 * thread burned a full host core even with no work. It also meant
+	 * the halting `idle_thread_fn` never ran on a secondary: only the
+	 * BSP ever halted (it parks its own init context on the shutdown
+	 * semaphore, so its scheduler falls back to the idle thread, which
+	 * halts with a bounded poll deadline - the path that drains the
+	 * cross-CPU inbox and retries a work steal). Do the same here:
+	 * block this init context and yield once. With `prev` blocked and
+	 * nothing else runnable, schedule() picks the idle thread, which
+	 * halts the core on its bounded deadline; when a real thread lands
+	 * here the idle thread yields to it, and when the queues empty it
+	 * re-halts. The init context stays blocked (nothing wakes it), so
+	 * the core is driven only by real threads plus the halting idle
+	 * thread - which is what drops its host CPU usage toward zero on
+	 * a quiet CPU. A KVM x86 secondary gets no i8254 tick (the timer
+	 * is routed to the boot CPU), so honouring that bounded deadline
+	 * needs the per-vCPU LAPIC one-shot wake,
+	 * CONFIG_KVM_X86_LAPIC_ONESHOT; without it a halted secondary would
+	 * never re-poll its inbox or retry a steal.
+	 */
+	/*
+	 * Loud guard: Kconfig defaults this park to n unless a per-core wake
+	 * source exists [Ticket ee5f64f07f]; reaching here with
+	 * CONFIG_KVM_X86_LAPIC_ONESHOT off on KVM x86_64 means it was forced
+	 * on by hand. The i8254 tick reaches only cpu 0 and
+	 * `uk_sched_kick_cpu()` deliberately sends no IPI, so the bounded
+	 * idle deadline of this core would never fire again: name the trap
+	 * once per secondary on the console instead of stalling silently.
+	 * Use uk_pr_err, not uk_pr_warn: the default build level is ERR, so
+	 * a WARN would be compiled out entirely (lib/ukprint print.h).
+	 */
+#if CONFIG_ARCH_X86_64 && CONFIG_PLAT_KVM && !CONFIG_KVM_X86_LAPIC_ONESHOT
+	uk_pr_err("ukboot: cpu %u halts on idle (CONFIG_LIBUKBOOT_SECONDARY_IDLE_HALT=y) but has no per-CPU wake source: the i8254 tick reaches only cpu 0 and CONFIG_KVM_X86_LAPIC_ONESHOT is off. This core can stall silently (inbox drains, affinity migrations, sleep expiries and steal retries stop). Set CONFIG_LIBUKBOOT_SECONDARY_IDLE_HALT=n (busy-yield) or CONFIG_KVM_X86_LAPIC_ONESHOT=y.\n",
+		  cpu);
+#endif /* CONFIG_ARCH_X86_64 && CONFIG_PLAT_KVM && !KVM_X86_LAPIC_ONESHOT */
+
+	while (1) {
+		uk_thread_block(uk_thread_current());
+		uk_sched_yield();
+	}
+#else
 	while (1)
 		uk_sched_yield();
+#endif
 }
 
 static void secondary_cpus_init(struct uk_alloc *a)
@@ -572,6 +741,15 @@ static struct uk_alloc *heap_init()
 
 #ifdef CONFIG_LIBUKBOOT_HEAP_BASE
 	UK_ASSERT(pt);
+
+	#if CONFIG_LIBUKBOOT_PERCORE_HEAP
+	/* The default heap below claims the frame allocator's whole
+	 * remaining free memory, so carve the per-core partitions first:
+	 * taken frames are off the allocator's free count and the heap
+	 * sizes itself from what is left. [Ticket d826397430]
+	 */
+	percore_heap_init_paging(pt);
+	#endif /* CONFIG_LIBUKBOOT_PERCORE_HEAP */
 
 	/* Paging is enabled. The available physical memory has already been
 	 * added to the frame allocator. No heap area has been mapped. We will
@@ -811,6 +989,19 @@ void uk_boot_entry(void)
 	/* On most platforms the timer depend on an initialized IRQ subsystem */
 	uk_pr_info("Initialize platform time...\n");
 	ukplat_time_init();
+
+#if CONFIG_LIBMIMALLOC
+	/* Heap-init split [Ticket 26eb5c4d50]: the early heap (bbuddy)
+	 * served every boot allocation so far and keeps owning the
+	 * page interface, ISR traffic and ukvmem metadata. Now that
+	 * TLS is active and the clock runs, layer mimalloc on top of
+	 * it and make mimalloc the default uk_alloc: threads, POSIX
+	 * and application paths switch to per-thread heaps, while ISRs
+	 * must keep allocating from the early heap directly. Failure
+	 * is not fatal: the early heap stays the default then. */
+	if (uk_mimalloc_switch_default(a) != 0)
+		uk_pr_warn("ukboot: mimalloc: falling back to the early heap\n");
+#endif /* CONFIG_LIBMIMALLOC */
 
 #if CONFIG_LIBUKBOOT_INITSCHED
 	uk_pr_info("Initialize scheduling...\n");

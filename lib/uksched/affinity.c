@@ -43,6 +43,9 @@
 #include <uk/plat/config.h>
 #include <uk/plat/time.h>
 #include <uk/print.h>
+#if CONFIG_LIBUKLOCKSTAT
+#include <uk/lockstat.h>
+#endif
 #include <uk/sched.h>
 #include <uk/sched_impl.h>
 #include <uk/thread.h>
@@ -56,9 +59,26 @@ unsigned long uk_sched_migration_lock_acquire(void)
 {
 	unsigned long flags = uk_lcpu_save_irqf();
 	unsigned int exp = 0;
+#if CONFIG_LIBUKLOCKSTAT
+	/* The CAS loop only trips when another CPU owns the global
+	 * migration lock, so a single trip marks this acquire contended.
+	 * [Ticket afeafc9837]
+	 */
+	__u64 ls_t0 = uk_lockstat_tsc();
+	int ls_cont = 0;
+#endif
 
-	while (!uk_compare_exchange_n(&affinity_migration_lock, &exp, 1u))
+	while (!uk_compare_exchange_n(&affinity_migration_lock, &exp, 1u)) {
 		exp = 0;
+#if CONFIG_LIBUKLOCKSTAT
+		ls_cont = 1;
+#endif
+	}
+#if CONFIG_LIBUKLOCKSTAT
+	uk_lockstat_add(UK_LS_SCHED_MIGRATION,
+			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()),
+			ls_cont);
+#endif
 
 	return flags;
 }
@@ -227,6 +247,11 @@ static int move_thread(struct uk_thread *thread, struct uk_sched *dst,
 		 * state visible to the destination CPU's scheduler.
 		 * [Ticket 0b5fc23821]
 		 */
+		/* Also normalizes a steal-window marker: a thread can
+		 * only reach an inbox through the affinity layer here,
+		 * where the MOVE state is what the drain expects.
+		 * [Ticket 839d290d]
+		 */
 		thread->queued = UK_THREAD_QUEUED_MOVE;
 		thread->sched = dst;
 		UK_TAILQ_INSERT_TAIL(&dst->thread_list, thread, thread_list);
@@ -235,9 +260,11 @@ static int move_thread(struct uk_thread *thread, struct uk_sched *dst,
 	} else {
 		/* Destination is this CPU: the thread lands on a queue
 		 * right away, no inbox hop. Undo a parked in-flight
-		 * marker so the queue operation accepts it.
+		 * marker (affinity move) or the steal-window marker so
+		 * the queue operation accepts it. [Ticket 839d290d]
 		 */
-		if (thread->queued == UK_THREAD_QUEUED_MOVE)
+		if (thread->queued == UK_THREAD_QUEUED_MOVE ||
+		    thread->queued == UK_THREAD_QUEUED_STEAL)
 			thread->queued = UK_THREAD_QUEUED_NONE;
 		rc = uk_sched_thread_add_locked(dst, thread);
 		if (unlikely(rc)) {
@@ -330,17 +357,33 @@ int uk_sched_thread_steal_to(struct uk_thread *thread, struct uk_sched *dst)
 	UK_ASSERT(uk_lcpu_irqs_disabled());
 	/* Contract (see the header): the caller holds the migration
 	 * lock across its dequeue of `thread` from the source queues
-	 * and this move, so no wake can relink the thread in between,
-	 * and the thread is runnable and owns no queue link. That makes
-	 * the destination `thread_add()` inside `move_thread()`
-	 * deterministic: it is the only enqueuer while we hold the
-	 * window shut.
+	 * and this move, and has marked `thread`
+	 * `UK_THREAD_QUEUED_STEAL` for the whole window, so the queue
+	 * state itself names the stealer as the sole owner of the link.
+	 * Every relink path takes the migration lock and is locked out
+	 * of the window; the ones that skip it consume the wake on a
+	 * STEAL-owned thread instead of touching a list [Ticket
+	 * 839d290d]. The destination `thread_add()` inside
+	 * `move_thread()` is therefore the only enqueuer while we hold
+	 * the window shut.
 	 */
 	UK_ASSERT(uk_thread_is_runnable(thread));
-	UK_ASSERT(thread->queued == UK_THREAD_QUEUED_NONE);
+	UK_ASSERT(thread->queued == UK_THREAD_QUEUED_STEAL);
 
-	if (!thread->sched || thread->sched == dst)
-		return 1;
+	/* The source scheduler is pinned for the whole steal window:
+	 * the caller picked `thread` off a *different* scheduler's queue
+	 * (try_steal skips its own) under the migration lock and holds
+	 * that lock from the STEAL-marked dequeue through this move, so
+	 * no rehome, move or free path can have touched thread->sched
+	 * meanwhile - it names the source queue's owner, which is not
+	 * `dst`. The old `return 1` for a violated shape was unreachable
+	 * for every caller and, unlike a move_thread() failure (which
+	 * re-queues on the source), it would have leaked the thread
+	 * unqueued and STEAL-marked. State the invariant where the
+	 * contract lives; move_thread() below asserts the same.
+	 * [Ticket 7b247c4eac]
+	 */
+	UK_ASSERT(thread->sched && thread->sched != dst);
 
 	return move_thread(thread, dst, true);
 }
