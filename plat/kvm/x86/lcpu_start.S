@@ -342,6 +342,9 @@ ENTRY(lcpu_start64)
 	 * CPUID 80000001H:EDX.NX so a CPU without the feature keeps the
 	 * old behavior. [Ticket f05cbd814a]
 	 */
+	movq	%rcx, %r8		/* Preserve CPUID(1).ECX for the
+					 * LCPU_ENABLE_XSAVE/AVX checks below
+					 * [Ticket 8e4fbf09ac] */
 	movl	$0x80000001, %eax
 	xorl	%ecx, %ecx
 	cpuid
@@ -352,6 +355,7 @@ ENTRY(lcpu_start64)
 	orl	$UK_ARCH_X86_64_EFER_NXE, %eax
 	wrmsr
 4:
+	movq	%r8, %rcx
 
 	/* The trampoline still runs on the boot page table (identity map
 	 * of the first 4GiB), but the kernel may have long since switched
