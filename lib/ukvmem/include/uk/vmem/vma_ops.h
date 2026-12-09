@@ -11,14 +11,16 @@
 
 #include <uk/vmem.h>
 
-/* Argument list is empty to accept (and ignore) any number of args.
- *
- * This is deprecated in modern versions of C; consider refactoring ASAP.
- */
 /**
- * Always fail, denying the operation.
+ * Always fail with -EPERM, denying a VMA split.
  */
-int uk_vma_op_deny();
+int uk_vma_op_deny_split(struct uk_vma *vma, __vaddr_t vaddr,
+			 struct uk_vma **new_vma);
+
+/**
+ * Always fail with -EPERM, denying a VMA merge.
+ */
+int uk_vma_op_deny_merge(struct uk_vma *vma, struct uk_vma *next);
 
 /**
  * Unconditionally unmap pages and free their page frames.
