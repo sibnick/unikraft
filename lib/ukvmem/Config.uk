@@ -90,4 +90,14 @@ config LIBUKVMEM_TEST
 	select LIBUKTEST
 	select LIBUKNOFAULT
 
+config LIBUKVMEM_TEST_SOAK_SECS
+	int "Seconds for the smp-stress soak case (0 = skip)"
+	depends on LIBUKVMEM_TEST
+	default 0
+	help
+	  Drives test_5 of the multi-core TLB/VMA stress suite
+	  (test_vmem_smpstress.c), the Track B.0 gate [Ticket c856f2497b].
+	  The acceptance soak runs 3600 on -smp 8 with
+	  CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY=y.
+
 endif
