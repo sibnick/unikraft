@@ -23,7 +23,14 @@
  *   2. steal vs affinity relink: high-rate `uk_sched_thread_setaffinity`
  *      churn against threads that the steal machinery is actively moving
  *      must keep every thread progressing (no lost wake, no queued-state
- *      assert - FAILFAST turns any kernel assert into a test failure).
+ *      assert - FAILFAST turns any kernel assert into a test failure);
+ *   3. the same churn class at the unpaced rate (case 4, [Ticket
+ *      51cd10e3a2]): a thread self-repinning to a single-CPU mask that
+ *      excludes the CPU it runs on, driving the hand-off and deferral
+ *      machinery every schedule point - the ~270k setaffinity/s class
+ *      that tripped the `runq_requeue` queued assert on the
+ *      deferral/requeue path (not reproducible on the current tip;
+ *      pinned as a rate-bound regression gate).
  *
  * The probe pattern: a non-yielding hog occupies the home CPU; a probe
  * thread blocks on it and is woken by a foreign CPU ~20 ms into the hog,
@@ -66,6 +73,9 @@
 #define UK_STEAL_T_SLICE_NS (50000000LL) /* 50 ms driver poll slice */
 #ifndef UK_STEAL_T_DEADLINE_NS
 #define UK_STEAL_T_DEADLINE_NS (1500000000LL) /* 1.5 s watchdog */
+#endif
+#ifndef UK_STEAL_HAMMER_NS
+#define UK_STEAL_HAMMER_NS (3000000000ULL) /* hammer window, 3 s */
 #endif
 
 /* First started scheduler other than `s`, or NULL on a UP image. */
@@ -315,12 +325,12 @@ static void __noreturn uk_steal_victim_fn(void *argp)
 		/* Self re-pin between {home} and {home, alt}: widening
 		 * and narrowing the mask under a foreign churner drives
 		 * the deferral and re-home relink machinery concurrently
-		 * with the steal. (Paced: the unpaced variant of this
-		 * loop, self-repin excluding the current CPU, reproduces
-		 * the already-open tip defect of ticket 51cd10e3a2 on
-		 * both fixed and unfixed kernels; kept out of this case
-		 * so the case stays a regression gate, not a second bug
-		 * report.)
+		 * with the steal. (The unpaced variant that excludes
+		 * the current CPU is case 4 below: it drives the same
+		 * queue-ownership machinery as the ticket 51cd10e3a2
+		 * crash report and advances clean on tip and on the
+		 * fixed kernel - kept as a rate-bound regression
+		 * gate, not as a reproducer.)
 		 */
 #if UK_STEAL_CHURN_REPIN
 		uk_cpumask_zero(&m);
@@ -449,6 +459,147 @@ UK_TESTCASE(ukschedcoop_steal, test_3_steal_vs_affinity_churn)
 		  (unsigned long long)victims[0].rounds,
 		  (unsigned long long)victims[1].rounds,
 		  (unsigned long long)victims[2].rounds);
+	/* Let the deferrals settle, then leave. */
+	uk_thread_block_timeout(uk_thread_current(), 500000000ULL);
+}
+
+/*
+ * Case 4 - unpaced self-repin hammer [Ticket 51cd10e3a2].
+ *
+ * The shape case 3's victim loop deliberately avoids: a thread
+ * self-repins to a single-CPU mask naming the OTHER CPU and then
+ * reaches a schedule point, with no pacing. Every pick then finds the
+ * running thread disallowed on this CPU, so the hand-off and moves
+ * machinery runs once per iteration - the ~270k setaffinity/s class
+ * that tripped the schedcoop `runq_requeue` queued assert (a thread
+ * restored onto its source queue under RUN ownership was requeued a
+ * second time by the moves loop, and the hand-off fallback accepted a
+ * `prev` whose queue link was owned elsewhere). A third thread
+ * foreign-repins the hammers back to the full mask at the same unpaced
+ * rate - what pthread_setaffinity_np does to a running worker in the
+ * 089790be9e stress that produced the crash report - so self-moves
+ * and foreign relinks race on the same threads. Measured: the hammer
+ * advances clean on the tip too (2x3M rounds smp4, 2x29M smp8) - the
+ * 2026-12-05 crash predates the current relink lineage and is not
+ * reproducible there; the ownership fix closes the two verified
+ * queue-state hazards by construction and this case keeps the shape
+ * green: every hammer must advance throughout and stop on demand;
+ * FAILFAST turns any kernel assert into a crash.
+ */
+struct uk_steal_hammer {
+	volatile __u64 rounds;
+	volatile int stop;
+	int cpus[2];
+};
+
+static void __noreturn uk_steal_hammer_fn(void *argp)
+{
+	struct uk_steal_hammer *h = argp;
+	struct uk_thread *self = uk_thread_current();
+	struct uk_cpumask m;
+	int flip = 0;
+
+	while (!h->stop) {
+		/* Unpaced: exclude the running CPU, then hit a pick. */
+		uk_cpumask_zero(&m);
+		uk_cpumask_set_cpu((unsigned int)h->cpus[flip], &m);
+		uk_sched_thread_setaffinity(self, &m);
+		flip = !flip;
+		uk_sched_yield();
+		uk_fetch_add(&h->rounds, 1);
+	}
+	uk_thread_exit();
+}
+
+/*
+ * Foreign half of the 089790be9e storm shape: repin the hammers to
+ * the full mask from another thread, unpaced. Self-moves and foreign
+ * relinks then race on the same threads at full rate, like the
+ * pthread_setaffinity_np storm against running workers.
+ */
+struct uk_steal_repin {
+	struct uk_thread *tgts[2];
+	volatile int stop;
+};
+
+static void __noreturn uk_steal_repin_fn(void *argp)
+{
+	struct uk_steal_repin *r = argp;
+	struct uk_cpumask all;
+	unsigned int c;
+
+	uk_cpumask_zero(&all);
+	for (c = 0; c < UK_CPUMASK_BITS; c++)
+		uk_cpumask_set_cpu(c, &all);
+	while (!r->stop) {
+		uk_sched_thread_setaffinity(r->tgts[0], &all);
+		uk_sched_thread_setaffinity(r->tgts[1], &all);
+		uk_sched_yield();
+	}
+	uk_thread_exit();
+}
+
+UK_TESTCASE(ukschedcoop_steal, test_4_unpaced_self_repin)
+{
+	static struct uk_steal_hammer hammers[2];
+	static struct uk_steal_repin repin;
+	struct uk_sched *home = uk_sched_current();
+	struct uk_sched *other;
+	__u64 last[2] = {0, 0};
+	__u64 start, deadline;
+	__snsec wake;
+	int i, progressed;
+
+	other = uk_steal_other_sched(home);
+	if (!other) {
+		uk_pr_err("ukschedcoop_steal: single scheduler, skipping\n");
+		return;
+	}
+
+	memset(hammers, 0, sizeof(hammers));
+	for (i = 0; i < 2; i++) {
+		hammers[i].cpus[0] = home->cpu_id;
+		hammers[i].cpus[1] = other->cpu_id;
+		repin.tgts[i] =
+		    uk_sched_thread_create(i ? other : home, uk_steal_hammer_fn,
+					   &hammers[i], "51cd-hammer");
+		UK_TEST_EXPECT_NOT_NULL(repin.tgts[i]);
+	}
+	UK_TEST_EXPECT_NOT_NULL(uk_sched_thread_create(home, uk_steal_repin_fn,
+						       &repin, "51cd-repin"));
+
+	start = ukplat_monotonic_clock();
+	deadline = start + UK_STEAL_HAMMER_NS;
+	do {
+		/* Real 1 s park: re-block until the window elapsed. */
+		wake = ukplat_monotonic_clock() + 1000000000ULL;
+		do {
+			uk_thread_block_timeout(
+			    uk_thread_current(),
+			    wake - (__snsec)ukplat_monotonic_clock());
+			uk_sched_yield();
+		} while ((__snsec)ukplat_monotonic_clock() < wake);
+		progressed = 1;
+		for (i = 0; i < 2; i++) {
+			if (hammers[i].rounds <= last[i]) {
+				uk_pr_err(
+				    "ukschedcoop_steal: hammer %d lost in the "
+				    "unpaced repin storm (rounds %llu)\n",
+				    i, (unsigned long long)hammers[i].rounds);
+				progressed = 0;
+				break;
+			}
+			last[i] = hammers[i].rounds;
+		}
+		UK_TEST_EXPECT(progressed);
+	} while (progressed && ukplat_monotonic_clock() < deadline);
+
+	repin.stop = 1;
+	for (i = 0; i < 2; i++)
+		hammers[i].stop = 1;
+	uk_pr_err("ukschedcoop_steal: hammer done rounds=%llu,%llu\n",
+		  (unsigned long long)hammers[0].rounds,
+		  (unsigned long long)hammers[1].rounds);
 	/* Let the deferrals settle, then leave. */
 	uk_thread_block_timeout(uk_thread_current(), 500000000ULL);
 }
