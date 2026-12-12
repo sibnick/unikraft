@@ -76,8 +76,7 @@ unsigned long uk_sched_migration_lock_acquire(void)
 	}
 #if CONFIG_LIBUKLOCKSTAT
 	uk_lockstat_add(UK_LS_SCHED_MIGRATION,
-			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()),
-			ls_cont);
+			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()), ls_cont);
 #endif
 
 	return flags;
@@ -268,8 +267,18 @@ static int move_thread(struct uk_thread *thread, struct uk_sched *dst,
 			thread->queued = UK_THREAD_QUEUED_NONE;
 		rc = uk_sched_thread_add_locked(dst, thread);
 		if (unlikely(rc)) {
-			/* Put the thread back where it came from. */
-			uk_sched_thread_add_locked(src, thread);
+			/* Put the thread back where it came from. The
+			 * restore re-queues it under `RUN` ownership,
+			 * so on a negative return the caller owns
+			 * nothing: re-queuing the thread here as well
+			 * would double-insert it. Every caller of a
+			 * negative move honors this (the moves loop
+			 * only takes back positive returns).
+			 * [Ticket 51cd10e3a2]
+			 */
+			int rc2 = uk_sched_thread_add_locked(src, thread);
+
+			UK_ASSERT(rc2 == 0); /* no shape loses the thread */
 			return rc;
 		}
 

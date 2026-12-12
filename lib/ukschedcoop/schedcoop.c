@@ -590,13 +590,19 @@ static void schedcoop_schedule(struct uk_sched *s)
 		   (cpu < 0 ||
 		    uk_thread_affinity_allows(prev, (unsigned int)cpu))) {
 		next = prev;
-	} else if (uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev)) {
+	} else if (uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev) &&
+		   prev->queued == UK_THREAD_QUEUED_NONE) {
 		/* The running thread must leave this CPU and nothing
 		 * allowed here is queued. Start the hand-off (deferred
 		 * below the lock) and idle: the idle loop re-runs
 		 * schedule() immediately (expired deadline), which
 		 * completes the move. If the thread has nowhere to go
 		 * (no started scheduler on an allowed CPU yet), it stays.
+		 *
+		 * A `prev` whose queue link is not its own (RUN/MOVE/
+		 * STEAL: some other structure already owns it) must not
+		 * start a hand-off either; idle and leave it to its
+		 * owner. [Ticket 51cd10e3a2]
 		 */
 		handoff = prev;
 		idle_pending = true;
@@ -617,14 +623,20 @@ static void schedcoop_schedule(struct uk_sched *s)
 	 * affinity moves. The migration lock nests outside `qlock`, so
 	 * the affinity layer must be called with the queue lock dropped;
 	 * each parked thread owns its queue link while it waits here.
-	 * On failure the thread is re-added to this queue, so it cannot
-	 * get lost.
+	 * A failed move never loses the thread, but the two failure
+	 * shapes differ. A positive return means the affinity layer did
+	 * not move the thread at all (it is still parked with its MOVE
+	 * marker), so this queue must take it back. A negative return
+	 * means `move_thread()` already restored the thread onto its
+	 * source queue under `RUN` ownership - requeuing here would
+	 * double-insert it and trip the `runq_requeue()` queued
+	 * assert. [Ticket 51cd10e3a2]
 	 */
 	UK_TAILQ_FOREACH_SAFE(thread, &moves, queue, tmp)
 	{
 		UK_TAILQ_REMOVE(&moves, thread, queue);
 		thread->queue.tqe_next = NULL;
-		if (uk_sched_thread_rehome_dequeued(thread) != 0)
+		if (uk_sched_thread_rehome_dequeued(thread) > 0)
 			schedcoop_runq_requeue(c, thread);
 	}
 
