@@ -141,7 +141,11 @@ static __u64 *pg_sd_my_slot(void)
 			pg_sd_ack[i].cpuid =
 			    uk_pcpuvar_current_get(uk_pcpuvar_cpu_id);
 			pg_sd_ipi_init();
-			uk_pr_warn(
+			/* One row per CPU, every boot: this is the
+			 * expected registration path, not a warning.
+			 * [Ticket 2a5e51cdf1]
+			 */
+			uk_pr_debug(
 			    "paging: ack row %u registered cpu=%p state=%d\n",
 			    i, (void *)me, me->state);
 			return &pg_sd_ack[i].acked;
@@ -252,8 +256,13 @@ static __u64 uk_paging_tlb_shootdown(struct uk_pagetable *pt)
 	if (unlikely(!uk_pt_isactive(&pt->pt)))
 		return 0;
 
+	/* First shootdowns on an ACTIVE page table are normal SMP
+	 * operation (epoch self-fence on schedule/syscall/halt); the
+	 * first-4 cap stays so a debug-level boot log does not spam
+	 * under load. [Ticket 2a5e51cdf1]
+	 */
 	if (pg_sd_active_logged++ < 4)
-		uk_pr_crit("paging: shootdown on ACTIVE pt=%p\n", (void *)pt);
+		uk_pr_debug("paging: shootdown on ACTIVE pt=%p\n", (void *)pt);
 	g = (__u64)__sync_add_and_fetch(&pg_sd_gen, 1);
 
 	uk_pal_tlb_flush();
@@ -1280,8 +1289,7 @@ static unsigned long paging_lock_acquire(void)
 #endif /* CONFIG_HAVE_SMP */
 #if CONFIG_LIBUKLOCKSTAT
 	uk_lockstat_add(UK_LS_PAGING,
-			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()),
-			ls_cont);
+			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()), ls_cont);
 #endif
 	return flags;
 }
@@ -1991,8 +1999,8 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 		 * len <= page_size) and leave subsequent pages mapped.
 		 */
 		__sz step = (vaddr == UK_PAL_VADDR_INV)
-			    ? 0
-			    : (page_size - (vaddr & (page_size - 1)));
+				? 0
+				: (page_size - (vaddr & (page_size - 1)));
 
 		/* If this is not the last PTE and there are still pages to
 		 * unmap, we continue to the next PTE in this level
@@ -2262,8 +2270,8 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 		}
 
 		__sz step = (vaddr == UK_PAL_VADDR_INV)
-			    ? 0
-			    : (page_size - (vaddr & (page_size - 1)));
+				? 0
+				: (page_size - (vaddr & (page_size - 1)));
 
 		/* Bail out if there is nothing more to do */
 		if (step >= len)
