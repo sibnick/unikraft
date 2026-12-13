@@ -22,6 +22,16 @@ config LIBUKVMEM_DEMAND_PAGE_IN_SIZE
 		use for the page-in operation if the VMA does not specify
 		a page size.
 
+		The value is converted to a page-table level, so only the
+		log2 sizes that are actual page sizes select a granularity:
+		on x86-64 that is 12 (4 KiB) or 21 (2 MiB, when the build
+		has large pages). Anything in between is 4 KiB. A large
+		setting pays off where most of a mapping is eventually
+		touched (fewer faults and leaves) and costs memory where it
+		is sparse, because every fault backs the whole window. A
+		per-VMA UK_VMA_MAP_SIZE preference, e.g. from MAP_HUGETLB,
+		takes precedence over this option either way.
+
 config LIBUKVMEM_PAGEFAULT_HANDLER_PRIO
 	int "Fault handler priority [0-9]"
 	default 4
