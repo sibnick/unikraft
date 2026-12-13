@@ -50,6 +50,16 @@ struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len);
  */
 struct uk_alloc *uk_allocbbuddy_init_shared(void *base, size_t len);
 
+/*
+ * Report the address domain an existing instance can hand out: the
+ * total bytes across every region added to it, and its lowest address
+ * through `base`. Returns 0 if `a` is not a bbuddy allocator. For the
+ * default heap - a single contiguous region - this is exactly the span
+ * the allocator serves. Takes the allocator lock: a diagnostic and
+ * test entry point, not an allocation fast path. [Ticket 178]
+ */
+__sz uk_allocbbuddy_domain(struct uk_alloc *a, __uptr *base);
+
 #ifdef __cplusplus
 }
 #endif
