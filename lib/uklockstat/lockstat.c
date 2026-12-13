@@ -23,6 +23,9 @@
 #include <uk/plat/time.h>
 #include <uk/thread.h>
 #include <uk/lockstat.h>
+#if CONFIG_HAVE_SMP
+#include <uk/pcpuvar.h>
+#endif
 
 static const char *const lockstat_names[UK_LS_COUNT] = {
     [UK_LS_ALLOCBBUDDY] = "ukallocbbuddy b->lock",
@@ -35,14 +38,33 @@ static const char *const lockstat_names[UK_LS_COUNT] = {
     [UK_LS_ALLOCPOOL_XCPU] = "ukallocpool xcpu ingress lock",
 };
 
-/* Pad one cache line per family: the plain 3-field struct is 24 B,
- * so unrelated lock families land on shared 64-byte lines and every
- * acquire bounces that line between cores through the LOCK XADDs
- * (false sharing). Padding removes the cross-family bouncing. A
- * per-CPU counter split would also absorb same-family contention
- * but is a redesign (readers and the dump must sum shards) and is
- * deliberately out of scope here. [Ticket e3952f3330]
+/* One cache line per (shard, family). The plain 3-field struct is 24 B,
+ * so unrelated lock families would land on shared 64-byte lines and every
+ * acquire would bounce that line between cores through the LOCK XADDs
+ * (false sharing); padding alone removes the cross-family bouncing but not
+ * the same-family kind, and that kind is exactly what this library counts.
+ * [Ticket e3952f3330]
+ *
+ * It also mattered for reading the numbers right, not just for cost: on the
+ * Track B.0 image at -smp 4, with one line per family, the schedcoop qlock
+ * family reported 19.2e9 acquire-path cycles over an 8 s window - about 24%
+ * of a 4-CPU budget - on a lock that is per-CPU and whose family showed
+ * 3537 failed attempts against 4.0e8 acquisitions (0.0009%). Four cores
+ * XADD-ing one line 50M times a second each is the cost that was being
+ * measured, not the lock's. So the counters are sharded: an acquire writes
+ * the line belonging to its own CPU and never another CPU's, and a reader
+ * sums the shards. [Ticket 158]
+ *
+ * Shards are by CPU id, modulo UK_LOCKSTAT_NSHARDS. Eight is enough to keep
+ * the SMP targets (4-8 CPUs) free of cross-CPU sharing, and bounds the cost
+ * at NSHARDS * UK_LS_COUNT cache lines (4 KiB) in a build whose whole point
+ * is not to change what it measures. A family with one instance - the buddy
+ * allocator's lock, say - keeps every CPU on the same shard, which is
+ * correct: there the sharing is the lock's own, and that is the case worth
+ * paying to see.
  */
+#define UK_LOCKSTAT_NSHARDS 8
+
 struct __align(UK_ARCH_CACHE_LINE_SIZE) uk_lockstat_counter {
 	__u64 acq;
 	__u64 failed;
@@ -55,7 +77,24 @@ _Static_assert(__atomic_always_lock_free(sizeof(__u64), 0),
 _Static_assert(sizeof(struct uk_lockstat_counter) ==
 	       UK_ARCH_CACHE_LINE_SIZE,
 	       "uklockstat counters must be one cache line each");
-static struct uk_lockstat_counter lockstat_counters[UK_LS_COUNT];
+static struct uk_lockstat_counter
+	lockstat_counters[UK_LOCKSTAT_NSHARDS][UK_LS_COUNT]
+	__align(UK_ARCH_CACHE_LINE_SIZE);
+
+/* Which shard this CPU's acquires land in. Reads a per-CPU variable, the
+ * same way uk_sched_current_cpu() does, so it is usable from the acquire
+ * path itself: IRQ context, and before the scheduler exists.
+ */
+static inline unsigned int lockstat_shard(void)
+{
+#if CONFIG_HAVE_SMP
+	__u64 idx = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+
+	return (unsigned int)(idx % UK_LOCKSTAT_NSHARDS);
+#else /* !CONFIG_HAVE_SMP */
+	return 0;
+#endif /* CONFIG_HAVE_SMP */
+}
 
 void uk_lockstat_add(int id, __u64 acquire_cycles, int failed)
 {
@@ -64,42 +103,84 @@ void uk_lockstat_add(int id, __u64 acquire_cycles, int failed)
 	if (id < 0 || id >= UK_LS_COUNT)
 		return;
 
-	ctr = &lockstat_counters[id];
+	ctr = &lockstat_counters[lockstat_shard()][id];
 	__atomic_fetch_add(&ctr->acq, 1, __ATOMIC_RELAXED);
 	if (failed)
 		__atomic_fetch_add(&ctr->failed, 1, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&ctr->cycles, acquire_cycles, __ATOMIC_RELAXED);
 }
 
-int uk_lockstat_read(int id, struct uk_lockstat_snapshot *out)
+int uk_lockstat_read_shard(int id, unsigned int shard,
+			   struct uk_lockstat_snapshot *out)
 {
-	struct uk_lockstat_counter *ctr;
+	const struct uk_lockstat_counter *ctr;
 
-	if (id < 0 || id >= UK_LS_COUNT || !out)
+	if (id < 0 || id >= UK_LS_COUNT || shard >= UK_LOCKSTAT_NSHARDS || !out)
 		return -1;
-	ctr = &lockstat_counters[id];
+	ctr = &lockstat_counters[shard][id];
 	out->acq = __atomic_load_n(&ctr->acq, __ATOMIC_RELAXED);
 	out->failed = __atomic_load_n(&ctr->failed, __ATOMIC_RELAXED);
 	out->cycles = __atomic_load_n(&ctr->cycles, __ATOMIC_RELAXED);
 	return 0;
 }
 
-/* One WARN line per slot; snapshots while writers run are not coherent. */
+/* Total over the shards. Not transactional: a writer can land between two
+ * of the loads, so this is a sum of values from slightly different times.
+ */
+int uk_lockstat_read(int id, struct uk_lockstat_snapshot *out)
+{
+	struct uk_lockstat_snapshot s;
+	unsigned int sh;
+
+	if (id < 0 || id >= UK_LS_COUNT || !out)
+		return -1;
+
+	out->acq = out->failed = out->cycles = 0;
+	for (sh = 0; sh < UK_LOCKSTAT_NSHARDS; sh++) {
+		if (uk_lockstat_read_shard(id, sh, &s))
+			return -1;
+		out->acq += s.acq;
+		out->failed += s.failed;
+		out->cycles += s.cycles;
+	}
+	return 0;
+}
+
+/* One WARN line per slot plus a shard breakdown for the families that are
+ * actually being taken; snapshots while writers run are not coherent.
+ */
 void uk_lockstat_dump(void)
 {
+	/* Counters start at boot, so the monotonic clock is the sampling window:
+	 * the cycles column is only interpretable against it (cycles / window
+	 * is a rate, cycles / acq is the per-acquire cost).
+	 */
+	__u64 window_ms = (__u64)(ukplat_monotonic_clock() / 1000000LL);
 	int i;
 
 	uk_pr_warn("lockstat: ===== SMP lock-contention baseline [Ticket "
 		   "afeafc9837] =====\n");
 	uk_pr_warn("lockstat: failed=observed failed attempt, cycles=acquire "
 		   "path; live snapshot non-transactional\n");
+	uk_pr_warn("lockstat: window=%"__PRIu64" ms, %d counter shards\n",
+		   window_ms, UK_LOCKSTAT_NSHARDS);
 	for (i = 0; i < UK_LS_COUNT; i++) {
 		struct uk_lockstat_snapshot s;
+		unsigned int sh;
 
 		uk_lockstat_read(i, &s);
 		uk_pr_warn("lockstat: %-26s acq=%"__PRIu64" failed=%"__PRIu64
-			   " cycles=%"__PRIu64"\n",
-			   lockstat_names[i], s.acq, s.failed, s.cycles);
+			   " cycles=%"__PRIu64" cyc/acq=%"__PRIu64"\n",
+			   lockstat_names[i], s.acq, s.failed, s.cycles,
+			   s.acq ? s.cycles / s.acq : 0);
+		if (!s.acq)
+			continue;
+		uk_pr_warn("lockstat:   %-24s acq/shard", "");
+		for (sh = 0; sh < UK_LOCKSTAT_NSHARDS; sh++) {
+			if (uk_lockstat_read_shard(i, sh, &s) == 0)
+				uk_pr_warn(" %"__PRIu64, s.acq);
+		}
+		uk_pr_warn("\n");
 	}
 	uk_pr_warn("lockstat: ===== end =====\n");
 }
