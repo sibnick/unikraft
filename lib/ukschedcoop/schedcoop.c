@@ -348,6 +348,13 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
  */
 static int schedcoop_dbg_no_steal = 0;
 
+/* DBG CONTROL for the lock-free pick fast path [Ticket 72a7e6a70c]:
+ * set non-zero (debugger or build edit) to force the always-locked path
+ * on an otherwise identical binary, for A/B measurement of the fast
+ * path's effect.
+ */
+static int schedcoop_dbg_no_fastpath = 0;
+
 static int schedcoop_try_steal(struct schedcoop *c)
 {
 	struct uk_sched *s;
@@ -473,6 +480,46 @@ static void schedcoop_schedule(struct uk_sched *s)
 	    now - c->steal_last_try > 10000000LL) {
 		c->steal_last_try = now;
 		schedcoop_try_steal(c);
+	}
+
+	/* [Ticket 72a7e6a70c] Lock-free nothing-to-do fast path.
+	 *
+	 * A busy-poll workload is a schedule() loop, and this pick region
+	 * ran unconditionally at ~1.5M iterations/s/CPU. Measured with
+	 * sharded counters (uklockstat ffaabec7), the qlock here is not
+	 * contended - failed/acq = 0.0005% at -smp 4 - so the cost of the
+	 * acquire itself is the ticket's residual, and for a lone
+	 * runnable thread the region can only conclude `next = prev`.
+	 *
+	 * The witnesses are read without the lock deliberately, exactly
+	 * as the steal path already peeks victim queues: each names a
+	 * condition the locked path keys on identically - the two queues,
+	 * the migration inbox (`mbox` is an atomic pointer and the locked
+	 * path tests it the same way), and prev's pick eligibility, which
+	 * is the locked path's own `next = prev` branch for an empty
+	 * run queue. When all say "nothing to do", everything after the
+	 * pick region (move completion, hand-off, wake-window requeue,
+	 * the switch) is driven by state that stays empty/false here.
+	 *
+	 * Staleness is bounded the same way cooperative scheduling
+	 * already bounds it: with no preemption, enqueued work is
+	 * discovered only at schedule() calls, so a false-empty witness
+	 * delays a concurrent enqueue by at most this iteration - taking
+	 * the lock at this call would only have narrowed the same window.
+	 * A false-busy witness costs one locked iteration. `prev` is by
+	 * construction this CPU's running thread: only this CPU
+	 * transitions its RUNNING/blocking state, and cross-CPU wakes of
+	 * a running thread are consumed without enqueueing by the
+	 * queueable-marker protocol [Ticket 8921c68fee], so prev's
+	 * witness fields cannot change under this check.
+	 */
+	if (!schedcoop_dbg_no_fastpath && UK_TAILQ_EMPTY(&c->run_queue) &&
+	    UK_TAILQ_EMPTY(&c->sleep_queue) && !uk_load_n(&c->mbox) &&
+	    uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev) &&
+	    prev->queued == UK_THREAD_QUEUED_NONE &&
+	    (cpu < 0 || uk_thread_affinity_allows(prev, (unsigned int)cpu))) {
+		next = prev;
+		goto post_pick;
 	}
 
 #if CONFIG_LIBUKLOCKSTAT
@@ -619,6 +666,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 
 	ukarch_spin_unlock(&c->qlock);
 
+post_pick:
 	/* Outside `qlock`, interrupts still off: complete the deferred
 	 * affinity moves. The migration lock nests outside `qlock`, so
 	 * the affinity layer must be called with the queue lock dropped;
