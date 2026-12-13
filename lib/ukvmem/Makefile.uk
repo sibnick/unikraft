@@ -20,14 +20,7 @@ ifneq ($(filter y,$(CONFIG_LIBUKVMEM_TEST) $(CONFIG_LIBUKTEST_ALL)),)
 CINCLUDES-y   += -I$(LIBUKVMEM_BASE)/tests/include
 CXXINCLUDES-y += -I$(LIBUKVMEM_BASE)/tests/include
 
-# test_vmem.c asserts the active VAS contains ONLY the heap VMA at boot:
-# true on the UP baseline, false on the SMP lineage (kernel pre-maps
-# VMAs during boot), where its first case fails on tip as a pre-existing
-# condition. Excluded from SMP builds; the SMP paging/VMA coverage is
-# test_vmem_smpstress.c below [Ticket c856f2497b].
-ifneq ($(CONFIG_HAVE_SMP),y)
 LIBUKVMEM_SRCS-y += $(LIBUKVMEM_BASE)/tests/test_vmem.c
-endif
 # Track B.0 gate [Ticket c856f2497b]: cross-core TLB shootdown / VMA /
 # frame-reuse stress witnesses.
 LIBUKVMEM_SRCS-y += $(LIBUKVMEM_BASE)/tests/test_vmem_smpstress.c
