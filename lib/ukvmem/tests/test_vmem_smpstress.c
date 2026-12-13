@@ -137,7 +137,7 @@ static int ss_dm_byte(unsigned long pa)
 	if (pa == ~0UL || (pa & 1))
 		return -1;
 	return *(volatile unsigned char *)(uintptr_t)
-	       pgarch_directmap_paddr_to_vaddr(pa);
+	    pgarch_directmap_paddr_to_vaddr(pa);
 }
 
 /* Resolve the LEAF translation for vaddr without trusting any cached
@@ -205,6 +205,18 @@ static struct uk_sched *ss_sched_cpu(unsigned int cpu)
 }
 
 /* Fault-suppressed readability probe: 1 iff [vaddr, +len) read clean. */
+/* Guarded one-byte content read: the ONLY safe way to sample content
+ * of a churning mapping. A plain load there races the churner's unmap
+ * and a kernel-mode fault on a vanished mapping is fatal by design
+ * (unhandled #PF -> die): witnessed in the 1 h acceptance run at
+ * t=2105 s.
+ */
+static int ss_read_byte(__vaddr_t vaddr, unsigned char *out)
+{
+	return uk_nofault_memcpy((char *)out, (const char *)(uintptr_t)vaddr, 1,
+				 0) == 1;
+}
+
 static int ss_readable(__vaddr_t vaddr, __sz len)
 {
 	return uk_nofault_probe_r(vaddr, len, 0) == len;
@@ -778,13 +790,11 @@ static void __maybe_unused __noreturn ss_churner(void *arg)
 		 * this check too, not only the observer.
 		 */
 		for (i2 = 0; i2 < 2000; i2++) {
-			unsigned char vb =
-			    *(volatile unsigned char *)c->va;
+			unsigned char vb = *(volatile unsigned char *)c->va;
 			int db = ss_dm_byte(c->pa);
 
 			if (vb != (unsigned char)SS_PAT(r - 1) ||
-			    (db >= 0 &&
-			     db != (unsigned char)SS_PAT(r - 1))) {
+			    (db >= 0 && db != (unsigned char)SS_PAT(r - 1))) {
 				unsigned long nw =
 				    ss_walk_abs(c->vas->pt, c->va);
 				const struct uk_vma *v =
@@ -794,9 +804,8 @@ static void __maybe_unused __noreturn ss_churner(void *arg)
 					  "round=%lu pub=0x%lx pubdm=%d "
 					  "va=0x%02x now=0x%lx nowdm=%d "
 					  "vma=%p(%s)\n",
-					  c->ridx, r - 1, c->pa, db,
-					  vb, nw, ss_dm_byte(nw),
-					  (void *)v,
+					  c->ridx, r - 1, c->pa, db, vb, nw,
+					  ss_dm_byte(nw), (void *)v,
 					  v && v->name ? v->name : "?");
 				uk_inc(&p->violations);
 				uk_inc(&p->v_spur);
@@ -853,7 +862,15 @@ static void __maybe_unused __noreturn ss_observer(void *arg)
 			uk_sched_yield();
 			rc = ss_readable(c->va, SS_PROBE_LEN);
 			seq1 = uk_load_n(&p->seq);
-			got = rc ? *(volatile unsigned char *)c->va : 0;
+			got = 0;
+			if (rc && !ss_read_byte(c->va, &got)) {
+				/* Mapping vanished between probe and
+				 * content read: unjudgeable straddle,
+				 * not a violation.
+				 */
+				uk_inc(&p->d_state);
+				continue;
+			}
 			a = uk_load_n(&p->state);
 			e2 = uk_load_n(&p->epoch);
 			seq2 = uk_load_n(&p->seq);
@@ -899,9 +916,13 @@ static void __maybe_unused __noreturn ss_observer(void *arg)
 				uk_inc(&p->v_pat);
 				if (k < 6) {
 					int live = ss_readable(c->va, SS_PAGE);
+					unsigned char agb = 0xEE;
 					unsigned long pa3 = ppk;
 					unsigned char dmb = 0xEE;
 					int pb = ss_dm_byte(c->pa);
+
+					if (live)
+						(void)ss_read_byte(c->va, &agb);
 
 					if (pa3 != ~0UL && !(pa3 & 1)) {
 						__vaddr_t dmva =
@@ -918,11 +939,7 @@ static void __maybe_unused __noreturn ss_observer(void *arg)
 					    "pubdm=%d again=0x%02x dm=0x%02x "
 					    "pa_pub=0x%lx pre_abs=0x%lx\n",
 					    j, seq2, got, ss_expect_pat(seq2),
-					    pb,
-					    live ? *(volatile unsigned char
-							 *)(uintptr_t)c->va
-						 : 0xEE,
-					    dmb, c->pa, ppk);
+					    pb, agb, dmb, c->pa, ppk);
 				}
 			} else {
 				uk_inc(&p->ok_reads);
