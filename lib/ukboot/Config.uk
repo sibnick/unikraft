@@ -144,6 +144,27 @@ config LIBUKBOOT_HEAP_BASE
 	depends on LIBUKPAGING
 	depends on LIBUKBOOT_INITALLOC
 
+config LIBUKBOOT_HEAP_GROW
+	bool "Grow the default heap on demand"
+	default y
+	depends on LIBUKBOOT_INITALLOC
+	depends on LIBUKPAGING
+	depends on LIBUKVMEM
+	help
+	  Let the default heap allocator grow out of its eagerly
+	  mapped boot domain. At boot the allocator is capped to the
+	  eagerly mapped run (half of the free frames) and the rest of
+	  RAM stays with the frame allocator for demand-backed
+	  mappings; measurements on [Ticket 5761806920] showed the
+	  static split is wrong at both ends, so with this option the
+	  allocator instead takes 128 MiB batches from the frame
+	  allocator when an allocation actually misses inside the
+	  domain, mapping each batch fully BEFORE handing it to the
+	  allocator (the [Ticket 8921c68fee] no-fault-in-allocator
+	  invariant), and never dipping below a frame reserve of
+	  one eighth of boot free memory so demand-backed mappings
+	  keep their supply. Turn off for the fixed boot domain.
+
 config LIBUKBOOT_PERCORE_HEAP
 	bool "Per-core heap partitions"
 	default n

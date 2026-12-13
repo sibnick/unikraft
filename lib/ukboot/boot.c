@@ -723,6 +723,186 @@ static void secondary_cpus_init(struct uk_alloc *a)
 }
 #endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKBOOT_INITSECONDARY */
 
+#ifdef CONFIG_LIBUKVMEM
+#define HEAP_INITIAL_PAGES	16
+#define HEAP_INITIAL_LEN	(HEAP_INITIAL_PAGES << UK_PAGING_PAGE_SHIFT)
+#endif /* CONFIG_LIBUKVMEM */
+
+#if CONFIG_LIBUKBOOT_HEAP_GROW
+/* [Ticket 5761806920] On-demand growth of the default heap.
+ *
+ * ukboot boots the allocator over the eagerly mapped run (half of the
+ * free frames by default) and the rest of RAM stays with the frame
+ * allocator for demand-backed mappings. Measured on that boundary
+ * (this ticket): a static split cannot serve both consumers - giving
+ * the frame allocator less than ~7 MiB crashes the first demand
+ * mapping, while a heap stuck at half fails kernel-side allocation
+ * long before RAM runs out. The grower closes the gap dynamically:
+ * when the allocator actually runs out, take one batch of frames from
+ * the frame allocator, map it inside the heap VMA span ABOVE the
+ * watermark (so the mapping happens before bbuddy touches a byte of
+ * it - the [Ticket 8921c68fee] invariant, carried over to the growth
+ * path), then hand it to the allocator. A reserve floor keeps a
+ * demand-page supply behind: growth is what the heap needs now, never
+ * more.
+ *
+ * Locking (documented on the SMP Lock Order wiki): the hook runs with
+ * b->lock dropped (bbuddy_palloc drops it first). The owner word below
+ * serializes growers: it is taken before `paging_lock` (inside
+ * uk_paging_page_map) and before `b->lock` (inside addmem), and never
+ * the reverse, while the ukvmem demand path already orders
+ * vas_lock > paging_lock and object allocation orders vas_lock >
+ * b->lock - so vas_lock > owner > {paging_lock, b->lock} is acyclic.
+ * The owner word doubles as a per-CPU re-entrancy guard: an allocation
+ * that misses inside the grower itself (e.g. from an IRQ on the grow
+ * CPU) sees its own owner, skips growing, and fails exactly as it
+ * would without the hook. Spin-waiting is short: a batch is one
+ * bounded mapping pass and scheduling is cooperative, so a grower
+ * cannot be preempted mid-batch.
+ */
+#define HEAP_GROW_BATCH_PAGES	(32768UL) /* 128 MiB, 2 MiB aligned */
+
+static struct uk_pagetable *heap_grow_pt;
+static struct uk_falloc *heap_grow_fa; /* the frame allocator */
+static __vaddr_t heap_grow_next;	/* first unmapped heap VMA byte */
+static __vaddr_t heap_grow_end;		/* end of the heap VMA span */
+static unsigned long heap_grow_reserve;	/* frames kept for demand use */
+static volatile unsigned int heap_grow_owner; /* 0, else cpu_id + 1 */
+static unsigned int heap_grow_warned;
+
+static void heap_grow_setup(struct uk_pagetable *pt, __vaddr_t base,
+			    __sz eager_pages, __vaddr_t span_end)
+{
+	__sz free_pages = pt->fa->free_memory >> UK_PAGING_PAGE_SHIFT;
+
+	heap_grow_pt = pt;
+	heap_grow_fa = pt->fa;
+	/* Resume above the eagerly mapped run. The eager run ends
+	 * 64 KiB off the large-page grid (HEAP_INITIAL_PAGES); the
+	 * first batch fills to the next large-page boundary at 4 KiB
+	 * granularity so every batch after it is 2 MiB aligned and can
+	 * map as large leaves.
+	 */
+	heap_grow_next = base + ((eager_pages + HEAP_INITIAL_PAGES)
+				 << UK_PAGING_PAGE_SHIFT);
+	heap_grow_end = span_end;
+	heap_grow_reserve = (free_pages / 8) + UK_PAGING_PT_PAGES(free_pages);
+	uk_pr_info("ukboot: heap: on-demand grow armed: batch %lu MiB, frame reserve %lu MiB, growable span %lu MiB\n",
+		   (unsigned long)((HEAP_GROW_BATCH_PAGES
+				    << UK_PAGING_PAGE_SHIFT) >> 20),
+		   (unsigned long)((heap_grow_reserve << UK_PAGING_PAGE_SHIFT)
+				   >> 20),
+		   (unsigned long)((heap_grow_end - heap_grow_next) >> 20));
+}
+
+/* Map `[va, va+n)` inside the heap span and hand it to the allocator.
+ * The mapping completes BEFORE addmem touches a byte: the invariant
+ * that made the eager pre-mapping necessary at boot is carried over to
+ * every grown chunk, so bbuddy never faults inside its own lock.
+ */
+static int heap_grow_chunk(struct uk_alloc *a, __vaddr_t va,
+			   unsigned long npages)
+{
+	int rc = uk_paging_page_map(heap_grow_pt, va, UK_PAGING_PADDR_ANY,
+				    npages, UK_PAGING_PAGE_ATTR_PROT_RW, 0);
+	if (rc)
+		return rc;
+	rc = uk_alloc_addmem(a, (void *)va,
+			     npages << UK_PAGING_PAGE_SHIFT);
+	if (rc)
+		return rc; /* mapping stands unused; the allocator never saw it */
+	heap_grow_next = va + (npages << UK_PAGING_PAGE_SHIFT);
+	uk_pr_info("ukboot: heap: grew domain by %lu pages to 0x%lx; %lu MiB frames left\n",
+		   npages, (unsigned long)heap_grow_next,
+		   (unsigned long)(heap_grow_fa->free_memory >> 20));
+	return 0;
+}
+
+static int heap_grow(void *ctx, unsigned long num_pages)
+{
+	struct uk_alloc *a = ctx;
+	unsigned int cpu1 = (unsigned int)uk_sched_current_cpu() + 1;
+	unsigned int exp;
+	unsigned long free_pages, usable, target, rem, npages;
+	__vaddr_t va;
+	int rc;
+
+	for (;;) {
+		exp = 0;
+		if (uk_compare_exchange_n(&heap_grow_owner, &exp, cpu1))
+			break;
+		if (exp == cpu1)
+			return -EAGAIN; /* grow miss inside the grower */
+	}
+
+	if (heap_grow_next >= heap_grow_end) {
+		rc = -ENOSPC;
+		goto out;
+	}
+	free_pages = heap_grow_fa->free_memory >> UK_PAGING_PAGE_SHIFT;
+	if (free_pages <= heap_grow_reserve) {
+		rc = -ENOMEM;
+		if (!heap_grow_warned) {
+			heap_grow_warned = 1;
+			uk_pr_warn("ukboot: heap: grow refused, frame reserve %lu MiB reached; heap failures below are real memory pressure [Ticket 5761806920]\n",
+				   (unsigned long)
+				   ((heap_grow_reserve
+				     << UK_PAGING_PAGE_SHIFT) >> 20));
+		}
+		goto out;
+	}
+	usable = ((free_pages - heap_grow_reserve) / 512) * 512;
+
+	/* Grow enough to cover the failed request - the allocator can
+	 * only serve a request from one contiguous free chunk, so
+	 * "some" new memory is not enough unless it is "enough" new
+	 * memory - with batch slack so a stream of misses does not
+	 * enter the grower per request.
+	 */
+	target = (num_pages + 511UL) & ~511UL;
+	if (target < HEAP_GROW_BATCH_PAGES)
+		target = HEAP_GROW_BATCH_PAGES;
+	if (target > usable)
+		target = usable;
+
+	rem = target;
+	va = heap_grow_next;
+	if ((((uintptr_t)va) & (UK_PAGING_PAGE_Lx_SIZE(1) - 1)) != 0 &&
+	    rem > 0) {
+		/* fill the first partial large-page window at 4 KiB
+		 * granularity so every chunk after it is 2 MiB aligned
+		 * and can map as large leaves.
+		 */
+		npages = (UK_PAGING_PAGE_Lx_SIZE(1)
+			  - (((uintptr_t)va)
+			     & (UK_PAGING_PAGE_Lx_SIZE(1) - 1)))
+			 >> UK_PAGING_PAGE_SHIFT;
+		if (npages > (heap_grow_end - va) >> UK_PAGING_PAGE_SHIFT)
+			npages = (heap_grow_end - va)
+				 >> UK_PAGING_PAGE_SHIFT;
+		if (npages > 0) {
+			rc = heap_grow_chunk(a, va, npages);
+			if (rc)
+				goto out;
+			rem -= npages < rem ? npages : rem;
+			va = heap_grow_next;
+		}
+	}
+	if (rem >= 512 &&
+	    va + (rem << UK_PAGING_PAGE_SHIFT) > heap_grow_end)
+		rem = ((heap_grow_end - va) >> UK_PAGING_PAGE_SHIFT) & ~511UL;
+	if (rem >= 512) {
+		rc = heap_grow_chunk(a, va, rem);
+		if (rc)
+			goto out;
+	}
+	rc = 0;
+out:
+	heap_grow_owner = 0;
+	return rc;
+}
+#endif /* CONFIG_LIBUKBOOT_HEAP_GROW */
+
 static struct uk_alloc *heap_init()
 {
 	struct uk_alloc *a = NULL;
@@ -758,8 +938,6 @@ static struct uk_alloc *heap_init()
 	heap_base = CONFIG_LIBUKBOOT_HEAP_BASE;
 
 #ifdef CONFIG_LIBUKVMEM
-#define HEAP_INITIAL_PAGES	16
-#define HEAP_INITIAL_LEN	(HEAP_INITIAL_PAGES << UK_PAGING_PAGE_SHIFT)
 	/* In addition to paging, we have virtual address space management. We
 	 * will thus also represent the heap as a dedicated VMA to enable
 	 * on-demand paging for the heap. However, we have a chicken-egg
@@ -834,6 +1012,18 @@ static struct uk_alloc *heap_init()
 		   (unsigned long)(((alloc_pages + HEAP_INITIAL_PAGES)
 				    << UK_PAGING_PAGE_SHIFT) >> 20),
 		   (unsigned long)(pt->fa->free_memory >> 20));
+
+#if CONFIG_LIBUKBOOT_HEAP_GROW
+	/* [Ticket 5761806920] Arm on-demand growth into the frames the
+	 * frame allocator still holds. Set before any other CPU runs:
+	 * the hook fields are read lock-free on the ENOMEM path.
+	 */
+	heap_grow_setup(pt, heap_base, eager_pages + HEAP_INITIAL_PAGES,
+			heap_base + ((alloc_pages + HEAP_INITIAL_PAGES)
+				     << UK_PAGING_PAGE_SHIFT));
+	if (uk_allocbbuddy_set_grow(a, heap_grow, a))
+		uk_pr_warn("ukboot: heap: grow hook refused (not a bbuddy default allocator)\n");
+#endif /* CONFIG_LIBUKBOOT_HEAP_GROW */
 
 #else /* CONFIG_LIBUKVMEM */
 	free_pages  = pt->fa->free_memory >> UK_PAGING_PAGE_SHIFT;
