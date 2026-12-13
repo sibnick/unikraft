@@ -101,8 +101,19 @@ struct uk_lockstat_snapshot {
 	__u64 cycles;
 };
 
-/* Individual fields are atomic; a live snapshot is not transactional. */
+/* Individual fields are atomic; a live snapshot is not transactional.
+ *
+ * Counters are sharded by CPU (lib/uklockstat/lockstat.c) so that an
+ * instrumented acquire touches only its own CPU's cache line; uk_lockstat_read()
+ * is the total over the shards and is therefore a sum of values from slightly
+ * different instants. uk_lockstat_read_shard() is the per-shard view, which is
+ * how a reader tells a hot lock apart from a hot lock family - all four CPUs
+ * hammering one lock looks identical to one CPU hammering it in the total.
+ * [Ticket 158]
+ */
 int uk_lockstat_read(int id, struct uk_lockstat_snapshot *out);
+int uk_lockstat_read_shard(int id, unsigned int shard,
+			   struct uk_lockstat_snapshot *out);
 void uk_lockstat_dump(void);
 
 /*

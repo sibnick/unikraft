@@ -56,4 +56,51 @@ UK_TESTCASE(uklockstat, test_clamped_delta_accumulation)
 	UK_TEST_EXPECT_SNUM_EQ((long)(after.cycles - before.cycles), 15);
 }
 
+/* Counters are sharded by CPU, so a reader must get the sum and a writer
+ * must land in exactly one shard. The adds below run on one CPU, so the
+ * total delta must appear entirely in the shards - and, since a thread can
+ * migrate, may be spread over more than one of them. What must never happen
+ * is a total that is not the sum of the shards, which is what a reader that
+ * forgot to sum would see. [Ticket 158]
+ */
+UK_TESTCASE(uklockstat, test_shard_sum)
+{
+#define LS_T_SHARD_FAM UK_LS_MPI_MBOX
+#define LS_T_N 64
+	struct uk_lockstat_snapshot b, a, sh, acc;
+	unsigned int i;
+	__u64 sum;
+	int rc;
+
+	/* Shard bounds are enforced, not clamped: an out-of-range shard is a
+	 * caller bug and has to be visible as one.
+	 */
+	UK_TEST_EXPECT_SNUM_EQ(uk_lockstat_read_shard(LS_T_SHARD_FAM, 0, NULL),
+			       -1);
+
+	rc = uk_lockstat_read(LS_T_SHARD_FAM, &b);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	for (i = 0; i < LS_T_N; i++)
+		uk_lockstat_add(LS_T_SHARD_FAM, 7, 0);
+	rc = uk_lockstat_read(LS_T_SHARD_FAM, &a);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	UK_TEST_EXPECT_SNUM_EQ((long)(a.acq - b.acq), LS_T_N);
+	UK_TEST_EXPECT_SNUM_EQ((long)(a.cycles - b.cycles), 7LL * LS_T_N);
+
+	acc.acq = acc.failed = acc.cycles = 0;
+	sum = 0;
+	for (i = 0;; i++) {
+		if (uk_lockstat_read_shard(LS_T_SHARD_FAM, i, &sh))
+			break;
+		acc.acq += sh.acq;
+		acc.failed += sh.failed;
+		acc.cycles += sh.cycles;
+		sum += sh.acq;
+	}
+	UK_TEST_EXPECT(i > 0);
+	UK_TEST_EXPECT_SNUM_EQ(acc.acq, a.acq);
+	UK_TEST_EXPECT_SNUM_EQ(acc.cycles, a.cycles);
+	UK_TEST_EXPECT_SNUM_EQ((long)sum, (long)a.acq);
+}
+
 uk_testsuite_register(uklockstat, NULL);
