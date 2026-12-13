@@ -819,6 +819,22 @@ static struct uk_alloc *heap_init()
 	if (unlikely(rc))
 		return NULL;
 
+	/* [Ticket 178] State the cap installed above so it is never
+	 * mistaken for the size of the heap that could exist: the
+	 * default allocator owns exactly the eagerly mapped run and
+	 * never grows into the frames that remain with the frame
+	 * allocator, while the heap VMA spans all of it. Without this
+	 * line the gap is silent - heap allocations fail at the domain
+	 * end while free frames sit unused.
+	 */
+	uk_pr_info("ukboot: heap: allocator domain %lu MiB at %p, eagerly mapped in full; heap VMA %lu MiB; %lu MiB of frames left with the frame allocator\n",
+		   (unsigned long)(((eager_pages + HEAP_INITIAL_PAGES)
+				    << UK_PAGING_PAGE_SHIFT) >> 20),
+		   (void *)heap_base,
+		   (unsigned long)(((alloc_pages + HEAP_INITIAL_PAGES)
+				    << UK_PAGING_PAGE_SHIFT) >> 20),
+		   (unsigned long)(pt->fa->free_memory >> 20));
+
 #else /* CONFIG_LIBUKVMEM */
 	free_pages  = pt->fa->free_memory >> UK_PAGING_PAGE_SHIFT;
 	alloc_pages = free_pages - UK_PAGING_PT_PAGES(free_pages);

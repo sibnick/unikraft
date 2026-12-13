@@ -69,6 +69,17 @@
  *            UK_VMA_MAP_SIZE preference outranks the knob either way
  *            (test_vmem_hugepage.c test_0).
  *
+ *   test_3 - the heap allocator's address domain is mapped in full. bbuddy
+ *            only ever hands out addresses inside the domain it was
+ *            initialized with, and ukboot initializes it with exactly the
+ *            eagerly mapped run [Ticket 8921c68fee]. Those two numbers must
+ *            never drift apart or malloc returns unmapped memory whose
+ *            first touch faults inside the allocator's IRQ-off section.
+ *            test_0 walks the heap VMA, which is larger than both; this
+ *            case asks the allocator itself for its domain and walks that,
+ *            so it fails on the drift, not just on a smaller eager run.
+ *            [Ticket 178]
+ *
  * The cases run against the ACTIVE address space and only read kernel
  * state; test_2 maps and unmaps a region of its own.
  */
@@ -84,6 +95,9 @@
 #include <uk/print.h>
 #include <uk/plat/config.h>
 #include <uk/plat/time.h>
+#ifdef CONFIG_LIBUKBOOT_INITBBUDDY
+#include <uk/allocbbuddy.h> /* [Ticket 178] heap domain introspection */
+#endif
 #include <uk/paging.h>
 #include <uk/paging/arch.h>
 #include <uk/vmem.h>
@@ -558,6 +572,82 @@ UK_TESTCASE(ukvmem_bootmap, test_2_global_demand_in_granularity)
 	}
 
 	UK_TEST_EXPECT_SNUM_EQ(uk_vma_unmap(vas, va, BM_T2_LEN, 0), 0);
+}
+
+/* The eager pre-mapping and the heap allocator's initialization domain are
+ * computed from the same expression in ukboot's heap_init() today, and they
+ * are the two things that must stay equal: bbuddy serves its domain and
+ * nothing else, and an address in that domain that is not mapped faults on
+ * first touch inside the allocator's IRQ-off leaf section - the exact
+ * circular wait the eager mapping was introduced to remove
+ * [Ticket 8921c68fee]. test_0 watches the eager run through the heap VMA;
+ * this case asks the live allocator what its domain is (uk_allocbbuddy_domain,
+ * [Ticket 178]) and walks that span leaf by leaf, so any future change that
+ * lets the domain outrun the mapping - growth through uk_alloc_addmem(),
+ * reordered boot steps, a per-core carve that forgets to map - turns this
+ * case red instead of turning malloc into a landmine.
+ */
+UK_TESTCASE(ukvmem_bootmap, test_3_heap_domain_is_mapped_in_full)
+{
+#if !BM_CAN_WALK || !defined(CONFIG_LIBUKBOOT_INITBBUDDY)
+	uk_pr_info("ukvmem-bootmap: heap domain case needs the x86-64 direct map and bbuddy as the default heap allocator\n");
+#else
+	struct uk_vas *vas = uk_vas_get_active();
+	struct uk_pagetable *pt = vas->pt;
+	struct uk_vma *vma, *heap = NULL;
+	__uptr dbase = 0;
+	__sz dlen;
+	__vaddr_t va;
+	unsigned int win = 0, large = 0, small = 0;
+	int lvl;
+
+	dlen = uk_allocbbuddy_domain(uk_alloc_get_default(), &dbase);
+	UK_TEST_ASSERTF(dlen != 0, "default heap allocator is not a bbuddy "
+				   "instance: the ukboot heap domain is not "
+				   "what this case gates");
+
+	uk_list_for_each_entry(vma, &vas->vma_list, vma_list)
+	{
+		if (vma->name && !strcmp(vma->name, "heap")) {
+			heap = vma;
+			break;
+		}
+	}
+	UK_TEST_ASSERTF(heap != NULL, "no 'heap' VMA");
+	UK_TEST_ASSERTF(dbase >= heap->start && dbase + dlen <= heap->end,
+			"heap allocator domain 0x%lx+%lu MiB lies outside the 'heap' VMA 0x%lx-0x%lx: the allocator can serve memory with no VMA behind it",
+			(unsigned long)dbase,
+			(unsigned long)(dlen / BM_MIB),
+			(unsigned long)heap->start,
+			(unsigned long)heap->end);
+
+	/* Every 2 MiB window the allocator can reach must already be a
+	 * leaf: no demand fault is reachable through the heap allocator.
+	 * The domain starts part-way into its first window (ukboot's
+	 * eager mapping starts at the aligned heap base below it, and
+	 * the allocator's own bookkeeping is carved at the head of the
+	 * domain), so the walk covers whole windows from the enclosing
+	 * aligned start. Only the trailing partial window may be 4 KiB
+	 * backed (HEAP_INITIAL_PAGES is not a multiple of a large page).
+	 */
+	for (va = (__vaddr_t)(dbase & ~((__uptr)BM_HUGE - 1));
+	     va < (__vaddr_t)(dbase + dlen); va += BM_HUGE) {
+		lvl = bm_leaf(pt, va, NULL);
+		UK_TEST_ASSERTF(lvl >= 0,
+				"heap domain window 0x%lx is not mapped: the allocator can hand out unmapped memory [Ticket 178]",
+				(unsigned long)va);
+		win++;
+		if (lvl == 0)
+			small++;
+		else
+			large++;
+	}
+	UK_TEST_EXPECT(small <= 1);
+
+	uk_pr_info("ukvmem-bootmap: heap domain 0x%lx+%lu MiB fully mapped: %u windows, %u large-leaf, %u 4-KiB\n",
+		   (unsigned long)dbase, (unsigned long)(dlen / BM_MIB),
+		   win, large, small);
+#endif /* !BM_CAN_WALK || !CONFIG_LIBUKBOOT_INITBBUDDY */
 }
 
 uk_testsuite_register(ukvmem_bootmap, NULL);
