@@ -208,6 +208,14 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 static int virtio_netdev_recv(struct uk_netdev *dev,
 			      struct uk_netdev_rx_queue *queue,
 			      struct uk_netbuf **pkt);
+static unsigned int virtio_netdev_xmit_burst(struct uk_netdev *dev,
+					     struct uk_netdev_tx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n);
+static unsigned int virtio_netdev_recv_burst(struct uk_netdev *dev,
+					     struct uk_netdev_rx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n);
 static const struct uk_hwaddr *virtio_net_mac_get(struct uk_netdev *n);
 static __u16 virtio_net_mtu_get(struct uk_netdev *n);
 static unsigned virtio_net_promisc_get(struct uk_netdev *n);
@@ -380,29 +388,30 @@ out:
 	return status;
 }
 
-static int virtio_netdev_xmit(struct uk_netdev *dev,
-			      struct uk_netdev_tx_queue *queue,
-			      struct uk_netbuf *pkt)
+/*
+ * Prepare one TX netbuf and move it onto the virtqueue: prepend and fill the
+ * virtio header, build the sglist, enqueue the descriptors. No free-descriptor
+ * reclaim and no host notification: the callers own those, so a burst can do
+ * them once per batch. [Ticket b2eb2eeba8]
+ *
+ * @return
+ *   - (>=0): enqueued; the value counts remaining free descriptors as reported
+ *       by the virtqueue
+ *   - (-ENOSPC): ring full; the virtio header was removed again, the buffer
+ *       stays with the caller
+ *   - (<0, other): error; the buffer stays with the caller
+ */
+static int virtio_netdev_xmit_enqueue(struct virtio_net_device *vndev,
+				      struct uk_netdev_tx_queue *queue,
+				      struct uk_netbuf *pkt)
 {
-	struct virtio_net_device *vndev;
 	struct virtio_net_hdr *vhdr;
 	int rc = 0;
-	int status = 0x0;
 	__sz total_len = 0;
 	__u8  *buf_start;
 	__sz buf_len;
 
-	UK_ASSERT(dev);
 	UK_ASSERT(pkt && queue);
-
-	vndev = to_virtionetdev(dev);
-
-	/**
-	 * We are reclaiming the free descriptors from buffers. The function is
-	 * not protected by means of locks. We need to be careful if there are
-	 * multiple context through which we free the tx descriptors.
-	 */
-	virtio_netdev_xmit_free(queue);
 
 	buf_start = pkt->data;
 	buf_len = pkt->len;
@@ -428,8 +437,8 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 	 *       the first netbuf of a queue. If this is not the case,
 	 *       (e.g., due to encapsulation of protocol headers with
 	 *        prepending netbufs) we need to replace the call
-	 *       to `uk_netbuf_sglist_append()`. However, a netbuf
-	 *       chain can only once have set the PARTIAL_CSUM flag.
+	 *        to `uk_netbuf_sglist_append()`. However, a netbuf
+	 *        chain can only once have set the PARTIAL_CSUM flag.
 	 */
 	memset(vhdr, 0, virtio_net_hdr_size(vndev));
 	if (pkt->flags & UK_NETBUF_F_PARTIAL_CSUM) {
@@ -490,6 +499,48 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 	 */
 	rc = virtqueue_buffer_enqueue(queue->vq, pkt, &queue->sg,
 				      queue->sg.sg_nseg, 0);
+	if (unlikely(rc < 0 && rc != -ENOSPC)) {
+		uk_pr_err("Failed to enqueue descriptors into the ring: %d\n",
+			  rc);
+		goto err_remove_vhdr;
+	}
+	if (rc == -ENOSPC) {
+		uk_pr_debug("No more descriptor available\n");
+		/**
+		 * Remove header before exiting because we could not send
+		 */
+		uk_netbuf_header(pkt, -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
+	}
+	return rc;
+
+err_remove_vhdr:
+	uk_netbuf_header(pkt, -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
+err_exit:
+	UK_ASSERT(rc < 0);
+	return rc;
+}
+
+static int virtio_netdev_xmit(struct uk_netdev *dev,
+			      struct uk_netdev_tx_queue *queue,
+			      struct uk_netbuf *pkt)
+{
+	struct virtio_net_device *vndev;
+	int rc;
+	int status = 0x0;
+
+	UK_ASSERT(dev);
+	UK_ASSERT(pkt && queue);
+
+	vndev = to_virtionetdev(dev);
+
+	/**
+	 * We are reclaiming the free descriptors from buffers. The function is
+	 * not protected by means of locks. We need to be careful if there are
+	 * multiple context through which we free the tx descriptors.
+	 */
+	virtio_netdev_xmit_free(queue);
+
+	rc = virtio_netdev_xmit_enqueue(vndev, queue, pkt);
 	if (likely(rc >= 0)) {
 		status |= UK_NETDEV_STATUS_SUCCESS;
 		/**
@@ -501,24 +552,43 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 		 * return UK_NETDEV_STATUS_MORE.
 		 */
 		status |= likely(rc > 0) ? UK_NETDEV_STATUS_MORE : 0x0;
-	} else if (rc == -ENOSPC) {
-		uk_pr_debug("No more descriptor available\n");
-		/**
-		 * Remove header before exiting because we could not send
-		 */
-		uk_netbuf_header(pkt, -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
-	} else {
-		uk_pr_err("Failed to enqueue descriptors into the ring: %d\n",
-			  rc);
-		goto err_remove_vhdr;
 	}
 	return status;
+}
 
-err_remove_vhdr:
-	uk_netbuf_header(pkt, -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
-err_exit:
-	UK_ASSERT(rc < 0);
-	return rc;
+/*
+ * Native burst TX: reclaim free descriptors once, enqueue every frame of the
+ * batch, then notify the host once for the whole batch. That removes one MMIO
+ * doorbell per packet, which is the dominant per-frame host-notification cost
+ * of the single-packet path. [Ticket b2eb2eeba8]
+ *
+ * Mid-burst stop rules follow the burst API contract: the accepted prefix is
+ * what the driver owns; on a full ring or error the loop stops and the
+ * remaining tail stays with the caller.
+ */
+static unsigned int virtio_netdev_xmit_burst(struct uk_netdev *dev,
+					     struct uk_netdev_tx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n)
+{
+	struct virtio_net_device *vndev;
+	unsigned int i;
+	int rc;
+
+	UK_ASSERT(dev && queue && pkts);
+
+	vndev = to_virtionetdev(dev);
+	virtio_netdev_xmit_free(queue);
+
+	for (i = 0; i < n; ++i) {
+		rc = virtio_netdev_xmit_enqueue(vndev, queue, pkts[i]);
+		if (rc < 0)
+			/* Ring full or error: pkts[i] stays with the caller */
+			break;
+	}
+	if (i > 0)
+		virtqueue_host_notify(queue->vq);
+	return i;
 }
 
 static int virtio_netdev_rxq_enqueue(struct virtio_net_device *vndev,
@@ -735,6 +805,77 @@ static int virtio_netdev_recv(struct uk_netdev *dev,
 err_exit:
 	UK_ASSERT(rc < 0);
 	return rc;
+}
+
+/*
+ * Native burst RX: pop up to n frames, refill the consumed slots without
+ * ringing the doorbell, then notify the host once for the whole batch. The
+ * per-frame work (dequeue, header strip, mergeable-chain handling, allocator
+ * callback) is identical to the single-packet path; the amortization is one
+ * doorbell per burst instead of one per packet, like the TX side. [Ticket
+ * b2eb2eeba8]
+ *
+ * Stop rules match uk_netdev_rx_burst(): the burst ends on the count cap, an
+ * empty queue, or a dequeue error; frames dequeued before the stop are all
+ * returned. Interrupt re-arming mirrors virtio_netdev_recv().
+ */
+static unsigned int virtio_netdev_recv_burst(struct uk_netdev *dev,
+					     struct uk_netdev_rx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n)
+{
+	struct virtio_net_device *vndev;
+	unsigned int got = 0;
+	struct uk_netbuf *pkt;
+	int rc;
+
+	UK_ASSERT(dev && queue && pkts);
+
+	vndev = to_virtionetdev(dev);
+
+	/* Queue interrupts have to be off when calling this function */
+	UK_ASSERT(!(queue->intr_enabled & VTNET_INTR_EN));
+
+	while (got < n) {
+		rc = virtio_netdev_rxq_dequeue(vndev, queue, &pkt);
+		if (unlikely(rc < 0)) {
+			uk_pr_err("Failed to dequeue the packet: %d\n", rc);
+			break;
+		}
+		if (!pkt)
+			break; /* queue drained */
+		/* Refill the consumed slots now but hold the doorbell: one
+		 * notification at the end of the burst. */
+		virtio_netdev_rx_fillup(vndev, queue, (queue->nb_desc - rc), 0);
+		pkts[got++] = pkt;
+	}
+	if (got > 0)
+		virtqueue_host_notify(queue->vq);
+
+	/* Enable interrupt only when user had previously enabled it: the same
+	 * check-and-recover race window as virtio_netdev_recv(). */
+	if (queue->intr_enabled & VTNET_INTR_USR_EN_MASK) {
+		rc = virtqueue_intr_enable(queue->vq);
+		if (rc == 1 && got == 0) {
+			/* Packet arrived after the drain and before arming:
+			 * deliver it through the single-packet semantics,
+			 * including the notify that refill needs then. */
+			rc = virtio_netdev_rxq_dequeue(vndev, queue, &pkt);
+			if (unlikely(rc < 0)) {
+				uk_pr_err("Failed to dequeue the packet: %d\n",
+					  rc);
+				return got;
+			}
+			if (pkt) {
+				pkts[got++] = pkt;
+				virtio_netdev_rx_fillup(vndev, queue,
+							(queue->nb_desc - rc),
+							1);
+				virtqueue_intr_enable(queue->vq);
+			}
+		}
+	}
+	return got;
 }
 
 static struct uk_netdev_rx_queue *virtio_netdev_rx_queue_setup(
@@ -1439,7 +1580,9 @@ static int virtio_net_add_dev(struct virtio_dev *vdev)
 	vndev->vdev = vdev;
 	/* register netdev */
 	vndev->netdev.rx_one = virtio_netdev_recv;
+	vndev->netdev.rx_burst = virtio_netdev_recv_burst;
 	vndev->netdev.tx_one = virtio_netdev_xmit;
+	vndev->netdev.tx_burst = virtio_netdev_xmit_burst;
 	vndev->netdev.ops = &virtio_netdev_ops;
 
 	rc = uk_netdev_drv_register(&vndev->netdev, a, drv_name);
