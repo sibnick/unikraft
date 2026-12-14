@@ -394,6 +394,42 @@ typedef int (*uk_netdev_tx_one_t)(struct uk_netdev *dev,
 				  struct uk_netdev_tx_queue *queue,
 				  struct uk_netbuf *pkt);
 
+/**
+ * Driver callback type to retrieve up to @p n packets from a RX queue.
+ *
+ * Optional. If a driver does not provide it, uk_netdev_rx_burst() falls
+ * back to repeated rx_one() calls. Stop rules mirror uk_netdev_rx_one():
+ * on return, pkts[0..rc-1] hold the received buffers, where rc is the
+ * return value. A return value below @p n means the queue is drained (or
+ * the driver hit an error; buffers dequeued before it are still returned).
+ * Received buffers belong to the caller.
+ *
+ * @return
+ *   Number of packets received (0..n). 0 means the queue was empty.
+ */
+typedef unsigned int (*uk_netdev_rx_burst_t)(struct uk_netdev *dev,
+					     struct uk_netdev_rx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n);
+
+/**
+ * Driver callback type to submit up to @p n packets to a TX queue.
+ *
+ * Optional. If a driver does not provide it, uk_netdev_tx_burst() falls
+ * back to repeated tx_one() calls. The driver accepts the longest prefix
+ * pkts[0..rc-1], where rc is the return value, and owns every buffer it
+ * accepted (including on mid-burst failure). The caller keeps and must
+ * finish with the tail pkts[rc..n-1]: retry or free it.
+ *
+ * @return
+ *   Number of packets accepted (0..n). Less than @p n means the TX queue
+ *   was full or the driver hit an error at that position.
+ */
+typedef unsigned int (*uk_netdev_tx_burst_t)(struct uk_netdev *dev,
+					     struct uk_netdev_tx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n);
+
 /** Driver callback type to query link state (1 = up, 0 = down). */
 typedef int (*uk_netdev_link_state_get_t)(struct uk_netdev *dev);
 
@@ -511,7 +547,8 @@ struct uk_netdev_stats {
  * NETDEV
  * A structure used to interact with a network device.
  *
- * Function callbacks (tx_one, rx_one, ops) are registered by the driver before
+ * Function callbacks (tx_one, rx_one, optional tx_burst, rx_burst, ops) are
+ * registered by the driver before
  * registering the netdev. They change during device life time. Packet RX/TX
  * functions are added directly to this structure for performance reasons.
  * It prevents another indirection to ops.
@@ -522,6 +559,12 @@ struct uk_netdev {
 
 	/** Packet reception. */
 	uk_netdev_rx_one_t          rx_one; /* by driver */
+
+	/** Batch packet transmission. Optional: NULL = no native burst path. */
+	uk_netdev_tx_burst_t        tx_burst; /* by driver, optional */
+
+	/** Batch packet reception. Optional: NULL = no native burst path. */
+	uk_netdev_rx_burst_t        rx_burst; /* by driver, optional */
 
 	/** Pointer to API-internal state data. */
 	struct uk_netdev_data       *_data;
