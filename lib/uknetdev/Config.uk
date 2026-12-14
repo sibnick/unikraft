@@ -53,6 +53,7 @@ config LIBUKNETDEV_EINFO_LIBPARAM_MAXCOUNT
 config LIBUKNETDEV_STATS
 	bool "Collect network statistics"
 	default n
+	select LIBUKSTORE
 	help
 		Collect per-interface and global statistics.
 endif
