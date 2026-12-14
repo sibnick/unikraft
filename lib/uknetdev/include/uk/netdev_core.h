@@ -407,6 +407,16 @@ typedef int (*uk_netdev_tx_one_t)(struct uk_netdev *dev,
  * @return
  *   Number of packets received (0..n). 0 means the queue was empty.
  */
+/*
+ * Feature marker for the optional burst RX/TX API (the tx_burst/rx_burst
+ * struct fields and the uk_netdev_tx_burst()/uk_netdev_rx_burst() wrappers
+ * with their generic fallback). Out-of-tree drivers probe this macro to
+ * register native burst callbacks while still building against cores that
+ * lack the API, where the fallback wrapper preserves the same behavior.
+ * [Ticket b2eb2eeba8]
+ */
+#define UK_NETDEV_HAS_BURST_API 1
+
 typedef unsigned int (*uk_netdev_rx_burst_t)(struct uk_netdev *dev,
 					     struct uk_netdev_rx_queue *queue,
 					     struct uk_netbuf *pkts[],
