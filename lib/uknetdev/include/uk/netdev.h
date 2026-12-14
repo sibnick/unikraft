@@ -605,6 +605,186 @@ static inline int uk_netdev_tx_one(struct uk_netdev *dev, uint16_t queue_id,
 }
 
 /**
+ * Receive up to @p n packets from a RX queue in one call.
+ *
+ * Fast path: if the driver registered a native rx_burst(), it is called
+ * once. Otherwise this wrapper falls back to repeated rx_one() calls under
+ * the documented single-packet stop rules: buffers are delivered while the
+ * driver reports UK_NETDEV_STATUS_SUCCESS; the burst ends when the driver
+ * reports an empty queue (SUCCESS without UK_NETDEV_STATUS_MORE) or a
+ * failure. Behavior is therefore identical to a hand-written rx_one()
+ * drain loop, except that the packet statistics are accounted once per
+ * burst instead of once per packet.
+ *
+ * Like uk_netdev_rx_one(), queue interrupts must be off while calling this
+ * function; drivers that support interrupts re-arm them when the burst
+ * finds the queue empty.
+ *
+ * Note: the rx_m.fifo (allocator underrun) statistic is maintained on the
+ * single-packet path only; burst callers track allocator shortfalls
+ * through their own error paths.
+ *
+ * @param dev
+ *   The Unikraft Network Device.
+ * @param queue_id
+ *   The index of the receive queue to poll. The value must be in the range
+ *   [0, nb_rx_queue - 1] previously supplied to uk_netdev_configure().
+ * @param pkts
+ *   Array of at least @p n pointers; filled with the received netbufs.
+ *   Only pkts[0..return-1] are written. Received buffers belong to the
+ *   caller.
+ * @param n
+ *   Maximum number of packets to receive.
+ * @return
+ *   Number of packets received (0..n). 0 means the queue was empty or the
+ *   first receive failed.
+ */
+static inline unsigned int uk_netdev_rx_burst(struct uk_netdev *dev,
+					      uint16_t queue_id,
+					      struct uk_netbuf *pkts[],
+					      unsigned int n)
+{
+	unsigned int i;
+	unsigned int rc = 0;
+
+	UK_ASSERT(dev);
+	UK_ASSERT(dev->rx_one);
+	UK_ASSERT(queue_id < CONFIG_LIBUKNETDEV_MAXNBQUEUES);
+	UK_ASSERT(dev->_data->state == UK_NETDEV_RUNNING);
+	UK_ASSERT(dev->_rx_queue[queue_id] &&
+		  !PTRISERR(dev->_rx_queue[queue_id]));
+	UK_ASSERT(pkts);
+
+	if (unlikely(n == 0))
+		return 0;
+
+	if (dev->rx_burst) {
+		rc = dev->rx_burst(dev, dev->_rx_queue[queue_id], pkts, n);
+	} else {
+		struct uk_netdev_rx_queue *q = dev->_rx_queue[queue_id];
+
+		for (i = 0; i < n; ++i) {
+			int ret = dev->rx_one(dev, q, &pkts[i]);
+
+			if (unlikely(ret < 0 ||
+				     !(ret & UK_NETDEV_STATUS_SUCCESS)))
+				break; /* no buffer in pkts[i] */
+			++rc;
+			if (!(ret & UK_NETDEV_STATUS_MORE))
+				break; /* queue drained */
+		}
+	}
+
+#ifdef CONFIG_LIBUKNETDEV_STATS
+	if (rc > 0) {
+		struct uk_netbuf *nb;
+		unsigned int j;
+		size_t bytes = 0;
+
+		for (j = 0; j < rc; ++j)
+			UK_NETBUF_CHAIN_FOREACH(nb, pkts[j])
+				bytes += nb->len;
+
+		/* One statistic update per burst: this is the amortization
+		 * the fallback path adds over repeated rx_one() calls. */
+		ukarch_spin_lock(&dev->_stats_lock);
+		dev->_stats.rx_m.bytes += bytes;
+		dev->_stats.rx_m.packets += rc;
+		ukarch_spin_unlock(&dev->_stats_lock);
+	}
+#endif /* CONFIG_LIBUKNETDEV_STATS */
+
+	return rc;
+}
+
+/**
+ * Submit up to @p n packets to a TX queue in one call.
+ *
+ * Fast path: if the driver registered a native tx_burst(), it is called
+ * once and may amortize device notifications across the batch. Otherwise
+ * this wrapper falls back to repeated tx_one() calls under the documented
+ * single-packet stop rules: packets are submitted while the driver
+ * reports UK_NETDEV_STATUS_SUCCESS; the burst ends when the driver
+ * reports a full queue (SUCCESS without UK_NETDEV_STATUS_MORE) or a
+ * failure. Statistics are accounted once per burst instead of once per
+ * packet.
+ *
+ * Ownership follows tx_one(): the driver owns every buffer it accepted
+ * and frees it once the device transmitted it. The caller owns the tail
+ * pkts[rc..n-1] and must finish with it: retry it later or free it.
+ *
+ * @param dev
+ *   The Unikraft Network Device.
+ * @param queue_id
+ *   The index of the transmit queue to send to. The value must be in the
+ *   range [0, nb_tx_queue - 1] previously supplied to uk_netdev_configure().
+ * @param pkts
+ *   Array of @p n netbufs to send. None of them may be NULL. Entries
+ *   pkts[0..rc-1] are consumed by the driver; the caller owns the rest.
+ * @param n
+ *   Maximum number of packets to submit.
+ * @return
+ *   Number of packets accepted (0..n). Less than @p n means the TX queue
+ *   is full or the driver hit an error; it is not an error by itself.
+ */
+static inline unsigned int uk_netdev_tx_burst(struct uk_netdev *dev,
+					      uint16_t queue_id,
+					      struct uk_netbuf *pkts[],
+					      unsigned int n)
+{
+	unsigned int i;
+	unsigned int rc = 0;
+
+	UK_ASSERT(dev);
+	UK_ASSERT(dev->tx_one);
+	UK_ASSERT(queue_id < CONFIG_LIBUKNETDEV_MAXNBQUEUES);
+	UK_ASSERT(dev->_data->state == UK_NETDEV_RUNNING);
+	UK_ASSERT(dev->_tx_queue[queue_id] &&
+		  !PTRISERR(dev->_tx_queue[queue_id]));
+	UK_ASSERT(pkts);
+
+	if (unlikely(n == 0))
+		return 0;
+
+	if (dev->tx_burst) {
+		rc = dev->tx_burst(dev, dev->_tx_queue[queue_id], pkts, n);
+	} else {
+		struct uk_netdev_tx_queue *q = dev->_tx_queue[queue_id];
+
+		for (i = 0; i < n; ++i) {
+			int ret = dev->tx_one(dev, q, pkts[i]);
+
+			if (unlikely(ret < 0 ||
+				     !(ret & UK_NETDEV_STATUS_SUCCESS)))
+				break; /* pkts[i] not accepted */
+			++rc; /* accepted: the driver owns pkts[i] */
+			if (!(ret & UK_NETDEV_STATUS_MORE))
+				break; /* ring full */
+		}
+	}
+
+#ifdef CONFIG_LIBUKNETDEV_STATS
+	if (rc > 0) {
+		struct uk_netbuf *nb;
+		unsigned int j;
+		size_t bytes = 0;
+
+		for (j = 0; j < rc; ++j)
+			UK_NETBUF_CHAIN_FOREACH(nb, pkts[j])
+				bytes += nb->len;
+
+		/* One statistic update per burst, as in uk_netdev_rx_burst */
+		ukarch_spin_lock(&dev->_stats_lock);
+		dev->_stats.tx_m.bytes += bytes;
+		dev->_stats.tx_m.packets += rc;
+		ukarch_spin_unlock(&dev->_stats_lock);
+	}
+#endif /* CONFIG_LIBUKNETDEV_STATS */
+
+	return rc;
+}
+
+/**
  * Tests for status flags returned by `uk_netdev_rx_one` or `uk_netdev_tx_one`.
  * When the functions returned an error code or one of the selected flags is
  * unset, this macro returns False.
