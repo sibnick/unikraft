@@ -349,6 +349,17 @@ void uk_plat_native_ectx_store(struct uk_plat_native_ectx *state)
 	UK_ASSERT(state);
 	UK_ASSERT(IS_ALIGNED((__uptr)state, ectx_align));
 
+	/*
+	 * Sanitize the XSAVE header first: XSAVEOPT updates only the RFBM
+	 * bits of XSTATE_BV and never writes XCOMP_BV or the reserved header
+	 * bytes, so stale garbage there survives the save and makes the
+	 * paired XRSTOR #GP on the reserved-bit check. Callers may save into
+	 * fresh (uninitialized) or reused memory, so the guarantee must be
+	 * established here, at the save site, for every caller.
+	 */
+	if (ectx_method == X86_SAVE_XSAVE || ectx_method == X86_SAVE_XSAVEOPT)
+		uk_plat_native_ectx_sanitize(state);
+
 	switch (ectx_method) {
 	case X86_SAVE_NONE:
 		/* nothing to do */
