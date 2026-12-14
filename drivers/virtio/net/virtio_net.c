@@ -552,6 +552,15 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 		 * return UK_NETDEV_STATUS_MORE.
 		 */
 		status |= likely(rc > 0) ? UK_NETDEV_STATUS_MORE : 0x0;
+	} else if (unlikely(rc == -ENOSPC)) {
+		/**
+		 * Ring full. We may not doorbell again until this or a
+		 * later packet is accepted, so if the host lost track of
+		 * already-published descriptors it would idle forever.
+		 * Force one doorbell to make it re-scan the ring.
+		 * [Ticket b2eb2eeba8]
+		 */
+		virtqueue_host_notify_force(queue->vq);
 	}
 	return status;
 }
@@ -586,7 +595,12 @@ static unsigned int virtio_netdev_xmit_burst(struct uk_netdev *dev,
 			/* Ring full or error: pkts[i] stays with the caller */
 			break;
 	}
-	if (i > 0)
+	if (i > 0 && i < n)
+		/* Stopped mid-batch with space still requested: use the
+		 * forced doorbell, same liveness reason as the xmit path.
+		 * [Ticket b2eb2eeba8] */
+		virtqueue_host_notify_force(queue->vq);
+	else if (i > 0)
 		virtqueue_host_notify(queue->vq);
 	return i;
 }
