@@ -702,6 +702,9 @@ static void virtio_net_rx_csum_complete(struct uk_netbuf *m)
 	ip = p + 14;
 	if ((ip[0] >> 4) != 4)
 		return;
+	/* A fragment does not contain the complete transport segment. */
+	if ((ip[6] & 0x3f) || ip[7])
+		return;
 	ihl = (__u16)((ip[0] & 0x0f) << 2);
 	l4len = (__u16)((ip[2] << 8) | ip[3]);
 	if (ihl < 20 || l4len < ihl || (size_t)(14 + l4len) > m->len)
@@ -731,6 +734,8 @@ static void virtio_net_rx_csum_complete(struct uk_netbuf *m)
 	if (l4len & 1)
 		sum += (__u32)(l4[l4len - 1] << 8);
 	res = (__u16)~vnet_csum_fold(sum);
+	if (ip[9] == 17 && res == 0)
+		res = 0xffff;
 	*(__u8 *)(m->data + 14 + ihl + off) = (__u8)(res >> 8);
 	*(__u8 *)(m->data + 14 + ihl + off + 1) = (__u8)(res & 0xff);
 	m->flags &= ~(__u16)UK_NETBUF_F_PARTIAL_CSUM;
