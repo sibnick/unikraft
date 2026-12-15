@@ -587,7 +587,7 @@ static unsigned int virtio_netdev_xmit_burst(struct uk_netdev *dev,
 {
 	struct virtio_net_device *vndev;
 	unsigned int i;
-	int rc;
+	int rc = 0;
 
 	UK_ASSERT(dev && queue && pkts);
 
@@ -600,7 +600,7 @@ static unsigned int virtio_netdev_xmit_burst(struct uk_netdev *dev,
 			/* Ring full or error: pkts[i] stays with the caller */
 			break;
 	}
-	if (i > 0 && i < n)
+	if (rc == -ENOSPC)
 		/* Stopped mid-batch with space still requested: use the
 		 * forced doorbell, same liveness reason as the xmit path.
 		 * [Ticket b2eb2eeba8] */
@@ -935,11 +935,15 @@ static unsigned int virtio_netdev_recv_burst(struct uk_netdev *dev,
 	/* Queue interrupts have to be off when calling this function */
 	UK_ASSERT(!(queue->intr_enabled & VTNET_INTR_EN));
 
+	if (!n)
+		return 0;
+
+drain:
 	while (got < n) {
 		rc = virtio_netdev_rxq_dequeue(vndev, queue, &pkt);
 		if (unlikely(rc < 0)) {
 			uk_pr_err("Failed to dequeue the packet: %d\n", rc);
-			break;
+			goto out;
 		}
 		if (!pkt)
 			break; /* queue drained */
@@ -948,31 +952,17 @@ static unsigned int virtio_netdev_recv_burst(struct uk_netdev *dev,
 		virtio_netdev_rx_fillup(vndev, queue, (queue->nb_desc - rc), 0);
 		pkts[got++] = pkt;
 	}
-	if (got > 0)
-		virtqueue_host_notify(queue->vq);
-
-	/* Enable interrupt only when user had previously enabled it: the same
-	 * check-and-recover race window as virtio_netdev_recv(). */
+	/* A short burst must leave interrupts armed, or retry if packets
+	 * arrived between the empty check and arming. A full burst tells the
+	 * caller to poll again even when arming detects more packets. */
 	if (queue->intr_enabled & VTNET_INTR_USR_EN_MASK) {
 		rc = virtqueue_intr_enable(queue->vq);
-		if (rc == 1 && got == 0) {
-			/* Packet arrived after the drain and before arming:
-			 * deliver it through the single-packet semantics,
-			 * including the notify that refill needs then. */
-			rc = virtio_netdev_rxq_dequeue(vndev, queue, &pkt);
-			if (unlikely(rc < 0)) {
-				uk_pr_err("Failed to dequeue the packet: %d\n",
-					  rc);
-				return got;
-			}
-			if (pkt) {
-				pkts[got++] = pkt;
-				virtio_netdev_rx_fillup(
-				    vndev, queue, (queue->nb_desc - rc), 1);
-				virtqueue_intr_enable(queue->vq);
-			}
-		}
+		if (rc == 1 && got < n)
+			goto drain;
 	}
+out:
+	if (got > 0)
+		virtqueue_host_notify(queue->vq);
 	return got;
 }
 
