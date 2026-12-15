@@ -734,6 +734,10 @@ static inline unsigned int uk_netdev_tx_burst(struct uk_netdev *dev,
 {
 	unsigned int i;
 	unsigned int rc = 0;
+#ifdef CONFIG_LIBUKNETDEV_STATS
+	struct uk_netbuf *nb;
+	size_t bytes = 0;
+#endif
 
 	UK_ASSERT(dev);
 	UK_ASSERT(dev->tx_one);
@@ -747,16 +751,46 @@ static inline unsigned int uk_netdev_tx_burst(struct uk_netdev *dev,
 		return 0;
 
 	if (dev->tx_burst) {
+#ifdef CONFIG_LIBUKNETDEV_STATS
+		/* The driver may modify or free accepted packets immediately.
+		 */
+		for (i = 0; i < n; ++i) {
+			UK_NETBUF_CHAIN_FOREACH(nb, pkts[i])
+			{
+				bytes += nb->len;
+			}
+		}
+#endif
 		rc = dev->tx_burst(dev, dev->_tx_queue[queue_id], pkts, n);
+#ifdef CONFIG_LIBUKNETDEV_STATS
+		for (i = rc; i < n; ++i) {
+			UK_NETBUF_CHAIN_FOREACH(nb, pkts[i])
+			{
+				bytes -= nb->len;
+			}
+		}
+#endif
 	} else {
 		struct uk_netdev_tx_queue *q = dev->_tx_queue[queue_id];
 
 		for (i = 0; i < n; ++i) {
-			int ret = dev->tx_one(dev, q, pkts[i]);
+			int ret;
+#ifdef CONFIG_LIBUKNETDEV_STATS
+			size_t pkt_bytes = 0;
+
+			UK_NETBUF_CHAIN_FOREACH(nb, pkts[i])
+			{
+				pkt_bytes += nb->len;
+			}
+#endif
+			ret = dev->tx_one(dev, q, pkts[i]);
 
 			if (unlikely(ret < 0 ||
 				     !(ret & UK_NETDEV_STATUS_SUCCESS)))
 				break; /* pkts[i] not accepted */
+#ifdef CONFIG_LIBUKNETDEV_STATS
+			bytes += pkt_bytes;
+#endif
 			++rc; /* accepted: the driver owns pkts[i] */
 			if (!(ret & UK_NETDEV_STATUS_MORE))
 				break; /* ring full */
@@ -765,14 +799,6 @@ static inline unsigned int uk_netdev_tx_burst(struct uk_netdev *dev,
 
 #ifdef CONFIG_LIBUKNETDEV_STATS
 	if (rc > 0) {
-		struct uk_netbuf *nb;
-		unsigned int j;
-		size_t bytes = 0;
-
-		for (j = 0; j < rc; ++j)
-			UK_NETBUF_CHAIN_FOREACH(nb, pkts[j])
-				bytes += nb->len;
-
 		/* One statistic update per burst, as in uk_netdev_rx_burst */
 		ukarch_spin_lock(&dev->_stats_lock);
 		dev->_stats.tx_m.bytes += bytes;
