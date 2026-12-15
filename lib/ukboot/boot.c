@@ -95,6 +95,7 @@
 #include <uk/plat/memory.h>
 #include <uk/plat/time.h>
 #include <uk/essentials.h>
+#include <uk/arch.h>
 #include <uk/print.h>
 #include <uk/ctors.h>
 #include <uk/init.h>
@@ -783,16 +784,16 @@ static void heap_grow_setup(struct uk_pagetable *pt, __vaddr_t base,
 	 * granularity so every batch after it is 2 MiB aligned and can
 	 * map as large leaves.
 	 */
-	heap_grow_next = base + ((eager_pages + HEAP_INITIAL_PAGES)
-				 << UK_PAGING_PAGE_SHIFT);
+	heap_grow_next = base + (eager_pages << UK_PAGING_PAGE_SHIFT);
 	heap_grow_end = span_end;
 	heap_grow_reserve = (free_pages / 8) + UK_PAGING_PT_PAGES(free_pages);
-	uk_pr_info("ukboot: heap: on-demand grow armed: batch %lu MiB, frame reserve %lu MiB, growable span %lu MiB\n",
-		   (unsigned long)((HEAP_GROW_BATCH_PAGES
-				    << UK_PAGING_PAGE_SHIFT) >> 20),
-		   (unsigned long)((heap_grow_reserve << UK_PAGING_PAGE_SHIFT)
-				   >> 20),
-		   (unsigned long)((heap_grow_end - heap_grow_next) >> 20));
+	uk_pr_info(
+	    "ukboot: heap: on-demand grow armed: batch %lu MiB, frame reserve "
+	    "%lu MiB, growable span %lu MiB\n",
+	    (unsigned long)((HEAP_GROW_BATCH_PAGES << UK_PAGING_PAGE_SHIFT) >>
+			    20),
+	    (unsigned long)((heap_grow_reserve << UK_PAGING_PAGE_SHIFT) >> 20),
+	    (unsigned long)((heap_grow_end - heap_grow_next) >> 20));
 }
 
 /* Map `[va, va+n)` inside the heap span and hand it to the allocator.
@@ -821,18 +822,24 @@ static int heap_grow_chunk(struct uk_alloc *a, __vaddr_t va,
 static int heap_grow(void *ctx, unsigned long num_pages)
 {
 	struct uk_alloc *a = ctx;
-	unsigned int cpu1 = (unsigned int)uk_sched_current_cpu() + 1;
+	int cpu = uk_sched_current_cpu();
+	unsigned int cpu1;
 	unsigned int exp;
 	unsigned long free_pages, usable, target, rem, npages;
-	__vaddr_t va;
+	__vaddr_t va, start;
 	int rc;
 
+	/* An unknown CPU cannot safely claim a per-CPU reentry token. */
+	if (cpu < 0)
+		return -EAGAIN;
+	cpu1 = (unsigned int)cpu + 1;
 	for (;;) {
 		exp = 0;
 		if (uk_compare_exchange_n(&heap_grow_owner, &exp, cpu1))
 			break;
 		if (exp == cpu1)
 			return -EAGAIN; /* grow miss inside the grower */
+		uk_arch_spinwait();
 	}
 
 	if (heap_grow_next >= heap_grow_end) {
@@ -840,14 +847,17 @@ static int heap_grow(void *ctx, unsigned long num_pages)
 		goto out;
 	}
 	free_pages = heap_grow_fa->free_memory >> UK_PAGING_PAGE_SHIFT;
-	if (free_pages <= heap_grow_reserve) {
+	if (free_pages <= heap_grow_reserve ||
+	    free_pages - heap_grow_reserve < 512) {
 		rc = -ENOMEM;
 		if (!heap_grow_warned) {
 			heap_grow_warned = 1;
-			uk_pr_warn("ukboot: heap: grow refused, frame reserve %lu MiB reached; heap failures below are real memory pressure [Ticket 5761806920]\n",
-				   (unsigned long)
-				   ((heap_grow_reserve
-				     << UK_PAGING_PAGE_SHIFT) >> 20));
+			uk_pr_warn("ukboot: heap: grow refused, frame reserve "
+				   "%lu MiB reached; heap failures below are "
+				   "real memory pressure [Ticket 5761806920]\n",
+				   (unsigned long)((heap_grow_reserve
+						    << UK_PAGING_PAGE_SHIFT) >>
+						   20));
 		}
 		goto out;
 	}
@@ -866,20 +876,21 @@ static int heap_grow(void *ctx, unsigned long num_pages)
 		target = usable;
 
 	rem = target;
-	va = heap_grow_next;
+	va = start = heap_grow_next;
 	if ((((uintptr_t)va) & (UK_PAGING_PAGE_Lx_SIZE(1) - 1)) != 0 &&
 	    rem > 0) {
 		/* fill the first partial large-page window at 4 KiB
 		 * granularity so every chunk after it is 2 MiB aligned
 		 * and can map as large leaves.
 		 */
-		npages = (UK_PAGING_PAGE_Lx_SIZE(1)
-			  - (((uintptr_t)va)
-			     & (UK_PAGING_PAGE_Lx_SIZE(1) - 1)))
-			 >> UK_PAGING_PAGE_SHIFT;
+		npages =
+		    (UK_PAGING_PAGE_Lx_SIZE(1) -
+		     (((uintptr_t)va) & (UK_PAGING_PAGE_Lx_SIZE(1) - 1))) >>
+		    UK_PAGING_PAGE_SHIFT;
 		if (npages > (heap_grow_end - va) >> UK_PAGING_PAGE_SHIFT)
-			npages = (heap_grow_end - va)
-				 >> UK_PAGING_PAGE_SHIFT;
+			npages = (heap_grow_end - va) >> UK_PAGING_PAGE_SHIFT;
+		if (npages > rem)
+			npages = rem;
 		if (npages > 0) {
 			rc = heap_grow_chunk(a, va, npages);
 			if (rc)
@@ -888,17 +899,21 @@ static int heap_grow(void *ctx, unsigned long num_pages)
 			va = heap_grow_next;
 		}
 	}
-	if (rem >= 512 &&
-	    va + (rem << UK_PAGING_PAGE_SHIFT) > heap_grow_end)
+	if (rem >= 512 && va + (rem << UK_PAGING_PAGE_SHIFT) > heap_grow_end)
 		rem = ((heap_grow_end - va) >> UK_PAGING_PAGE_SHIFT) & ~511UL;
 	if (rem >= 512) {
 		rc = heap_grow_chunk(a, va, rem);
 		if (rc)
 			goto out;
 	}
-	rc = 0;
+	rc = heap_grow_next != start ? 0 : -ENOSPC;
 out:
-	heap_grow_owner = 0;
+	if (rc == -ENOSPC && !heap_grow_warned) {
+		heap_grow_warned = 1;
+		uk_pr_warn("ukboot: heap: no usable space remains in the "
+			   "growth span\n");
+	}
+	uk_store_n(&heap_grow_owner, 0);
 	return rc;
 }
 #endif /* CONFIG_LIBUKBOOT_HEAP_GROW */
