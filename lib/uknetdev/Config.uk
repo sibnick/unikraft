@@ -56,4 +56,9 @@ config LIBUKNETDEV_STATS
 	select LIBUKSTORE
 	help
 		Collect per-interface and global statistics.
+
+config LIBUKNETDEV_TEST
+	bool "Enable netdev unit tests"
+	default n
+	select LIBUKTEST
 endif
