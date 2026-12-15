@@ -328,8 +328,8 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 		 * so no move or steal can observe it half-terminated.
 		 * [Ticket 78729e6f79]
 		 */
-		uk_thread_set_exited(thread);
 		uk_sched_migration_lock_release(mflags);
+		uk_thread_set_exited(thread);
 
 		/* free thread resources immediately */
 		uk_thread_release(thread);
