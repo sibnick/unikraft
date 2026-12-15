@@ -50,6 +50,31 @@ struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len);
  */
 struct uk_alloc *uk_allocbbuddy_init_shared(void *base, size_t len);
 
+/*
+ * Report the address domain an existing instance can hand out: the
+ * total bytes across every region added to it, and its lowest address
+ * through `base`. Returns 0 if `a` is not a bbuddy allocator. For the
+ * default heap - a single contiguous region - this is exactly the span
+ * the allocator serves. Takes the allocator lock: a diagnostic and
+ * test entry point, not an allocation fast path. [Ticket 178]
+ */
+/*
+ * Install a grow hook called on the ENOMEM path of allocations from
+ * this instance, with the allocator lock dropped and interrupts
+ * enabled. The hook is expected to map fresh memory and extend the
+ * instance over it (uk_alloc_addmem) before returning 0, upon which the
+ * failed allocation is retried once. `num_pages` names the request
+ * that missed, so the hook can grow enough to cover it. Set exactly
+ * once at boot, before
+ * other CPUs allocate; the fields are read lock-free. Returns -EINVAL
+ * if `a` is not a bbuddy allocator. [Ticket 5761806920]
+ */
+int uk_allocbbuddy_set_grow(struct uk_alloc *a,
+			    int (*grow)(void *ctx, unsigned long num_pages),
+			    void *ctx);
+
+__sz uk_allocbbuddy_domain(struct uk_alloc *a, __uptr *base);
+
 #ifdef __cplusplus
 }
 #endif

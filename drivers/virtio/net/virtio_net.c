@@ -42,11 +42,11 @@
 #include <virtio/virtqueue.h>
 #include <virtio/virtio_net.h>
 
-#define DRIVER_NAME	"virtio-net"
+#define DRIVER_NAME "virtio-net"
 
 /* VIRTIO_PKT_BUFFER_LEN = VIRTIO_NET_HDR + ETH_HDR + ETH_PKT_PAYLOAD_LEN */
-#define VIRTIO_PKT_BUFFER_LEN(_vndev)				\
-	((UK_ETH_PAYLOAD_MAXLEN) + (UK_ETH_HDR_UNTAGGED_LEN) +	\
+#define VIRTIO_PKT_BUFFER_LEN(_vndev)                                          \
+	((UK_ETH_PAYLOAD_MAXLEN) + (UK_ETH_HDR_UNTAGGED_LEN) +                 \
 	 (__sz)virtio_net_hdr_size(_vndev))
 
 /**
@@ -62,7 +62,7 @@
  * it is mathematically guaranteed to be entirely contained in one single
  * page.
  */
-#define VIRTIO_PKT_BUFFER_ALIGN			2048
+#define VIRTIO_PKT_BUFFER_ALIGN 2048
 
 /**
  * When mergeable buffers are not negotiated, the virtio_net_hdr_padded struct
@@ -70,20 +70,20 @@
  * both keep the VirtIO header and the data non-contiguous and to keep the
  * frame's payload 4 byte aligned.
  */
-#define VTNET_HDR_SIZE_PADDED(_vndev)			\
+#define VTNET_HDR_SIZE_PADDED(_vndev)                                          \
 	(ALIGN_UP((__sz)virtio_net_hdr_size(_vndev), 4) + 4)
 
-#define  VTNET_INTR_EN				UK_BIT(0)
-#define  VTNET_INTR_EN_MASK			0x01
-#define  VTNET_INTR_USR_EN			UK_BIT(1)
-#define  VTNET_INTR_USR_EN_MASK			0x02
+#define VTNET_INTR_EN UK_BIT(0)
+#define VTNET_INTR_EN_MASK 0x01
+#define VTNET_INTR_USR_EN UK_BIT(1)
+#define VTNET_INTR_USR_EN_MASK 0x02
 
 /**
  * Define max possible fragments for the network packets.
  */
-#define NET_MAX_FRAGMENTS    ((__U16_MAX >> __PAGE_SHIFT) + 2)
+#define NET_MAX_FRAGMENTS ((__U16_MAX >> __PAGE_SHIFT) + 2)
 
-#define to_virtionetdev(ndev) \
+#define to_virtionetdev(ndev)                                                  \
 	__containerof(ndev, struct virtio_net_device, netdev)
 
 typedef enum {
@@ -149,10 +149,10 @@ struct virtio_net_device {
 	/* Count of the number of the virtqueues */
 	__u16 max_vqueue_pairs;
 	/* List of the Rx/Tx queue */
-	__u16    rx_vqueue_cnt;
-	struct   uk_netdev_rx_queue *rxqs;
-	__u16    tx_vqueue_cnt;
-	struct   uk_netdev_tx_queue *txqs;
+	__u16 rx_vqueue_cnt;
+	struct uk_netdev_rx_queue *rxqs;
+	__u16 tx_vqueue_cnt;
+	struct uk_netdev_tx_queue *txqs;
 	/* The netdevice identifier */
 	__u16 uid;
 	/* The max mtu */
@@ -166,9 +166,9 @@ struct virtio_net_device {
 	/* RX promiscuous mode. */
 	__u8 promisc : 1;
 	/* Expected amount of descriptors per buffer */
-#define VIRTIO_NET_BUF_DESCR_COUNT_INLINE		1
-#define VIRTIO_NET_BUF_DESCR_COUNT_SEPARATE		2
-	__u8 buf_descr_count: 2;
+#define VIRTIO_NET_BUF_DESCR_COUNT_INLINE 1
+#define VIRTIO_NET_BUF_DESCR_COUNT_SEPARATE 2
+	__u8 buf_descr_count : 2;
 };
 
 /**
@@ -185,18 +185,16 @@ static int virtio_netdev_rxtx_alloc(struct virtio_net_device *vndev,
 static int virtio_netdev_probe(struct uk_netdev *n);
 static int virtio_netdev_feature_negotiate(struct uk_netdev *n,
 					   const struct uk_netdev_conf *conf);
-static struct uk_netdev_tx_queue *virtio_netdev_tx_queue_setup(
-					struct uk_netdev *n, __u16 queue_id,
-					__u16 nb_desc,
-					struct uk_netdev_txqueue_conf *conf);
+static struct uk_netdev_tx_queue *
+virtio_netdev_tx_queue_setup(struct uk_netdev *n, __u16 queue_id, __u16 nb_desc,
+			     struct uk_netdev_txqueue_conf *conf);
 static int virtio_netdev_vqueue_setup(struct virtio_net_device *vndev,
 				      __u16 queue_id, __u16 nr_desc,
 				      virtq_type_t queue_type,
 				      struct uk_alloc *a);
-static struct uk_netdev_rx_queue *virtio_netdev_rx_queue_setup(
-					struct uk_netdev *n,
-					__u16 queue_id, __u16 nb_desc,
-					struct uk_netdev_rxqueue_conf *conf);
+static struct uk_netdev_rx_queue *
+virtio_netdev_rx_queue_setup(struct uk_netdev *n, __u16 queue_id, __u16 nb_desc,
+			     struct uk_netdev_rxqueue_conf *conf);
 static int virtio_net_rx_intr_disable(struct uk_netdev *n,
 				      struct uk_netdev_rx_queue *queue);
 static int virtio_net_rx_intr_enable(struct uk_netdev *n,
@@ -208,6 +206,14 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 static int virtio_netdev_recv(struct uk_netdev *dev,
 			      struct uk_netdev_rx_queue *queue,
 			      struct uk_netbuf **pkt);
+static unsigned int virtio_netdev_xmit_burst(struct uk_netdev *dev,
+					     struct uk_netdev_tx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n);
+static unsigned int virtio_netdev_recv_burst(struct uk_netdev *dev,
+					     struct uk_netdev_rx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n);
 static const struct uk_hwaddr *virtio_net_mac_get(struct uk_netdev *n);
 static __u16 virtio_net_mtu_get(struct uk_netdev *n);
 static unsigned virtio_net_promisc_get(struct uk_netdev *n);
@@ -223,8 +229,8 @@ static int virtio_netdev_rxq_enqueue(struct virtio_net_device *vndev,
 				     struct uk_netbuf *netbuf);
 static int virtio_netdev_recv_done(struct virtqueue *vq, void *priv);
 static int virtio_netdev_rx_fillup(struct virtio_net_device *vndev,
-				   struct uk_netdev_rx_queue *rxq,
-				   __u16 num, int notify);
+				   struct uk_netdev_rx_queue *rxq, __u16 num,
+				   int notify);
 
 /**
  * Static global constants
@@ -271,7 +277,7 @@ static int virtio_netdev_recv_done(struct virtqueue *vq, void *priv)
 
 	UK_ASSERT(vq && priv);
 
-	rxq = (struct uk_netdev_rx_queue *) priv;
+	rxq = (struct uk_netdev_rx_queue *)priv;
 
 	/* Disable the interrupt for the ring */
 	virtqueue_intr_disable(vq);
@@ -289,7 +295,7 @@ static void virtio_netdev_xmit_free(struct uk_netdev_tx_queue *txq)
 	int rc;
 
 	for (;;) {
-		rc = virtqueue_buffer_dequeue(txq->vq, (void **) &pkt, NULL);
+		rc = virtqueue_buffer_dequeue(txq->vq, (void **)&pkt, NULL);
 		if (rc < 0)
 			break;
 
@@ -303,7 +309,9 @@ static void virtio_netdev_xmit_free(struct uk_netdev_tx_queue *txq)
 		uk_netbuf_free(pkt);
 		cnt++;
 	}
-	uk_pr_debug("Free %"__PRIu16" descriptors\n", cnt);
+	uk_pr_debug("Free %"__PRIu16
+		    " descriptors\n",
+		    cnt);
 }
 
 #define RX_FILLUP_BATCHLEN 64
@@ -334,11 +342,13 @@ static int virtio_netdev_rx_fillup(struct virtio_net_device *vndev,
 		req = MIN(nb_desc / vndev->buf_descr_count, RX_FILLUP_BATCHLEN);
 		cnt = rxq->alloc_rxpkts(rxq->alloc_rxpkts_argp, netbuf, req);
 		for (i = 0; i < cnt; i++) {
-			uk_pr_debug("Enqueue netbuf %"PRIu16"/%"PRIu16" (%p) to virtqueue %p...\n",
+			uk_pr_debug("Enqueue netbuf %" PRIu16 "/%" PRIu16
+				    " (%p) to virtqueue %p...\n",
 				    i + 1, cnt, netbuf[i], rxq);
 			rc = virtio_netdev_rxq_enqueue(vndev, rxq, netbuf[i]);
 			if (unlikely(rc < 0)) {
-				uk_pr_err("Failed to add a buffer to receive virtqueue %p: %d\n",
+				uk_pr_err("Failed to add a buffer to receive "
+					  "virtqueue %p: %d\n",
 					  rxq, rc);
 
 				/*
@@ -360,7 +370,8 @@ static int virtio_netdev_rx_fillup(struct virtio_net_device *vndev,
 		}
 
 		if (unlikely(cnt < req)) {
-			uk_pr_debug("Incomplete fill-up of netbufs on receive virtqueue %p: Out of memory",
+			uk_pr_debug("Incomplete fill-up of netbufs on receive "
+				    "virtqueue %p: Out of memory",
 				    rxq);
 			status |= UK_NETDEV_STATUS_UNDERRUN;
 			goto out;
@@ -368,7 +379,8 @@ static int virtio_netdev_rx_fillup(struct virtio_net_device *vndev,
 	}
 
 out:
-	uk_pr_debug("Programmed %"PRIu16" receive netbufs to receive virtqueue %p (status %x)\n",
+	uk_pr_debug("Programmed %" PRIu16
+		    " receive netbufs to receive virtqueue %p (status %x)\n",
 		    filled / vndev->buf_descr_count, rxq, status);
 
 	/**
@@ -380,29 +392,30 @@ out:
 	return status;
 }
 
-static int virtio_netdev_xmit(struct uk_netdev *dev,
-			      struct uk_netdev_tx_queue *queue,
-			      struct uk_netbuf *pkt)
+/*
+ * Prepare one TX netbuf and move it onto the virtqueue: prepend and fill the
+ * virtio header, build the sglist, enqueue the descriptors. No free-descriptor
+ * reclaim and no host notification: the callers own those, so a burst can do
+ * them once per batch. [Ticket b2eb2eeba8]
+ *
+ * @return
+ *   - (>=0): enqueued; the value counts remaining free descriptors as reported
+ *       by the virtqueue
+ *   - (-ENOSPC): ring full; the virtio header was removed again, the buffer
+ *       stays with the caller
+ *   - (<0, other): error; the buffer stays with the caller
+ */
+static int virtio_netdev_xmit_enqueue(struct virtio_net_device *vndev,
+				      struct uk_netdev_tx_queue *queue,
+				      struct uk_netbuf *pkt)
 {
-	struct virtio_net_device *vndev;
 	struct virtio_net_hdr *vhdr;
 	int rc = 0;
-	int status = 0x0;
 	__sz total_len = 0;
-	__u8  *buf_start;
+	__u8 *buf_start;
 	__sz buf_len;
 
-	UK_ASSERT(dev);
 	UK_ASSERT(pkt && queue);
-
-	vndev = to_virtionetdev(dev);
-
-	/**
-	 * We are reclaiming the free descriptors from buffers. The function is
-	 * not protected by means of locks. We need to be careful if there are
-	 * multiple context through which we free the tx descriptors.
-	 */
-	virtio_netdev_xmit_free(queue);
 
 	buf_start = pkt->data;
 	buf_len = pkt->len;
@@ -428,20 +441,21 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 	 *       the first netbuf of a queue. If this is not the case,
 	 *       (e.g., due to encapsulation of protocol headers with
 	 *        prepending netbufs) we need to replace the call
-	 *       to `uk_netbuf_sglist_append()`. However, a netbuf
-	 *       chain can only once have set the PARTIAL_CSUM flag.
+	 *        to `uk_netbuf_sglist_append()`. However, a netbuf
+	 *        chain can only once have set the PARTIAL_CSUM flag.
 	 */
 	memset(vhdr, 0, virtio_net_hdr_size(vndev));
 	if (pkt->flags & UK_NETBUF_F_PARTIAL_CSUM) {
-		vhdr->flags       |= VIRTIO_NET_HDR_F_NEEDS_CSUM;
+		vhdr->flags |= VIRTIO_NET_HDR_F_NEEDS_CSUM;
 		/* `csum_start` is without header size */
-		vhdr->csum_start   = pkt->csum_start - VTNET_HDR_SIZE_PADDED(vndev);
-		vhdr->csum_offset  = pkt->csum_offset;
+		vhdr->csum_start =
+		    pkt->csum_start - VTNET_HDR_SIZE_PADDED(vndev);
+		vhdr->csum_offset = pkt->csum_offset;
 	}
 	if (pkt->flags & UK_NETBUF_F_GSO_TCPV4) {
-		vhdr->gso_type     = VIRTIO_NET_HDR_GSO_TCPV4;
-		vhdr->hdr_len      = pkt->header_len;
-		vhdr->gso_size     = pkt->gso_size;
+		vhdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
+		vhdr->hdr_len = pkt->header_len;
+		vhdr->gso_size = pkt->gso_size;
 	}
 
 	/**
@@ -490,6 +504,48 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 	 */
 	rc = virtqueue_buffer_enqueue(queue->vq, pkt, &queue->sg,
 				      queue->sg.sg_nseg, 0);
+	if (unlikely(rc < 0 && rc != -ENOSPC)) {
+		uk_pr_err("Failed to enqueue descriptors into the ring: %d\n",
+			  rc);
+		goto err_remove_vhdr;
+	}
+	if (rc == -ENOSPC) {
+		uk_pr_debug("No more descriptor available\n");
+		/**
+		 * Remove header before exiting because we could not send
+		 */
+		uk_netbuf_header(pkt, -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
+	}
+	return rc;
+
+err_remove_vhdr:
+	uk_netbuf_header(pkt, -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
+err_exit:
+	UK_ASSERT(rc < 0);
+	return rc;
+}
+
+static int virtio_netdev_xmit(struct uk_netdev *dev,
+			      struct uk_netdev_tx_queue *queue,
+			      struct uk_netbuf *pkt)
+{
+	struct virtio_net_device *vndev;
+	int rc;
+	int status = 0x0;
+
+	UK_ASSERT(dev);
+	UK_ASSERT(pkt && queue);
+
+	vndev = to_virtionetdev(dev);
+
+	/**
+	 * We are reclaiming the free descriptors from buffers. The function is
+	 * not protected by means of locks. We need to be careful if there are
+	 * multiple context through which we free the tx descriptors.
+	 */
+	virtio_netdev_xmit_free(queue);
+
+	rc = virtio_netdev_xmit_enqueue(vndev, queue, pkt);
 	if (likely(rc >= 0)) {
 		status |= UK_NETDEV_STATUS_SUCCESS;
 		/**
@@ -501,24 +557,57 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 		 * return UK_NETDEV_STATUS_MORE.
 		 */
 		status |= likely(rc > 0) ? UK_NETDEV_STATUS_MORE : 0x0;
-	} else if (rc == -ENOSPC) {
-		uk_pr_debug("No more descriptor available\n");
+	} else if (unlikely(rc == -ENOSPC)) {
 		/**
-		 * Remove header before exiting because we could not send
+		 * Ring full. We may not doorbell again until this or a
+		 * later packet is accepted, so if the host lost track of
+		 * already-published descriptors it would idle forever.
+		 * Force one doorbell to make it re-scan the ring.
+		 * [Ticket b2eb2eeba8]
 		 */
-		uk_netbuf_header(pkt, -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
-	} else {
-		uk_pr_err("Failed to enqueue descriptors into the ring: %d\n",
-			  rc);
-		goto err_remove_vhdr;
+		virtqueue_host_notify_force(queue->vq);
 	}
 	return status;
+}
 
-err_remove_vhdr:
-	uk_netbuf_header(pkt, -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
-err_exit:
-	UK_ASSERT(rc < 0);
-	return rc;
+/*
+ * Native burst TX: reclaim free descriptors once, enqueue every frame of the
+ * batch, then notify the host once for the whole batch. That removes one MMIO
+ * doorbell per packet, which is the dominant per-frame host-notification cost
+ * of the single-packet path. [Ticket b2eb2eeba8]
+ *
+ * Mid-burst stop rules follow the burst API contract: the accepted prefix is
+ * what the driver owns; on a full ring or error the loop stops and the
+ * remaining tail stays with the caller.
+ */
+static unsigned int virtio_netdev_xmit_burst(struct uk_netdev *dev,
+					     struct uk_netdev_tx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n)
+{
+	struct virtio_net_device *vndev;
+	unsigned int i;
+	int rc = 0;
+
+	UK_ASSERT(dev && queue && pkts);
+
+	vndev = to_virtionetdev(dev);
+	virtio_netdev_xmit_free(queue);
+
+	for (i = 0; i < n; ++i) {
+		rc = virtio_netdev_xmit_enqueue(vndev, queue, pkts[i]);
+		if (rc < 0)
+			/* Ring full or error: pkts[i] stays with the caller */
+			break;
+	}
+	if (rc == -ENOSPC)
+		/* Stopped mid-batch with space still requested: use the
+		 * forced doorbell, same liveness reason as the xmit path.
+		 * [Ticket b2eb2eeba8] */
+		virtqueue_host_notify_force(queue->vq);
+	else if (i > 0)
+		virtqueue_host_notify(queue->vq);
+	return i;
 }
 
 static int virtio_netdev_rxq_enqueue(struct virtio_net_device *vndev,
@@ -543,7 +632,8 @@ static int virtio_netdev_rxq_enqueue(struct virtio_net_device *vndev,
 	if (vndev->buf_descr_count == VIRTIO_NET_BUF_DESCR_COUNT_INLINE) {
 		rc = uk_netbuf_header(netbuf, virtio_net_hdr_size(vndev));
 		if (unlikely(rc != 1)) {
-			uk_pr_err("Failed to allocate space to prepend virtio header\n");
+			uk_pr_err("Failed to allocate space to prepend virtio "
+				  "header\n");
 			return -EINVAL;
 		}
 		uk_sglist_append(sg, netbuf->data, netbuf->len);
@@ -560,7 +650,8 @@ static int virtio_netdev_rxq_enqueue(struct virtio_net_device *vndev,
 		 */
 		rc = uk_netbuf_header(netbuf, VTNET_HDR_SIZE_PADDED(vndev));
 		if (unlikely(rc != 1)) {
-			uk_pr_err("Failed to allocate space to prepend virtio header\n");
+			uk_pr_err("Failed to allocate space to prepend virtio "
+				  "header\n");
 			return -EINVAL;
 		}
 		rxhdr = netbuf->data;
@@ -572,9 +663,84 @@ static int virtio_netdev_rxq_enqueue(struct virtio_net_device *vndev,
 		uk_sglist_append(sg, buf_start, buf_len);
 	}
 
-	rc = virtqueue_buffer_enqueue(rxq->vq, netbuf, sg, 0,
-				      sg->sg_nseg);
+	rc = virtqueue_buffer_enqueue(rxq->vq, netbuf, sg, 0, sg->sg_nseg);
 	return rc;
+}
+
+/* One's-complement fold to 16 bits (RFC 1071). */
+static __u16 vnet_csum_fold(__u32 sum)
+{
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	return (__u16)sum;
+}
+
+/**
+ * Complete a partial RX checksum in software (RFC 793, RFC 1071).
+ *
+ * Frames marked VIRTIO_NET_HDR_F_NEEDS_CSUM (UK_NETBUF_F_PARTIAL_CSUM)
+ * carry an incomplete transport checksum: the checksum field holds the
+ * sender's partial sum only. Consumers that verify RX checksums, or
+ * that retransmit the frame bytes unchanged, must not see such frames
+ * as-is, so recompute the IPv4 TCP/UDP Internet checksum over the
+ * pseudo-header and segment and write it back, then clear the partial
+ * mark. Chained (mergeable), truncated, non-IPv4, or other-protocol
+ * frames keep the mark and the stack's own policy applies.
+ */
+static void virtio_net_rx_csum_complete(struct uk_netbuf *m)
+{
+	const __u8 *p, *ip, *l4;
+	__u16 eth_type, ihl, l4len, i, res, off;
+	__u32 sum;
+
+	if (m->next || m->len < 14 + 20)
+		return;
+	p = (__u8 *)m->data;
+	eth_type = (__u16)((p[12] << 8) | p[13]);
+	if (eth_type != 0x0800 /* ETH_P_IP */)
+		return;
+	ip = p + 14;
+	if ((ip[0] >> 4) != 4)
+		return;
+	/* A fragment does not contain the complete transport segment. */
+	if ((ip[6] & 0x3f) || ip[7])
+		return;
+	ihl = (__u16)((ip[0] & 0x0f) << 2);
+	l4len = (__u16)((ip[2] << 8) | ip[3]);
+	if (ihl < 20 || l4len < ihl || (size_t)(14 + l4len) > m->len)
+		return;
+	l4len -= ihl; /* payload length: the IP total includes the header */
+	if (ip[9] == 6 /* TCP */)
+		off = 16;
+	else if (ip[9] == 17 /* UDP */)
+		off = 6;
+	else
+		return;
+	l4 = ip + ihl;
+	if (l4len < off + 2)
+		return;
+	/* Pseudo-header: src, dst, zero, protocol, L4 length */
+	sum = 0;
+	for (i = 0; i < 8; i += 2)
+		sum += (__u32)((ip[12 + i] << 8) | ip[12 + i + 1]);
+	sum += ip[9];
+	sum += l4len;
+	/* Segment bytes excluding the checksum field itself */
+	for (i = 0; (i + 1) < l4len; i += 2) {
+		if (i == off)
+			continue;
+		sum += (__u32)((l4[i] << 8) | l4[i + 1]);
+	}
+	if (l4len & 1)
+		sum += (__u32)(l4[l4len - 1] << 8);
+	res = (__u16)~vnet_csum_fold(sum);
+	if (ip[9] == 17 && res == 0)
+		res = 0xffff;
+	*(__u8 *)(m->data + 14 + ihl + off) = (__u8)(res >> 8);
+	*(__u8 *)(m->data + 14 + ihl + off + 1) = (__u8)(res & 0xff);
+	m->flags &= ~(__u16)UK_NETBUF_F_PARTIAL_CSUM;
+	uk_pr_debug("virtio-net: completed partial RX checksum (proto %u)\n",
+		    ip[9]);
 }
 
 static int virtio_netdev_rxq_dequeue(struct virtio_net_device *vndev,
@@ -590,29 +756,31 @@ static int virtio_netdev_rxq_dequeue(struct virtio_net_device *vndev,
 
 	UK_ASSERT(netbuf);
 
-	ret = virtqueue_buffer_dequeue(rxq->vq, (void **) &buf, &len);
+	ret = virtqueue_buffer_dequeue(rxq->vq, (void **)&buf, &len);
 	if (ret < 0) {
 		uk_pr_debug("No data available in the queue\n");
 		*netbuf = NULL;
 		return rxq->nb_desc;
 	}
-	if (unlikely((len < (__u32)virtio_net_hdr_size(vndev) +
-			    UK_ETH_HDR_UNTAGGED_LEN) ||
-		     (!(vndev->vdev->features &
-			(1ULL << VIRTIO_NET_F_GUEST_TSO4) ||
-			vndev->vdev->features &
-			(1ULL << VIRTIO_NET_F_GUEST_TSO6)) &&
-		      (len > VIRTIO_PKT_BUFFER_LEN(vndev))))) {
-		uk_pr_err("Received invalid packet size: %"__PRIu32"\n", len);
+	if (unlikely(
+		(len <
+		 (__u32)virtio_net_hdr_size(vndev) + UK_ETH_HDR_UNTAGGED_LEN) ||
+		(!(vndev->vdev->features & (1ULL << VIRTIO_NET_F_GUEST_TSO4) ||
+		   vndev->vdev->features & (1ULL << VIRTIO_NET_F_GUEST_TSO6)) &&
+		 (len > VIRTIO_PKT_BUFFER_LEN(vndev))))) {
+		uk_pr_err("Received invalid packet size: %"__PRIu32
+			  "\n",
+			  len);
 		return -EINVAL;
 	}
 
 	/**
 	 * Copy virtio header flags to netbuf
 	 */
-	vhdr = (struct virtio_net_hdr *) buf->data;
-	buf->flags  = ((vhdr->flags & VIRTIO_NET_HDR_F_DATA_VALID)
-		       ? UK_NETBUF_F_DATA_VALID   : 0x0);
+	vhdr = (struct virtio_net_hdr *)buf->data;
+	buf->flags = ((vhdr->flags & VIRTIO_NET_HDR_F_DATA_VALID)
+			  ? UK_NETBUF_F_DATA_VALID
+			  : 0x0);
 	if (vhdr->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) {
 		buf->flags |= UK_NETBUF_F_PARTIAL_CSUM;
 		buf->csum_offset = vhdr->csum_offset;
@@ -633,15 +801,15 @@ static int virtio_netdev_rxq_dequeue(struct virtio_net_device *vndev,
 	 */
 	if (vndev->buf_descr_count == VIRTIO_NET_BUF_DESCR_COUNT_INLINE) {
 		buf->len = len;
-		rc = uk_netbuf_header(buf,
-				      -((__s16)virtio_net_hdr_size(vndev)));
+		rc =
+		    uk_netbuf_header(buf, -((__s16)virtio_net_hdr_size(vndev)));
 	} else {
 		/* The length tracked by the virtio driver does include the
 		 * header but *not the padding*, therefore adjust the netbuf
 		 * size and add the padding.
 		 */
 		buf->len = len + (VTNET_HDR_SIZE_PADDED(vndev) -
-			   virtio_net_hdr_size(vndev));
+				  virtio_net_hdr_size(vndev));
 		/* Shift the position forward to remove the header */
 		rc = uk_netbuf_header(buf,
 				      -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
@@ -660,6 +828,13 @@ static int virtio_netdev_rxq_dequeue(struct virtio_net_device *vndev,
 		uk_netbuf_append(buf, chain);
 		num_buffers--;
 	}
+
+	/* Frames whose checksum the device left incomplete
+	 * (VIRTIO_NET_HDR_F_NEEDS_CSUM) are finished here so that they
+	 * appear fully checksummed to every netdev consumer.
+	 */
+	if (buf->flags & UK_NETBUF_F_PARTIAL_CSUM)
+		virtio_net_rx_csum_complete(buf);
 
 	*netbuf = buf;
 
@@ -688,8 +863,8 @@ static int virtio_netdev_recv(struct uk_netdev *dev,
 		goto err_exit;
 	}
 	status |= (*pkt) ? UK_NETDEV_STATUS_SUCCESS : 0x0;
-	status |= virtio_netdev_rx_fillup(vndev, queue, (queue->nb_desc - rc),
-					  1);
+	status |=
+	    virtio_netdev_rx_fillup(vndev, queue, (queue->nb_desc - rc), 1);
 
 	/* Enable interrupt only when user had previously enabled it */
 	if (queue->intr_enabled & VTNET_INTR_USR_EN_MASK) {
@@ -712,9 +887,8 @@ static int virtio_netdev_recv(struct uk_netdev *dev,
 			 * Since we received something, we need to fillup
 			 * and notify
 			 */
-			status |= virtio_netdev_rx_fillup(vndev, queue,
-							  (queue->nb_desc - rc),
-							  1);
+			status |= virtio_netdev_rx_fillup(
+			    vndev, queue, (queue->nb_desc - rc), 1);
 
 			/* Need to enable the interrupt on the last packet */
 			rc = virtqueue_intr_enable(queue->vq);
@@ -737,10 +911,69 @@ err_exit:
 	return rc;
 }
 
-static struct uk_netdev_rx_queue *virtio_netdev_rx_queue_setup(
-				struct uk_netdev *n, __u16 queue_id,
-				__u16 nb_desc,
-				struct uk_netdev_rxqueue_conf *conf)
+/*
+ * Native burst RX: pop up to n frames, refill the consumed slots without
+ * ringing the doorbell, then notify the host once for the whole batch. The
+ * per-frame work (dequeue, header strip, mergeable-chain handling, allocator
+ * callback) is identical to the single-packet path; the amortization is one
+ * doorbell per burst instead of one per packet, like the TX side. [Ticket
+ * b2eb2eeba8]
+ *
+ * Stop rules match uk_netdev_rx_burst(): the burst ends on the count cap, an
+ * empty queue, or a dequeue error; frames dequeued before the stop are all
+ * returned. Interrupt re-arming mirrors virtio_netdev_recv().
+ */
+static unsigned int virtio_netdev_recv_burst(struct uk_netdev *dev,
+					     struct uk_netdev_rx_queue *queue,
+					     struct uk_netbuf *pkts[],
+					     unsigned int n)
+{
+	struct virtio_net_device *vndev;
+	unsigned int got = 0;
+	struct uk_netbuf *pkt;
+	int rc;
+
+	UK_ASSERT(dev && queue && pkts);
+
+	vndev = to_virtionetdev(dev);
+
+	/* Queue interrupts have to be off when calling this function */
+	UK_ASSERT(!(queue->intr_enabled & VTNET_INTR_EN));
+
+	if (!n)
+		return 0;
+
+drain:
+	while (got < n) {
+		rc = virtio_netdev_rxq_dequeue(vndev, queue, &pkt);
+		if (unlikely(rc < 0)) {
+			uk_pr_err("Failed to dequeue the packet: %d\n", rc);
+			goto out;
+		}
+		if (!pkt)
+			break; /* queue drained */
+		/* Refill the consumed slots now but hold the doorbell: one
+		 * notification at the end of the burst. */
+		virtio_netdev_rx_fillup(vndev, queue, (queue->nb_desc - rc), 0);
+		pkts[got++] = pkt;
+	}
+	/* A short burst must leave interrupts armed, or retry if packets
+	 * arrived between the empty check and arming. A full burst tells the
+	 * caller to poll again even when arming detects more packets. */
+	if (queue->intr_enabled & VTNET_INTR_USR_EN_MASK) {
+		rc = virtqueue_intr_enable(queue->vq);
+		if (rc == 1 && got < n)
+			goto drain;
+	}
+out:
+	if (got > 0)
+		virtqueue_host_notify(queue->vq);
+	return got;
+}
+
+static struct uk_netdev_rx_queue *
+virtio_netdev_rx_queue_setup(struct uk_netdev *n, __u16 queue_id, __u16 nb_desc,
+			     struct uk_netdev_rxqueue_conf *conf)
 {
 	struct virtio_net_device *vndev;
 	struct uk_netdev_rx_queue *rxq = NULL;
@@ -752,7 +985,8 @@ static struct uk_netdev_rx_queue *virtio_netdev_rx_queue_setup(
 
 	vndev = to_virtionetdev(n);
 	if (queue_id >= vndev->max_vqueue_pairs) {
-		uk_pr_err("Invalid virtqueue identifier: %"__PRIu16"\n",
+		uk_pr_err("Invalid virtqueue identifier: %"__PRIu16
+			  "\n",
 			  queue_id);
 		rc = -EINVAL;
 		goto err_exit;
@@ -761,11 +995,12 @@ static struct uk_netdev_rx_queue *virtio_netdev_rx_queue_setup(
 	rc = virtio_netdev_vqueue_setup(vndev, queue_id, nb_desc, VNET_RX,
 					conf->a);
 	if (rc < 0) {
-		uk_pr_err("Failed to set up virtqueue %"__PRIu16": %d\n",
+		uk_pr_err("Failed to set up virtqueue %"__PRIu16
+			  ": %d\n",
 			  queue_id, rc);
 		goto err_exit;
 	}
-	rxq  = &vndev->rxqs[rc];
+	rxq = &vndev->rxqs[rc];
 	rxq->alloc_rxpkts = conf->alloc_rxpkts;
 	rxq->alloc_rxpkts_argp = conf->alloc_rxpkts_argp;
 
@@ -794,8 +1029,9 @@ err_exit:
  *	Reference to the allocator.
  */
 static int virtio_netdev_vqueue_setup(struct virtio_net_device *vndev,
-		__u16 queue_id, __u16 nr_desc, virtq_type_t queue_type,
-		struct uk_alloc *a)
+				      __u16 queue_id, __u16 nr_desc,
+				      virtq_type_t queue_type,
+				      struct uk_alloc *a)
 {
 	int rc = 0;
 	int id = 0;
@@ -817,7 +1053,9 @@ static int virtio_netdev_vqueue_setup(struct virtio_net_device *vndev,
 	}
 
 	if (unlikely(max_desc < nr_desc)) {
-		uk_pr_err("Max allowed desc: %"__PRIu16" Requested desc:%"__PRIu16"\n",
+		uk_pr_err("Max allowed desc: %"__PRIu16
+			  " Requested desc:%"__PRIu16
+			  "\n",
 			  max_desc, nr_desc);
 		return -ENOBUFS;
 	}
@@ -841,7 +1079,8 @@ static int virtio_netdev_vqueue_setup(struct virtio_net_device *vndev,
 	}
 	vq = virtio_vqueue_setup(vndev->vdev, hwvq_id, nr_desc, callback, a);
 	if (unlikely(PTRISERR(vq))) {
-		uk_pr_err("Failed to set up virtqueue %"__PRIu16"\n",
+		uk_pr_err("Failed to set up virtqueue %"__PRIu16
+			  "\n",
 			  queue_id);
 		rc = PTR2ERR(vq);
 		return rc;
@@ -864,10 +1103,10 @@ static int virtio_netdev_vqueue_setup(struct virtio_net_device *vndev,
 	return id;
 }
 
-static struct uk_netdev_tx_queue *virtio_netdev_tx_queue_setup(
-				struct uk_netdev *n, __u16 queue_id __unused,
-				__u16 nb_desc __unused,
-				struct uk_netdev_txqueue_conf *conf __unused)
+static struct uk_netdev_tx_queue *
+virtio_netdev_tx_queue_setup(struct uk_netdev *n, __u16 queue_id __unused,
+			     __u16 nb_desc __unused,
+			     struct uk_netdev_txqueue_conf *conf __unused)
 {
 	struct uk_netdev_tx_queue *txq = NULL;
 	struct virtio_net_device *vndev;
@@ -876,7 +1115,8 @@ static struct uk_netdev_tx_queue *virtio_netdev_tx_queue_setup(
 	UK_ASSERT(n);
 	vndev = to_virtionetdev(n);
 	if (queue_id >= vndev->max_vqueue_pairs) {
-		uk_pr_err("Invalid virtqueue identifier: %"__PRIu16"\n",
+		uk_pr_err("Invalid virtqueue identifier: %"__PRIu16
+			  "\n",
 			  queue_id);
 		rc = -EINVAL;
 		goto err_exit;
@@ -885,7 +1125,8 @@ static struct uk_netdev_tx_queue *virtio_netdev_tx_queue_setup(
 	rc = virtio_netdev_vqueue_setup(vndev, queue_id, nb_desc, VNET_TX,
 					conf->a);
 	if (rc < 0) {
-		uk_pr_err("Failed to set up virtqueue %"__PRIu16": %d\n",
+		uk_pr_err("Failed to set up virtqueue %"__PRIu16
+			  ": %d\n",
 			  queue_id, rc);
 		goto err_exit;
 	}
@@ -898,8 +1139,7 @@ err_exit:
 	goto exit;
 }
 
-static int virtio_netdev_rxq_info_get(struct uk_netdev *dev,
-				      __u16 queue_id,
+static int virtio_netdev_rxq_info_get(struct uk_netdev *dev, __u16 queue_id,
 				      struct uk_netdev_queue_info *qinfo)
 {
 	struct virtio_net_device *vndev;
@@ -910,7 +1150,9 @@ static int virtio_netdev_rxq_info_get(struct uk_netdev *dev,
 	UK_ASSERT(qinfo);
 	vndev = to_virtionetdev(dev);
 	if (unlikely(queue_id >= vndev->max_vqueue_pairs)) {
-		uk_pr_err("Invalid virtqueue id: %"__PRIu16"\n", queue_id);
+		uk_pr_err("Invalid virtqueue id: %"__PRIu16
+			  "\n",
+			  queue_id);
 		rc = -EINVAL;
 		goto exit;
 	}
@@ -921,7 +1163,6 @@ static int virtio_netdev_rxq_info_get(struct uk_netdev *dev,
 
 exit:
 	return rc;
-
 }
 
 static int virtio_netdev_txq_info_get(struct uk_netdev *dev,
@@ -937,7 +1178,9 @@ static int virtio_netdev_txq_info_get(struct uk_netdev *dev,
 
 	vndev = to_virtionetdev(dev);
 	if (unlikely(queue_id >= vndev->max_vqueue_pairs)) {
-		uk_pr_err("Invalid queue_id %"__PRIu16"\n", queue_id);
+		uk_pr_err("Invalid queue_id %"__PRIu16
+			  "\n",
+			  queue_id);
 		rc = -EINVAL;
 		goto exit;
 	}
@@ -1037,7 +1280,8 @@ static int virtio_netdev_probe(struct uk_netdev *n)
 	 *       VIRTIO_NET_HDR_F_DATA_VALID and VIRTIO_NET_HDR_F_NEEDS_CSUM
 	 */
 	if (!VIRTIO_FEATURE_HAS(host_features, VIRTIO_NET_F_CSUM)) {
-		uk_pr_debug("%p: Host does not offer partial checksumming feature: Checksum offloading disabled.\n",
+		uk_pr_debug("%p: Host does not offer partial checksumming "
+			    "feature: Checksum offloading disabled.\n",
 			    n);
 	} else {
 		VIRTIO_FEATURE_SET(drv_features, VIRTIO_NET_F_CSUM);
@@ -1148,10 +1392,9 @@ static int virtio_netdev_feature_negotiate(struct uk_netdev *n,
 	 * different virtio devices.
 	 * Currently, unaligned read is supported in the underlying function.
 	 */
-	virtio_config_get(vndev->vdev,
-			  __offsetof(struct virtio_net_config, mac),
-			  &vndev->hw_addr.addr_bytes[0],
-			  UK_NETDEV_HWADDR_LEN, 1);
+	virtio_config_get(
+	    vndev->vdev, __offsetof(struct virtio_net_config, mac),
+	    &vndev->hw_addr.addr_bytes[0], UK_NETDEV_HWADDR_LEN, 1);
 
 	if (VIRTIO_FEATURE_HAS(vndev->vdev->features, VIRTIO_NET_F_MTU)) {
 		virtio_config_get(vndev->vdev,
@@ -1190,7 +1433,9 @@ static int virtio_netdev_rxtx_alloc(struct virtio_net_device *vndev,
 	__u16 qdesc_size[total_vqs];
 
 	if (conf->nb_rx_queues != 1 || conf->nb_tx_queues != 1) {
-		uk_pr_err("Queue combination not supported: %"__PRIu16"/%"__PRIu16" rx/tx\n",
+		uk_pr_err("Queue combination not supported: %"__PRIu16
+			  "/%"__PRIu16
+			  " rx/tx\n",
 			  conf->nb_rx_queues, conf->nb_tx_queues);
 
 		return -ENOTSUP;
@@ -1213,8 +1458,8 @@ static int virtio_netdev_rxtx_alloc(struct virtio_net_device *vndev,
 
 	vq_avail = virtio_find_vqs(vndev->vdev, total_vqs, qdesc_size);
 	if (unlikely(vq_avail != total_vqs)) {
-		uk_pr_err("Expected: %d queues, Found: %d queues\n",
-			  total_vqs, vq_avail);
+		uk_pr_err("Expected: %d queues, Found: %d queues\n", total_vqs,
+			  vq_avail);
 		rc = -ENOMEM;
 		goto err_free_txrx;
 	}
@@ -1280,8 +1525,8 @@ static int virtio_netdev_configure(struct uk_netdev *n,
 
 	rc = virtio_netdev_rxtx_alloc(vndev, conf);
 	if (unlikely(rc < 0)) {
-		uk_pr_err("%p: Failed to initialize rx and tx rings: %d\n",
-			  n, rc);
+		uk_pr_err("%p: Failed to initialize rx and tx rings: %d\n", n,
+			  rc);
 	}
 
 	/* Initialize the count of the virtio-net device */
@@ -1400,7 +1645,9 @@ static int virtio_net_start(struct uk_netdev *n)
 	 * Set the DRIVER_OK status bit. At this point the device is "live".
 	 */
 	virtio_dev_drv_up(d->vdev);
-	uk_pr_info(DRIVER_NAME": %"__PRIu16" started\n", d->uid);
+	uk_pr_info(DRIVER_NAME ": %"__PRIu16
+			       " started\n",
+		   d->uid);
 
 	for (i = 0; i < d->rx_vqueue_cnt; i++)
 		virtqueue_host_notify(d->rxqs[i].vq);
@@ -1409,19 +1656,19 @@ static int virtio_net_start(struct uk_netdev *n)
 }
 
 static const struct uk_netdev_ops virtio_netdev_ops = {
-	.probe = virtio_netdev_probe,
-	.configure = virtio_netdev_configure,
-	.rxq_configure = virtio_netdev_rx_queue_setup,
-	.txq_configure = virtio_netdev_tx_queue_setup,
-	.start = virtio_net_start,
-	.rxq_intr_enable = virtio_net_rx_intr_enable,
-	.rxq_intr_disable = virtio_net_rx_intr_disable,
-	.info_get = virtio_net_info_get,
-	.promiscuous_get = virtio_net_promisc_get,
-	.hwaddr_get = virtio_net_mac_get,
-	.mtu_get = virtio_net_mtu_get,
-	.txq_info_get = virtio_netdev_txq_info_get,
-	.rxq_info_get = virtio_netdev_rxq_info_get,
+    .probe = virtio_netdev_probe,
+    .configure = virtio_netdev_configure,
+    .rxq_configure = virtio_netdev_rx_queue_setup,
+    .txq_configure = virtio_netdev_tx_queue_setup,
+    .start = virtio_net_start,
+    .rxq_intr_enable = virtio_net_rx_intr_enable,
+    .rxq_intr_disable = virtio_net_rx_intr_disable,
+    .info_get = virtio_net_info_get,
+    .promiscuous_get = virtio_net_promisc_get,
+    .hwaddr_get = virtio_net_mac_get,
+    .mtu_get = virtio_net_mtu_get,
+    .txq_info_get = virtio_netdev_txq_info_get,
+    .rxq_info_get = virtio_netdev_rxq_info_get,
 };
 
 static int virtio_net_add_dev(struct virtio_dev *vdev)
@@ -1439,12 +1686,15 @@ static int virtio_net_add_dev(struct virtio_dev *vdev)
 	vndev->vdev = vdev;
 	/* register netdev */
 	vndev->netdev.rx_one = virtio_netdev_recv;
+	vndev->netdev.rx_burst = virtio_netdev_recv_burst;
 	vndev->netdev.tx_one = virtio_netdev_xmit;
+	vndev->netdev.tx_burst = virtio_netdev_xmit_burst;
 	vndev->netdev.ops = &virtio_netdev_ops;
 
 	rc = uk_netdev_drv_register(&vndev->netdev, a, drv_name);
 	if (rc < 0) {
-		uk_pr_err("Failed to register virtio-net device with libuknet\n");
+		uk_pr_err(
+		    "Failed to register virtio-net device with libuknet\n");
 		goto err_netdev_data;
 	}
 	vndev->uid = rc;
@@ -1477,13 +1727,10 @@ static int virtio_net_drv_init(struct uk_alloc *drv_allocator)
 }
 
 static const struct virtio_dev_id vnet_dev_id[] = {
-	{VIRTIO_ID_NET},
-	{VIRTIO_ID_INVALID} /* List Terminator */
+    {VIRTIO_ID_NET}, {VIRTIO_ID_INVALID} /* List Terminator */
 };
 
-static struct virtio_driver vnet_drv = {
-	.dev_ids = vnet_dev_id,
-	.init    = virtio_net_drv_init,
-	.add_dev = virtio_net_add_dev
-};
+static struct virtio_driver vnet_drv = {.dev_ids = vnet_dev_id,
+					.init = virtio_net_drv_init,
+					.add_dev = virtio_net_add_dev};
 VIRTIO_BUS_REGISTER_DRIVER(&vnet_drv);

@@ -93,6 +93,21 @@ struct uk_bbpalloc {
 	 * allocated. Without the lock, such use corrupts the free
 	 * lists. [Ticket d4c2a6bd2a, 5bec1639dc] */
 	unsigned int lock;
+	/* Set once the ENOMEM path has printed its detailed diagnosis
+	 * for this instance, so the serial does not flood on a failing
+	 * loop. Guarded by the lock like everything else here.
+	 * [Ticket 178] */
+	unsigned int nomem_warned;
+	/* Optional grow hook, set once at boot by ukboot [Ticket
+	 * 5761806920]: called by bbuddy_palloc with the allocator lock
+	 * DROPPED and interrupts enabled, after a request failed inside
+	 * the domain. The hook maps fresh frames and calls the instance
+	 * addmem before returning 0; palloc then retries once. NULL (the
+	 * default, and every per-core instance) keeps the fixed-domain
+	 * behavior byte-for-byte.
+	 */
+	int (*grow)(void *ctx, unsigned long num_pages);
+	void *grow_ctx;
 };
 
 /*
@@ -124,8 +139,7 @@ static inline unsigned long bbuddy_lock(struct uk_bbpalloc *b)
 	}
 #if CONFIG_LIBUKLOCKSTAT
 	uk_lockstat_add(UK_LS_ALLOCBBUDDY,
-			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()),
-			ls_cont);
+			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()), ls_cont);
 #endif
 
 	return flags;
@@ -417,7 +431,13 @@ static inline void bbuddy_trim(struct uk_bbpalloc *b, struct chunk_head *ch,
 	}
 }
 
-static void *bbuddy_palloc_nolock(struct uk_alloc *a, unsigned long num_pages)
+/* `transient` marks an in-domain miss that the grow hook may yet cover:
+ * the ENOMEM diagnostics (and the penomem stat) stay off the serial and
+ * off the counters until the final attempt, so a workload that grows
+ * through is never reported as having failed. [Ticket 5761806920]
+ */
+static void *bbuddy_palloc_nolock(struct uk_alloc *a, unsigned long num_pages,
+				  int transient)
 {
 	struct uk_bbpalloc *const b = (struct uk_bbpalloc *)&a->priv;
 	struct chunk_head *alloc_ch;
@@ -453,6 +473,34 @@ static void *bbuddy_palloc_nolock(struct uk_alloc *a, unsigned long num_pages)
 	return (void *)alloc_ch;
 
 err_nomem:
+	if (transient) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	if (!b->nomem_warned) {
+		/* Free pages distinguish exhaustion from fragmentation. */
+		struct uk_bbpalloc_memr *memr;
+		unsigned long total_pages = 0, domain_base = 0;
+
+		b->nomem_warned = 1;
+		for (memr = b->memr_head; memr; memr = memr->next) {
+			total_pages += memr->nr_pages;
+			/* Regions are prepended, so the last one walked
+			 * is the region the instance was initialized
+			 * with. first_page is the start address, despite
+			 * the name.
+			 */
+			domain_base = memr->first_page;
+		}
+		uk_pr_warn("bbuddy: out of memory in domain 0x%lx+%lu MiB (%lu "
+			   "of %lu pages free there): cannot serve %lu pages; "
+			   "%s [Ticket 178]\n",
+			   domain_base,
+			   (unsigned long)((total_pages << __PAGE_SHIFT) >> 20),
+			   b->nr_free_pages, total_pages, num_pages,
+			   b->grow ? "growth unavailable or insufficient"
+				   : "domain fixed at init");
+	}
 	uk_pr_warn("%p: Cannot handle palloc request of %lu: Out of memory\n",
 		   a, num_pages);
 
@@ -468,8 +516,25 @@ static void *bbuddy_palloc(struct uk_alloc *a, unsigned long num_pages)
 	void *obj;
 
 	flags = bbuddy_lock(b);
-	obj = bbuddy_palloc_nolock(a, num_pages);
+	obj = bbuddy_palloc_nolock(a, num_pages, b->grow != NULL);
 	bbuddy_unlock(b, flags);
+
+	/* [Ticket 5761806920] The miss happened with the domain
+	 * exhausted (or the request larger than any free chunk). With
+	 * the lock DROPPED - never holding b->lock, so the grower may
+	 * take it via addmem and may fault-free map - ask the hook for
+	 * fresh memory and retry once. One retry bounds the loop: a
+	 * second miss is terminal and prints the full diagnosis.
+	 */
+	if (!obj && b->grow) {
+		/* Retry even on grow failure: another CPU may have freed
+		 * memory, and a definitive miss must account and report ENOMEM.
+		 */
+		b->grow(b->grow_ctx, num_pages);
+		flags = bbuddy_lock(b);
+		obj = bbuddy_palloc_nolock(a, num_pages, 0);
+		bbuddy_unlock(b, flags);
+	}
 	return obj;
 }
 
@@ -808,6 +873,59 @@ static struct uk_alloc *bbuddy_init(void *base, size_t len)
 		bbuddy_addmem(a, (void *)(min), (size_t)(max - min));
 
 	return a;
+}
+
+/* [Ticket 178] Report the address domain this instance can hand out:
+ * the total bytes across every region added to it, and the lowest
+ * address through `base`. The default heap is one contiguous region, so
+ * there this is exactly the span the allocator serves; an instance
+ * grown with uk_alloc_addmem() over discontiguous memory reports the
+ * size of the union. Diagnostics and tests: the walk takes the
+ * allocator lock. Returns 0 if `a` is not a bbuddy instance.
+ */
+/* [Ticket 5761806920] Install the grow hook. Call exactly once, at boot,
+ * before any other CPU allocates: the fields are read lock-free on the
+ * ENOMEM path. Returns -EINVAL for non-bbuddy instances.
+ */
+int uk_allocbbuddy_set_grow(struct uk_alloc *a,
+			    int (*grow)(void *ctx, unsigned long num_pages),
+			    void *ctx)
+{
+	struct uk_bbpalloc *b;
+
+	if (!a || a->palloc != bbuddy_palloc)
+		return -EINVAL;
+	b = (struct uk_bbpalloc *)&a->priv;
+	b->grow = grow;
+	b->grow_ctx = ctx;
+	return 0;
+}
+
+__sz uk_allocbbuddy_domain(struct uk_alloc *a, __uptr *base)
+{
+	struct uk_bbpalloc *b;
+	struct uk_bbpalloc_memr *memr, *lowest = NULL;
+	unsigned long total_pages = 0;
+	unsigned long flags;
+
+	if (!a || a->palloc != bbuddy_palloc)
+		return 0;
+	b = (struct uk_bbpalloc *)&a->priv;
+
+	flags = bbuddy_lock(b);
+	for (memr = b->memr_head; memr; memr = memr->next) {
+		total_pages += memr->nr_pages;
+		if (!lowest || memr->first_page < lowest->first_page)
+			lowest = memr;
+	}
+	bbuddy_unlock(b, flags);
+
+	/* memr->first_page is the region's start address, despite the
+	 * name: map_alloc() is called with chunk addresses.
+	 */
+	if (base)
+		*base = lowest ? (__uptr)lowest->first_page : 0;
+	return (__sz)(total_pages << __PAGE_SHIFT);
 }
 
 struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len)

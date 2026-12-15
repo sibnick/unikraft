@@ -1,3 +1,5 @@
 uk_allocbbuddy_init
 uk_allocbbuddy_init_shared
 
+uk_allocbbuddy_domain
+uk_allocbbuddy_set_grow

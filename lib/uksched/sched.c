@@ -299,8 +299,6 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 		uk_waitq_cancel(thread);
 	/* remove from scheduling queue */
 	uk_sched_thread_remove_locked(thread);
-	/* causes calling termination table */
-	uk_thread_set_exited(thread);
 
 	if (thread == uk_thread_current()) {
 		/* enqueue thread for garbage collecting */
@@ -310,13 +308,31 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 				     thread_list);
 		uk_sched_migration_lock_release(mflags);
 
+		/* Causes calling termination table. Run it OUTSIDE the
+		 * migration lock: a handler may wake a thread (e.g. the
+		 * ukboot shutdown request releases the init thread) and
+		 * uk_thread_wake takes the migration lock itself - the
+		 * lock is not recursive and nested acquisition deadlocks,
+		 * even on a single CPU. [Ticket 78729e6f79]
+		 */
+		uk_thread_set_exited(thread);
+
 		/* leave this thread */
 		sched->yield(sched); /* we won't return */
 		UK_CRASH("Unexpectedly returned to exited thread %p\n", thread);
 	} else {
+		/* Same rule: set_exited's termination table and the
+		 * release path below can both reach uk_thread_wake, so
+		 * drop the migration lock first. The thread is already
+		 * unlinked from the scheduler here (`sched` cleared),
+		 * so no move or steal can observe it half-terminated.
+		 * [Ticket 78729e6f79]
+		 */
+		uk_sched_migration_lock_release(mflags);
+		uk_thread_set_exited(thread);
+
 		/* free thread resources immediately */
 		uk_thread_release(thread);
-		uk_sched_migration_lock_release(mflags);
 	}
 }
 

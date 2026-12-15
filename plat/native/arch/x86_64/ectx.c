@@ -7,7 +7,6 @@
  * You may not use this file except in compliance with the License.
  */
 
-
 #include <uk/arch/types.h>
 #include <uk/arch/util.h>
 #include <uk/arch/x86_64.h>
@@ -37,16 +36,16 @@ struct x86_fxsave_ctx {
 } __packed __align(16);
 
 struct x86_xsave_hdr {
-#define X86_XSAVE_HDR_XSTATE_BV_X87F			(1UL <<  0)
-#define X86_XSAVE_HDR_XSTATE_BV_SSEF			(1UL <<  1)
-#define X86_XSAVE_HDR_XSTATE_BV_AVXF			(1UL <<  2)
-#define X86_XSAVE_HDR_XSTATE_BV_MPX_BNDREGSF		(1UL <<  3)
-#define X86_XSAVE_HDR_XSTATE_BV_MPX_BNDCSRF		(1UL <<  4)
-#define X86_XSAVE_HDR_XSTATE_BV_AVX512_OPMASKF		(1UL <<  5)
-#define X86_XSAVE_HDR_XSTATE_BV_AVX512_ZMM_HI256F	(1UL <<  6)
-#define X86_XSAVE_HDR_XSTATE_BV_AVX512_HI16_ZMMF	(1UL <<  7)
+#define X86_XSAVE_HDR_XSTATE_BV_X87F (1UL << 0)
+#define X86_XSAVE_HDR_XSTATE_BV_SSEF (1UL << 1)
+#define X86_XSAVE_HDR_XSTATE_BV_AVXF (1UL << 2)
+#define X86_XSAVE_HDR_XSTATE_BV_MPX_BNDREGSF (1UL << 3)
+#define X86_XSAVE_HDR_XSTATE_BV_MPX_BNDCSRF (1UL << 4)
+#define X86_XSAVE_HDR_XSTATE_BV_AVX512_OPMASKF (1UL << 5)
+#define X86_XSAVE_HDR_XSTATE_BV_AVX512_ZMM_HI256F (1UL << 6)
+#define X86_XSAVE_HDR_XSTATE_BV_AVX512_HI16_ZMMF (1UL << 7)
 	__u64 xstate_bv;
-#define X86_XSAVE_HDR_XCOMP_BV_COMPF			(1UL << 63)
+#define X86_XSAVE_HDR_XCOMP_BV_COMPF (1UL << 63)
 	__u64 xcomp_bv;
 	/* Bytes 63:16 of the XSAVE header are reserved */
 	__u8 rsvd[48];
@@ -142,8 +141,8 @@ struct x86_xsave_ctx {
 		 * 1088.
 		 */
 		struct _mpx_and_avx512 {
-			__u8 pre_mpx_gap[128];              /* offset 832 */
-			struct x86_mpx_ctx mpx_state;       /* offset 960 */
+			__u8 pre_mpx_gap[128];		    /* offset 832 */
+			struct x86_mpx_ctx mpx_state;	    /* offset 960 */
 			struct x86_avx512_ctx avx512_state; /* offset 1088 */
 		} __packed mpx_and_avx512_state;
 	} post_avx_state;
@@ -173,18 +172,20 @@ UK_CTASSERT(__offsetof(struct x86_xsave_ctx, post_avx_state) == 832);
 /* Union arms: without MPX, AVX-512 is at 832; with MPX, gap at 832,
  * MPX at 960, AVX-512 at 1088.
  */
+UK_CTASSERT(__offsetof(struct x86_xsave_ctx, post_avx_state.avx512_state) ==
+	    832);
 UK_CTASSERT(__offsetof(struct x86_xsave_ctx,
-		post_avx_state.avx512_state) == 832);
+		       post_avx_state.mpx_and_avx512_state.pre_mpx_gap) == 832);
 UK_CTASSERT(__offsetof(struct x86_xsave_ctx,
-		post_avx_state.mpx_and_avx512_state.pre_mpx_gap) == 832);
+		       post_avx_state.mpx_and_avx512_state.mpx_state) == 960);
 UK_CTASSERT(__offsetof(struct x86_xsave_ctx,
-		post_avx_state.mpx_and_avx512_state.mpx_state) == 960);
-UK_CTASSERT(__offsetof(struct x86_xsave_ctx,
-		post_avx_state.mpx_and_avx512_state.avx512_state) == 1088);
+		       post_avx_state.mpx_and_avx512_state.avx512_state) ==
+	    1088);
 
 /* Cross-check via two-term form kept in sync with runtime expressions */
 UK_CTASSERT(__offsetof(struct x86_xsave_ctx, post_avx_state) +
-	    __offsetof(struct _mpx_and_avx512, avx512_state) == 1088);
+		__offsetof(struct _mpx_and_avx512, avx512_state) ==
+	    1088);
 
 /* sizeof covers the widest layout: AVX + gap + MPX + AVX-512 */
 UK_CTASSERT(sizeof(struct x86_xsave_ctx) == 2688);
@@ -195,6 +196,14 @@ static enum x86_save_method ectx_method;
 static __sz ectx_size;
 static __sz ectx_align;
 static __bool have_mpx;
+/* XSAVE component mask to use with xsave and xrstor. The enabled set
+ * lives in XCR0; passing 0xffffffff raises #GP whenever the OS (here:
+ * the KVM boot path) does not enable every component the CPU supports,
+ * which is the normal case on server CPUs with AVX-512. Cache XCR0 at
+ * init and use it as the mask. Default: legacy x87 only, used only
+ * when the XSAVE branch below is not taken. */
+static __u32 ectx_xcr0_lo = 1;
+static __u32 ectx_xcr0_hi = 0;
 
 static void _init_ectx_store(void)
 {
@@ -208,13 +217,21 @@ static void _init_ectx_store(void)
 	 */
 	uk_arch_x86_64_cpuid(1, 0, &eax, &ebx, &ecx, &edx);
 	if (ecx & UK_ARCH_X86_64_CPUID1_ECX_OSXSAVE) {
+		__u32 xcr0_lo, xcr0_hi;
+
+		/* Cache the enabled XSAVE component set (XCR0). */
+		asm volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+		ectx_xcr0_lo = xcr0_lo;
+		ectx_xcr0_hi = xcr0_hi;
 		uk_arch_x86_64_cpuid(0xd, 1, &eax, &ebx, &ecx, &edx);
 		if (eax & UK_ARCH_X86_64_CPUIDD1_EAX_XSAVEOPT) {
 			ectx_method = X86_SAVE_XSAVEOPT;
-			uk_pr_debug("Load/store of extended CPU state: XSAVEOPT\n");
+			uk_pr_debug(
+			    "Load/store of extended CPU state: XSAVEOPT\n");
 		} else {
 			ectx_method = X86_SAVE_XSAVE;
-			uk_pr_debug("Load/store of extended CPU state: XSAVE\n");
+			uk_pr_debug(
+			    "Load/store of extended CPU state: XSAVE\n");
 		}
 		uk_arch_x86_64_cpuid(0xd, 0, &eax, &ebx, &ecx, &edx);
 		ectx_size = ebx;
@@ -236,18 +253,17 @@ static void _init_ectx_store(void)
 		 *   2688 — AVX + MPX + AVX-512
 		 *          (AVX-512 starts at 1088)
 		 */
-		UK_ASSERT(ectx_size == __offsetof(struct x86_xsave_ctx,
-						  avx_state) ||
-			  ectx_size == __offsetof(struct x86_xsave_ctx,
-						  post_avx_state) ||
-			  ectx_size == __offsetof(struct x86_xsave_ctx,
-						  post_avx_state) +
-				       __offsetof(struct _mpx_and_avx512,
-						  avx512_state) ||
-			  ectx_size == __offsetof(struct x86_xsave_ctx,
-						  post_avx_state) +
-				       sizeof(struct x86_avx512_ctx) ||
-			  ectx_size == sizeof(struct x86_xsave_ctx));
+		UK_ASSERT(
+		    ectx_size == __offsetof(struct x86_xsave_ctx, avx_state) ||
+		    ectx_size ==
+			__offsetof(struct x86_xsave_ctx, post_avx_state) ||
+		    ectx_size ==
+			__offsetof(struct x86_xsave_ctx, post_avx_state) +
+			    __offsetof(struct _mpx_and_avx512, avx512_state) ||
+		    ectx_size ==
+			__offsetof(struct x86_xsave_ctx, post_avx_state) +
+			    sizeof(struct x86_avx512_ctx) ||
+		    ectx_size == sizeof(struct x86_xsave_ctx));
 
 		/*
 		 * MPX is present when the XSAVE area includes the gap+MPX
@@ -258,14 +274,15 @@ static void _init_ectx_store(void)
 		 * Deducing MPX presence from the size instead of doing another
 		 * CPUID...
 		 */
-		have_mpx = (ectx_size == __offsetof(struct x86_xsave_ctx,
-						    post_avx_state) +
-					 __offsetof(struct _mpx_and_avx512,
-						    avx512_state) ||
-			    ectx_size == sizeof(struct x86_xsave_ctx));
+		have_mpx =
+		    (ectx_size ==
+			 __offsetof(struct x86_xsave_ctx, post_avx_state) +
+			     __offsetof(struct _mpx_and_avx512, avx512_state) ||
+		     ectx_size == sizeof(struct x86_xsave_ctx));
 
 		if (have_mpx)
-			uk_pr_debug("MPX state components present in XSAVE area\n");
+			uk_pr_debug(
+			    "MPX state components present in XSAVE area\n");
 
 	} else if (edx & UK_ARCH_X86_64_CPUID1_EDX_FXSR) {
 		ectx_method = X86_SAVE_FXSAVE;
@@ -303,7 +320,7 @@ void uk_plat_native_ectx_sanitize(struct uk_plat_native_ectx *state)
 {
 	UK_ASSERT(ectx_align); /* Do not call when not yet initialized */
 	UK_ASSERT(state);
-	UK_ASSERT(IS_ALIGNED((__uptr) state, ectx_align));
+	UK_ASSERT(IS_ALIGNED((__uptr)state, ectx_align));
 
 	switch (ectx_method) {
 	case X86_SAVE_XSAVE:
@@ -330,25 +347,38 @@ void uk_plat_native_ectx_store(struct uk_plat_native_ectx *state)
 {
 	UK_ASSERT(ectx_align); /* Do not call when not yet initialized */
 	UK_ASSERT(state);
-	UK_ASSERT(IS_ALIGNED((__uptr) state, ectx_align));
+	UK_ASSERT(IS_ALIGNED((__uptr)state, ectx_align));
+
+	/*
+	 * Sanitize the XSAVE header first: XSAVEOPT updates only the RFBM
+	 * bits of XSTATE_BV and never writes XCOMP_BV or the reserved header
+	 * bytes, so stale garbage there survives the save and makes the
+	 * paired XRSTOR #GP on the reserved-bit check. Callers may save into
+	 * fresh (uninitialized) or reused memory, so the guarantee must be
+	 * established here, at the save site, for every caller.
+	 */
+	if (ectx_method == X86_SAVE_XSAVE || ectx_method == X86_SAVE_XSAVEOPT)
+		uk_plat_native_ectx_sanitize(state);
 
 	switch (ectx_method) {
 	case X86_SAVE_NONE:
 		/* nothing to do */
 		break;
 	case X86_SAVE_FSAVE:
-		asm volatile("fsave (%0)" :: "r"(state) : "memory");
+		asm volatile("fsave (%0)" ::"r"(state) : "memory");
 		break;
 	case X86_SAVE_FXSAVE:
-		asm volatile("fxsave (%0)" :: "r"(state) : "memory");
+		asm volatile("fxsave (%0)" ::"r"(state) : "memory");
 		break;
 	case X86_SAVE_XSAVE:
-		asm volatile("xsave64 (%0)" :: "r"(state),
-			     "a"(0xffffffff), "d"(0xffffffff) : "memory");
+		asm volatile("xsave64 (%0)" ::"r"(state), "a"(ectx_xcr0_lo),
+			     "d"(ectx_xcr0_hi)
+			     : "memory");
 		break;
 	case X86_SAVE_XSAVEOPT:
-		asm volatile("xsaveopt64 (%0)" :: "r"(state),
-			     "a"(0xffffffff), "d"(0xffffffff) : "memory");
+		asm volatile("xsaveopt64 (%0)" ::"r"(state), "a"(ectx_xcr0_lo),
+			     "d"(ectx_xcr0_hi)
+			     : "memory");
 		break;
 	}
 }
@@ -370,22 +400,22 @@ void uk_plat_native_ectx_load(struct uk_plat_native_ectx *state)
 {
 	UK_ASSERT(ectx_align); /* Do not call when not yet initialized */
 	UK_ASSERT(state);
-	UK_ASSERT(IS_ALIGNED((__uptr) state, ectx_align));
+	UK_ASSERT(IS_ALIGNED((__uptr)state, ectx_align));
 
 	switch (ectx_method) {
 	case X86_SAVE_NONE:
 		/* nothing to do */
 		break;
 	case X86_SAVE_FSAVE:
-		asm volatile("frstor (%0)" :: "r"(state));
+		asm volatile("frstor (%0)" ::"r"(state));
 		break;
 	case X86_SAVE_FXSAVE:
-		asm volatile("fxrstor (%0)" :: "r"(state));
+		asm volatile("fxrstor (%0)" ::"r"(state));
 		break;
 	case X86_SAVE_XSAVE:
 	case X86_SAVE_XSAVEOPT:
-		asm volatile("xrstor (%0)" :: "r"(state),
-			     "a"(0xffffffff), "d"(0xffffffff));
+		asm volatile("xrstor (%0)" ::"r"(state), "a"(ectx_xcr0_lo),
+			     "d"(ectx_xcr0_hi));
 		break;
 	}
 }
@@ -456,7 +486,8 @@ static inline int x86_xsave_substate_memcmp(const struct x86_xsave_ctx *ctx1,
 		avx512_2 = x86_xsave_avx512(ctx2);
 		if ((rc = memcmp_isr(avx512_1->zmm_hi256, avx512_2->zmm_hi256,
 				     sizeof(avx512_1->zmm_hi256)))) {
-			uk_pr_debug("AVX-512 ZMM upper 256 bits state differs!\n");
+			uk_pr_debug(
+			    "AVX-512 ZMM upper 256 bits state differs!\n");
 			return rc;
 		}
 		break;
@@ -583,8 +614,8 @@ void uk_plat_native_ectx_assert_equal(struct uk_plat_native_ectx *state)
 	struct uk_plat_native_ectx *current;
 
 	/* Store the current state */
-	current = (struct uk_plat_native_ectx *)ALIGN_UP((__uptr)ectxbuf,
-							 ectx_align);
+	current =
+	    (struct uk_plat_native_ectx *)ALIGN_UP((__uptr)ectxbuf, ectx_align);
 	uk_plat_native_ectx_init(current);
 
 	/*
@@ -611,12 +642,11 @@ void uk_plat_native_ectx_assert_equal(struct uk_plat_native_ectx *state)
 					sizeof(struct x86_fsave_ctx))))
 			goto ectx_corrupted;
 		break;
-	case X86_SAVE_FXSAVE:
-	{
+	case X86_SAVE_FXSAVE: {
 		/* According to Intel SDM, XSAVE does not use bytes 511:416 */
 		struct x86_fxsave_ctx *fxsave1 = (struct x86_fxsave_ctx *)state;
 		struct x86_fxsave_ctx *fxsave2 =
-			(struct x86_fxsave_ctx *)current;
+		    (struct x86_fxsave_ctx *)current;
 
 		if (unlikely(memcmp_isr(fxsave1->state, fxsave2->state,
 					sizeof(fxsave1->state))))
@@ -624,19 +654,18 @@ void uk_plat_native_ectx_assert_equal(struct uk_plat_native_ectx *state)
 		break;
 	}
 	case X86_SAVE_XSAVE:
-	case X86_SAVE_XSAVEOPT:
-	{
+	case X86_SAVE_XSAVEOPT: {
 		struct x86_xsave_ctx *xsave1 = (struct x86_xsave_ctx *)state;
 		struct x86_xsave_ctx *xsave2 = (struct x86_xsave_ctx *)current;
 		const __u64 xbvf[] = {
-			X86_XSAVE_HDR_XSTATE_BV_X87F,
-			X86_XSAVE_HDR_XSTATE_BV_SSEF,
-			X86_XSAVE_HDR_XSTATE_BV_AVXF,
-			X86_XSAVE_HDR_XSTATE_BV_AVX512_OPMASKF,
-			X86_XSAVE_HDR_XSTATE_BV_AVX512_ZMM_HI256F,
-			X86_XSAVE_HDR_XSTATE_BV_AVX512_HI16_ZMMF,
-			X86_XSAVE_HDR_XSTATE_BV_MPX_BNDREGSF,
-			X86_XSAVE_HDR_XSTATE_BV_MPX_BNDCSRF,
+		    X86_XSAVE_HDR_XSTATE_BV_X87F,
+		    X86_XSAVE_HDR_XSTATE_BV_SSEF,
+		    X86_XSAVE_HDR_XSTATE_BV_AVXF,
+		    X86_XSAVE_HDR_XSTATE_BV_AVX512_OPMASKF,
+		    X86_XSAVE_HDR_XSTATE_BV_AVX512_ZMM_HI256F,
+		    X86_XSAVE_HDR_XSTATE_BV_AVX512_HI16_ZMMF,
+		    X86_XSAVE_HDR_XSTATE_BV_MPX_BNDREGSF,
+		    X86_XSAVE_HDR_XSTATE_BV_MPX_BNDCSRF,
 		};
 		__sz nflags = 6; /* xbvf flags not including MPX slots */
 
@@ -667,13 +696,11 @@ ectx_corrupted:
 	uk_pr_crit("Modified ECTX detected!\n");
 	uk_pr_crit("Current:\n");
 	uk_hexdumpk(UK_PRINT_KLVL_CRIT, current, ectx_size,
-		    UK_HXDF_ADDR | UK_HXDF_GRPQWORD | UK_HXDF_COMPRESS,
-		    2);
+		    UK_HXDF_ADDR | UK_HXDF_GRPQWORD | UK_HXDF_COMPRESS, 2);
 
 	uk_pr_crit("Expected:\n");
 	uk_hexdumpk(UK_PRINT_KLVL_CRIT, state, ectx_size,
-		    UK_HXDF_ADDR | UK_HXDF_GRPQWORD | UK_HXDF_COMPRESS,
-		    2);
+		    UK_HXDF_ADDR | UK_HXDF_GRPQWORD | UK_HXDF_COMPRESS, 2);
 
 	UK_CRASH("Modified ECTX\n");
 }

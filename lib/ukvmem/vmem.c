@@ -286,7 +286,6 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 	struct uk_vma *vma_start, *vma_end, *next;
 	__vaddr_t vstart, vend;
 	__sz vl;
-	int algn_lvl;
 
 	UK_ASSERT(vas);
 	UK_ASSERT(start);
@@ -319,13 +318,16 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 
 		vstart = vma_start->start;
 	} else if (vstart > vma_start->start) {
-		algn_lvl = MAX(vma_start->page_lvl, UK_PAGING_PAGE_LEVEL);
-		if (!UK_PAGING_PAGE_Lx_ALIGNED(vstart, algn_lvl))
+		/* A range start inside a VMA that prefers huge pages does not
+		 * need to be aligned to the huge page size: vmem_vma_split()
+		 * demotes the pieces that cannot keep huge pages, so only 4 KiB
+		 * granularity is required here. [Ticket fc70fb9e58]
+		 */
+		if (!UK_PAGING_PAGE_ALIGNED(vstart))
 			return -EINVAL;
 	}
 
-	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(vstart, MAX(vma_start->page_lvl,
-							UK_PAGING_PAGE_LEVEL)));
+	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(vstart));
 
 	/* Find the end VMA */
 	vma_end = vma_start;
@@ -356,14 +358,16 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 
 			vend = vma_end->end;
 		} else if (vend < vma_end->end) {
-			algn_lvl = MAX(vma_end->page_lvl, UK_PAGING_PAGE_LEVEL);
-			if (!UK_PAGING_PAGE_Lx_ALIGNED(vend, algn_lvl))
+			/* Same as for the range start above: the end of a range
+			 * inside a huge-page VMA is only required to be
+			 * 4 KiB-granular. [Ticket fc70fb9e58]
+			 */
+			if (!UK_PAGING_PAGE_ALIGNED(vend))
 				return -EINVAL;
 		}
 	}
 
-	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(vend, MAX(vma_end->page_lvl,
-						      UK_PAGING_PAGE_LEVEL)));
+	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(vend));
 
 	UK_ASSERT(vend > vstart);
 	UK_ASSERT(vstart >= vma_start->start && vstart < vma_start->end);
@@ -467,6 +471,36 @@ static struct uk_vma *vmem_vma_try_merge(struct uk_vma *vma)
 	return vmem_vma_try_merge_with_prev(vma);
 }
 
+/*
+ * Page level that a piece of a split VMA can use.
+ *
+ * A VMA with a huge-page preference (page_lvl > UK_PAGING_PAGE_LEVEL)
+ * may only demand-in or populate at that level if the VMA as a whole is
+ * aligned to it: the fault path aligns the faulting address down to the
+ * page level and expects the resulting window to be inside the VMA.
+ * Splitting such a VMA at a 4 KiB-granular boundary - for example a
+ * POSIX munmap() or mprotect() of a single page inside a 2 MiB mapping -
+ * therefore leaves the pieces that are no longer aligned to the huge
+ * page size without a page-size preference. Those pieces keep the
+ * demand-in policy of the configuration, clamped to the VMA by
+ * vmem_largest_level(), while the pieces that stay aligned keep using
+ * huge pages. ukpaging splits the huge leaf itself on the first 4
+ * KiB-granular operation.
+ * [Ticket fc70fb9e58]
+ */
+static inline int vmem_vma_piece_page_lvl(int page_lvl, __vaddr_t start,
+					  __vaddr_t end)
+{
+	if (page_lvl <= UK_PAGING_PAGE_LEVEL)
+		return page_lvl;
+
+	if (UK_PAGING_PAGE_Lx_ALIGNED(start, page_lvl) &&
+	    UK_PAGING_PAGE_Lx_ALIGNED(end, page_lvl))
+		return page_lvl;
+
+	return -1; /* No preference, 4 KiB demand-in */
+}
+
 static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 			  struct uk_vma **new_vma)
 {
@@ -477,11 +511,8 @@ static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 	UK_ASSERT(new_vma);
 
 	UK_ASSERT(vaddr >= vma->start && vaddr < vma->end);
-	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(vaddr, MAX(vma->page_lvl,
-						       UK_PAGING_PAGE_LEVEL)));
-	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(vma->end - vaddr,
-					    MAX(vma->page_lvl,
-						UK_PAGING_PAGE_LEVEL)));
+	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(vaddr));
+	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(vma->end - vaddr));
 
 	rc = VMA_SPLIT(vma, vaddr, &v);
 	if (unlikely(rc))
@@ -502,10 +533,13 @@ static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 	v->ops		= vma->ops;
 	v->attr		= vma->attr;
 	v->flags	= vma->flags;
-	v->page_lvl	= vma->page_lvl;
+	v->page_lvl	= vmem_vma_piece_page_lvl(vma->page_lvl, vaddr,
+						  vma->end);
 	v->name		= vma->name;
 
 	vma->end	= vaddr;
+	vma->page_lvl	= vmem_vma_piece_page_lvl(vma->page_lvl,
+						   vma->start, vaddr);
 
 	uk_list_add(&v->vma_list, &vma->vma_list);
 
@@ -848,9 +882,9 @@ static int uk_vma_map_locked(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 			if (unlikely(rc))
 				return rc;
 
-			/* It could be that during the split operation we
-			 * recognized that len must be aligned to a larger
-			 * page size to allow the split.
+			/* The range to be replaced is extended to the full
+			 * boundaries of the VMAs we split above, so len may
+			 * become larger than requested here.
 			 */
 			UK_ASSERT(vma_end->end > vma_start->start);
 			len = vma_end->end - vma_start->start;
@@ -902,6 +936,18 @@ static int uk_vma_map_locked(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	}
 
 	UK_ASSERT(vmem_vma_find(vas, va, len) == __NULL);
+
+	/* A replacement mapping may have grown len to the boundaries of the
+	 * VMAs it replaces. Those boundaries are only 4 KiB-granular, so the
+	 * requested page size may not fit the final range anymore: create
+	 * the new VMA with a 4 KiB page-size preference in that case.
+	 * [Ticket fc70fb9e58]
+	 */
+	if (to_lvl > UK_PAGING_PAGE_LEVEL &&
+	    !UK_PAGING_PAGE_Lx_ALIGNED(len, to_lvl)) {
+		to_lvl   = UK_PAGING_PAGE_LEVEL;
+		algn_lvl = UK_PAGING_PAGE_LEVEL;
+	}
 
 	/* Extract extended flags */
 	extf = flags & (UK_VMA_MAP_EXTF_MASK << UK_VMA_MAP_EXTF_SHIFT);
@@ -1227,10 +1273,11 @@ struct mapx_pagefault_ctx {
 };
 
 static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
-			       __vaddr_t vaddr, __vaddr_t pt_vaddr __unused,
+			       __vaddr_t vaddr, __vaddr_t pt_vaddr,
 			       unsigned int level, __pte_t *pte, void *user)
 {
 	struct mapx_pagefault_ctx *ctx = (struct mapx_pagefault_ctx *)user;
+	__pte_t opte;
 	struct uk_vm_fault fault = {
 		.vaddr = ctx->vaddr,
 		.vbase = vaddr,
@@ -1245,6 +1292,21 @@ static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
 
 	UK_ASSERT(ctx->vma->ops);
 	UK_ASSERT(ctx->vma->ops->fault);
+
+	/* A mapping operation on another CPU (e.g. a REPLACE remap
+	 * serialized on this same lock) can have populated this leaf
+	 * between the hardware fault and our locked walk. The access
+	 * is then spurious: retrying it hits the live mapping. Do NOT
+	 * populate a fresh frame here - SET_PADDR would redirect the
+	 * live mapping to a zero page and orphan the frame the
+	 * remapper already filled through it.
+	 */
+	rc = uk_paging_pte_read(pt_vaddr, level,
+				UK_PAGING_PT_Lx_IDX(vaddr, level), &opte);
+	if (unlikely(rc))
+		return rc;
+	if (UK_PAGING_PT_Lx_PTE_PRESENT(opte, level))
+		return UK_PAGING_PAGE_MAPX_ESKIP;
 
 	rc = ctx->vma->ops->fault(ctx->vma, &fault);
 	if (unlikely(rc)) {

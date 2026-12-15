@@ -348,6 +348,13 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
  */
 static int schedcoop_dbg_no_steal = 0;
 
+/* DBG CONTROL for the lock-free pick fast path [Ticket 72a7e6a70c]:
+ * set non-zero (debugger or build edit) to force the always-locked path
+ * on an otherwise identical binary, for A/B measurement of the fast
+ * path's effect.
+ */
+static volatile int schedcoop_dbg_no_fastpath = 0;
+
 static int schedcoop_try_steal(struct schedcoop *c)
 {
 	struct uk_sched *s;
@@ -475,6 +482,46 @@ static void schedcoop_schedule(struct uk_sched *s)
 		schedcoop_try_steal(c);
 	}
 
+	/* [Ticket 72a7e6a70c] Lock-free nothing-to-do fast path.
+	 *
+	 * A busy-poll workload is a schedule() loop, and this pick region
+	 * ran unconditionally at ~1.5M iterations/s/CPU. Measured with
+	 * sharded counters (uklockstat ffaabec7), the qlock here is not
+	 * contended - failed/acq = 0.0005% at -smp 4 - so the cost of the
+	 * acquire itself is the ticket's residual, and for a lone
+	 * runnable thread the region can only conclude `next = prev`.
+	 *
+	 * The witnesses are read without the lock deliberately, exactly
+	 * as the steal path already peeks victim queues: each names a
+	 * condition the locked path keys on identically - the two queues,
+	 * the migration inbox (`mbox` is an atomic pointer and the locked
+	 * path tests it the same way), and prev's pick eligibility, which
+	 * is the locked path's own `next = prev` branch for an empty
+	 * run queue. When all say "nothing to do", everything after the
+	 * pick region (move completion, hand-off, wake-window requeue,
+	 * the switch) is driven by state that stays empty/false here.
+	 *
+	 * Staleness is bounded the same way cooperative scheduling
+	 * already bounds it: with no preemption, enqueued work is
+	 * discovered only at schedule() calls, so a false-empty witness
+	 * delays a concurrent enqueue by at most this iteration - taking
+	 * the lock at this call would only have narrowed the same window.
+	 * A false-busy witness costs one locked iteration. `prev` is by
+	 * construction this CPU's running thread: only this CPU
+	 * transitions its RUNNING/blocking state, and cross-CPU wakes of
+	 * a running thread are consumed without enqueueing by the
+	 * queueable-marker protocol [Ticket 8921c68fee], so prev's
+	 * witness fields cannot change under this check.
+	 */
+	if (!schedcoop_dbg_no_fastpath && !uk_load_n(&c->run_queue.tqh_first) &&
+	    !uk_load_n(&c->sleep_queue.tqh_first) && !uk_load_n(&c->mbox) &&
+	    uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev) &&
+	    uk_load_n(&prev->queued) == UK_THREAD_QUEUED_NONE &&
+	    (cpu < 0 || uk_thread_affinity_allows(prev, (unsigned int)cpu))) {
+		next = prev;
+		goto post_pick;
+	}
+
 #if CONFIG_LIBUKLOCKSTAT
 	/* Representative qlock site: the per-CPU schedule() pick region.
 	 * [Ticket afeafc9837]
@@ -590,13 +637,19 @@ static void schedcoop_schedule(struct uk_sched *s)
 		   (cpu < 0 ||
 		    uk_thread_affinity_allows(prev, (unsigned int)cpu))) {
 		next = prev;
-	} else if (uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev)) {
+	} else if (uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev) &&
+		   prev->queued == UK_THREAD_QUEUED_NONE) {
 		/* The running thread must leave this CPU and nothing
 		 * allowed here is queued. Start the hand-off (deferred
 		 * below the lock) and idle: the idle loop re-runs
 		 * schedule() immediately (expired deadline), which
 		 * completes the move. If the thread has nowhere to go
 		 * (no started scheduler on an allowed CPU yet), it stays.
+		 *
+		 * A `prev` whose queue link is not its own (RUN/MOVE/
+		 * STEAL: some other structure already owns it) must not
+		 * start a hand-off either; idle and leave it to its
+		 * owner. [Ticket 51cd10e3a2]
 		 */
 		handoff = prev;
 		idle_pending = true;
@@ -613,18 +666,25 @@ static void schedcoop_schedule(struct uk_sched *s)
 
 	ukarch_spin_unlock(&c->qlock);
 
+post_pick:
 	/* Outside `qlock`, interrupts still off: complete the deferred
 	 * affinity moves. The migration lock nests outside `qlock`, so
 	 * the affinity layer must be called with the queue lock dropped;
 	 * each parked thread owns its queue link while it waits here.
-	 * On failure the thread is re-added to this queue, so it cannot
-	 * get lost.
+	 * A failed move never loses the thread, but the two failure
+	 * shapes differ. A positive return means the affinity layer did
+	 * not move the thread at all (it is still parked with its MOVE
+	 * marker), so this queue must take it back. A negative return
+	 * means `move_thread()` already restored the thread onto its
+	 * source queue under `RUN` ownership - requeuing here would
+	 * double-insert it and trip the `runq_requeue()` queued
+	 * assert. [Ticket 51cd10e3a2]
 	 */
 	UK_TAILQ_FOREACH_SAFE(thread, &moves, queue, tmp)
 	{
 		UK_TAILQ_REMOVE(&moves, thread, queue);
 		thread->queue.tqe_next = NULL;
-		if (uk_sched_thread_rehome_dequeued(thread) != 0)
+		if (uk_sched_thread_rehome_dequeued(thread) > 0)
 			schedcoop_runq_requeue(c, thread);
 	}
 

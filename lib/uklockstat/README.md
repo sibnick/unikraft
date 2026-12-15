@@ -17,12 +17,29 @@ uninstrumented build.
   elapsed cycles. The enabled build probes with one trylock, which
   perturbs timing; the failure is observable but not an exact measure of
   the uninstrumented lock's behaviour.
-- Each family counter occupies its own cache line
-  (`__align(UK_ARCH_CACHE_LINE_SIZE)`), so unrelated families never share
-  a line and the `LOCK XADD`s do not bounce between cores. A per-CPU
-  counter split would additionally absorb same-family contention, but it
-  is a redesign (readers and the dump must sum shards) and is not
-  implemented.
+- Counters are sharded by CPU: one cache line per `(shard, family)`
+  (`UK_LOCKSTAT_NSHARDS = 8`, shard = `uk_pcpuvar_cpu_idx % NSHARDS`), so an
+  instrumented acquire touches only its own CPU's line. `uk_lockstat_read()`
+  sums the shards; `uk_lockstat_read_shard()` is the per-shard view, which is
+  how one tells a hot lock apart from a hot lock *family* - in the total,
+  four CPUs hammering one lock and one CPU hammering it look identical.
+  Padding alone (one line per family, no shards) removed cross-family
+  bouncing but left same-family bouncing, and that is what this measures.
+  [Ticket 158]
+- **The counter is part of what you measure; cost it before believing a
+  cycle column.** With one line per family, the Track B.0 uktest image at
+  `-smp 4` reported `schedcoop qlock acq=400M failed=3.8K cycles=19.0e9` -
+  roughly 24% of a 4-CPU budget of cycles in the *acquire path* of a
+  per-CPU lock with 0.0009% failed acquires - because four cores
+  `LOCK XADD`-ing one shared line ~50M times a second each is what those
+  cycles were. Sharded, the same run reads `acq=609M failed=3.2K
+  cycles=28.6e9 cyc/acq=47`, and the run itself got faster: same workload,
+  same 26 s window, 209M more acquisitions completed (~34% more yield
+  iterations), soak `ok` 43.5k -> 47.4k. Against the same image with the
+  knob off, `ok` is 51.0k, so the observer costs ~7% of that workload's
+  throughput sharded and ~15% unsharded. Read `cyc/acq`, `failed/acq` and
+  the `acq/shard` line, not the raw cycle total; the dump prints the
+  sampling window so a cycle total can be turned into a rate.
 - Acquire-path cycle deltas are computed with `uk_lockstat_delta()`,
   which clamps negative deltas to zero. RDTSC is not serialized and the
   ukvmem VAS waiter yields and can migrate, so slight cross-CPU TSC skew
