@@ -940,7 +940,7 @@ static int uk_vma_map_locked(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	/* A replacement mapping may have grown len to the boundaries of the
 	 * VMAs it replaces. Those boundaries are only 4 KiB-granular, so the
 	 * requested page size may not fit the final range anymore: create
-	 * the new VMA without a page-size preference in that case.
+	 * the new VMA with a 4 KiB page-size preference in that case.
 	 * [Ticket fc70fb9e58]
 	 */
 	if (to_lvl > UK_PAGING_PAGE_LEVEL &&

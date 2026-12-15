@@ -13,6 +13,7 @@
 #include <uk/essentials.h>
 #include <uk/print.h>
 #include <uk/arch/types.h>
+#include <stdio.h>
 
 #if CONFIG_LIBUKLOCKSTAT
 
@@ -58,10 +59,8 @@ static const char *const lockstat_names[UK_LS_COUNT] = {
  * Shards are by CPU id, modulo UK_LOCKSTAT_NSHARDS. Eight is enough to keep
  * the SMP targets (4-8 CPUs) free of cross-CPU sharing, and bounds the cost
  * at NSHARDS * UK_LS_COUNT cache lines (4 KiB) in a build whose whole point
- * is not to change what it measures. A family with one instance - the buddy
- * allocator's lock, say - keeps every CPU on the same shard, which is
- * correct: there the sharing is the lock's own, and that is the case worth
- * paying to see.
+ * is not to change what it measures. All families use the CPU's shard,
+ * including families with only one lock instance.
  */
 #define UK_LOCKSTAT_NSHARDS 8
 
@@ -151,9 +150,9 @@ int uk_lockstat_read(int id, struct uk_lockstat_snapshot *out)
  */
 void uk_lockstat_dump(void)
 {
-	/* Counters start at boot, so the monotonic clock is the sampling window:
-	 * the cycles column is only interpretable against it (cycles / window
-	 * is a rate, cycles / acq is the per-acquire cost).
+	/* Counters start at boot, so the monotonic clock is the sampling
+	 * window: the cycles column is only interpretable against it (cycles /
+	 * window is a rate, cycles / acq is the per-acquire cost).
 	 */
 	__u64 window_ms = (__u64)(ukplat_monotonic_clock() / 1000000LL);
 	int i;
@@ -162,25 +161,32 @@ void uk_lockstat_dump(void)
 		   "afeafc9837] =====\n");
 	uk_pr_warn("lockstat: failed=observed failed attempt, cycles=acquire "
 		   "path; live snapshot non-transactional\n");
-	uk_pr_warn("lockstat: window=%"__PRIu64" ms, %d counter shards\n",
+	uk_pr_warn("lockstat: window=%"__PRIu64
+		   " ms, %d counter shards\n",
 		   window_ms, UK_LOCKSTAT_NSHARDS);
 	for (i = 0; i < UK_LS_COUNT; i++) {
 		struct uk_lockstat_snapshot s;
+		char line[256];
 		unsigned int sh;
+		int len;
 
 		uk_lockstat_read(i, &s);
-		uk_pr_warn("lockstat: %-26s acq=%"__PRIu64" failed=%"__PRIu64
-			   " cycles=%"__PRIu64" cyc/acq=%"__PRIu64"\n",
+		uk_pr_warn("lockstat: %-26s acq=%"__PRIu64
+			   " failed=%"__PRIu64
+			   " cycles=%"__PRIu64
+			   " cyc/acq=%"__PRIu64
+			   "\n",
 			   lockstat_names[i], s.acq, s.failed, s.cycles,
 			   s.acq ? s.cycles / s.acq : 0);
 		if (!s.acq)
 			continue;
-		uk_pr_warn("lockstat:   %-24s acq/shard", "");
-		for (sh = 0; sh < UK_LOCKSTAT_NSHARDS; sh++) {
+		len = snprintf(line, sizeof(line),
+			       "lockstat:   %-24s acq/shard", "");
+		for (sh = 0; sh < UK_LOCKSTAT_NSHARDS; sh++)
 			if (uk_lockstat_read_shard(i, sh, &s) == 0)
-				uk_pr_warn(" %"__PRIu64, s.acq);
-		}
-		uk_pr_warn("\n");
+				len += snprintf(line + len, sizeof(line) - len,
+						" %"__PRIu64, s.acq);
+		uk_pr_warn("%s\n", line);
 	}
 	uk_pr_warn("lockstat: ===== end =====\n");
 }

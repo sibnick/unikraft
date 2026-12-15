@@ -667,7 +667,8 @@ UK_TESTCASE(ukvmem_bootmap, test_3_heap_domain_is_mapped_in_full)
 UK_TESTCASE(ukvmem_bootmap, test_4_heap_grows)
 {
 #if !BM_CAN_WALK || !defined(CONFIG_LIBUKBOOT_INITBBUDDY)
-	uk_pr_info("ukvmem-bootmap: grow case needs the x86-64 direct map and bbuddy as the default heap allocator\n");
+	uk_pr_info("ukvmem-bootmap: grow case needs the x86-64 direct map and "
+		   "bbuddy as the default heap allocator\n");
 #else
 	struct uk_alloc *a = uk_alloc_get_default();
 	struct uk_vas *vas = uk_vas_get_active();
@@ -675,8 +676,8 @@ UK_TESTCASE(ukvmem_bootmap, test_4_heap_grows)
 	struct uk_vma *vma, *heap = NULL;
 	__uptr dbase = 0;
 	__sz d0, d1;
-	void *hold[24];
-	unsigned int n = 0, i, win = 0, large = 0, small = 0;
+	void *hold = NULL, *p;
+	unsigned int n = 0, win = 0, large = 0, small = 0;
 	unsigned long served = 0;
 	/* 60 MiB, not 64: the allocator serves powers-of-two page
 	 * counts, so a request of exactly 64 MiB plus its header
@@ -691,28 +692,40 @@ UK_TESTCASE(ukvmem_bootmap, test_4_heap_grows)
 
 	d0 = uk_allocbbuddy_domain(a, &dbase);
 	UK_TEST_ASSERTF(d0 != 0, "default heap allocator is not a bbuddy "
-				   "instance");
+				 "instance");
 
 	/* Cross the boot-domain ceiling by 256 MiB: well past any
 	 * batch or bookkeeping margin, so a heap that cannot grow dies
 	 * on the first request past the domain.
 	 */
-	while ((served + chunk_mib) * BM_MIB <= d0 + 256 * BM_MIB &&
-	       n < 24) {
-		hold[n] = uk_malloc(a, chunk_mib * BM_MIB);
-		UK_TEST_ASSERTF(hold[n] != NULL,
-				"heap allocation %u (cumulative %lu MiB) failed with domain %lu MiB: the default heap cannot grow past its boot-time domain [Ticket 5761806920]",
-				n, served + chunk_mib,
-				(unsigned long)(d0 / BM_MIB));
+	while ((served + chunk_mib) * BM_MIB <= d0 + 256 * BM_MIB) {
+		p = uk_malloc(a, chunk_mib * BM_MIB);
+		UK_TEST_ASSERTF(
+		    p != NULL,
+		    "heap allocation %u (cumulative %lu MiB) failed with "
+		    "domain %lu MiB: the default heap cannot grow past its "
+		    "boot-time domain [Ticket 5761806920]",
+		    n, served + chunk_mib, (unsigned long)(d0 / BM_MIB));
+		if (!p)
+			break;
+		*(void **)p = hold;
+		hold = p;
 		n++;
 		served += chunk_mib;
 	}
 
 	d1 = uk_allocbbuddy_domain(a, &dbase);
-	UK_TEST_ASSERTF(d1 > d0,
-			"heap domain did not grow: %lu -> %lu MiB",
+	UK_TEST_ASSERTF(d1 > d0, "heap domain did not grow: %lu -> %lu MiB",
 			(unsigned long)(d0 / BM_MIB),
 			(unsigned long)(d1 / BM_MIB));
+
+	/* Probe the boot/growth boundary page by page: sampling the start of
+	 * each 2 MiB window misses holes within the first grown window. */
+	for (va = (__vaddr_t)(dbase + d0); va < dbase + d0 + BM_HUGE;
+	     va += BM_PAGE)
+		UK_TEST_ASSERTF(bm_leaf(pt, va, NULL) >= 0,
+				"heap growth boundary page 0x%lx is not mapped",
+				(unsigned long)va);
 
 	uk_list_for_each_entry(vma, &vas->vma_list, vma_list)
 	{
@@ -723,18 +736,19 @@ UK_TESTCASE(ukvmem_bootmap, test_4_heap_grows)
 	}
 	UK_TEST_ASSERTF(heap != NULL, "no 'heap' VMA");
 	UK_TEST_ASSERTF(dbase >= heap->start && dbase + d1 <= heap->end,
-			"grown heap domain 0x%lx+%lu MiB outside the 'heap' VMA 0x%lx-0x%lx",
-			(unsigned long)dbase,
-			(unsigned long)(d1 / BM_MIB),
-			(unsigned long)heap->start,
-			(unsigned long)heap->end);
+			"grown heap domain 0x%lx+%lu MiB outside the 'heap' "
+			"VMA 0x%lx-0x%lx",
+			(unsigned long)dbase, (unsigned long)(d1 / BM_MIB),
+			(unsigned long)heap->start, (unsigned long)heap->end);
 
 	for (va = (__vaddr_t)(dbase & ~((__uptr)BM_HUGE - 1));
 	     va < (__vaddr_t)(dbase + d1); va += BM_HUGE) {
 		lvl = bm_leaf(pt, va, NULL);
-		UK_TEST_ASSERTF(lvl >= 0,
-				"grown heap domain window 0x%lx is not mapped: the allocator serves unmapped memory [Ticket 5761806920]",
-				(unsigned long)va);
+		UK_TEST_ASSERTF(
+		    lvl >= 0,
+		    "grown heap domain window 0x%lx is not mapped: the "
+		    "allocator serves unmapped memory [Ticket 5761806920]",
+		    (unsigned long)va);
 		win++;
 		if (lvl == 0)
 			small++;
@@ -742,16 +756,20 @@ UK_TESTCASE(ukvmem_bootmap, test_4_heap_grows)
 			large++;
 	}
 
-	uk_pr_info("ukvmem-bootmap: grown domain 0x%lx+%lu MiB fully mapped: %u windows, %u large-leaf, %u 4-KiB\n",
-		   (unsigned long)dbase, (unsigned long)(d1 / BM_MIB),
-		   win, large, small);
-	uk_pr_info("ukvmem-bootmap: heap-grow: served %lu MiB past boot domain %lu MiB; domain %lu -> %lu MiB\n",
+	uk_pr_info("ukvmem-bootmap: grown domain 0x%lx+%lu MiB fully mapped: "
+		   "%u windows, %u large-leaf, %u 4-KiB\n",
+		   (unsigned long)dbase, (unsigned long)(d1 / BM_MIB), win,
+		   large, small);
+	uk_pr_info("ukvmem-bootmap: heap-grow: served %lu MiB past boot domain "
+		   "%lu MiB; domain %lu -> %lu MiB\n",
 		   served, (unsigned long)(d0 / BM_MIB),
-		   (unsigned long)(d0 / BM_MIB),
-		   (unsigned long)(d1 / BM_MIB));
+		   (unsigned long)(d0 / BM_MIB), (unsigned long)(d1 / BM_MIB));
 
-	for (i = 0; i < n; i++)
-		uk_free(a, hold[i]);
+	while (hold) {
+		p = *(void **)hold;
+		uk_free(a, hold);
+		hold = p;
+	}
 #endif /* !BM_CAN_WALK || !CONFIG_LIBUKBOOT_INITBBUDDY */
 }
 

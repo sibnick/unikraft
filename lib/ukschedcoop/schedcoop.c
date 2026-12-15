@@ -353,7 +353,7 @@ static int schedcoop_dbg_no_steal = 0;
  * on an otherwise identical binary, for A/B measurement of the fast
  * path's effect.
  */
-static int schedcoop_dbg_no_fastpath = 0;
+static volatile int schedcoop_dbg_no_fastpath = 0;
 
 static int schedcoop_try_steal(struct schedcoop *c)
 {
@@ -513,10 +513,10 @@ static void schedcoop_schedule(struct uk_sched *s)
 	 * queueable-marker protocol [Ticket 8921c68fee], so prev's
 	 * witness fields cannot change under this check.
 	 */
-	if (!schedcoop_dbg_no_fastpath && UK_TAILQ_EMPTY(&c->run_queue) &&
-	    UK_TAILQ_EMPTY(&c->sleep_queue) && !uk_load_n(&c->mbox) &&
+	if (!schedcoop_dbg_no_fastpath && !uk_load_n(&c->run_queue.tqh_first) &&
+	    !uk_load_n(&c->sleep_queue.tqh_first) && !uk_load_n(&c->mbox) &&
 	    uk_thread_is_runnable(prev) && !uk_thread_is_exited(prev) &&
-	    prev->queued == UK_THREAD_QUEUED_NONE &&
+	    uk_load_n(&prev->queued) == UK_THREAD_QUEUED_NONE &&
 	    (cpu < 0 || uk_thread_affinity_allows(prev, (unsigned int)cpu))) {
 		next = prev;
 		goto post_pick;
