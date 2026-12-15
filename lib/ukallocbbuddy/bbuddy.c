@@ -139,8 +139,7 @@ static inline unsigned long bbuddy_lock(struct uk_bbpalloc *b)
 	}
 #if CONFIG_LIBUKLOCKSTAT
 	uk_lockstat_add(UK_LS_ALLOCBBUDDY,
-			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()),
-			ls_cont);
+			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()), ls_cont);
 #endif
 
 	return flags;
@@ -479,14 +478,7 @@ err_nomem:
 		return NULL;
 	}
 	if (!b->nomem_warned) {
-		/* [Ticket 178] First failure for this instance: name the
-		 * ceiling and why it exists. The domain is the memory this
-		 * allocator was initialized with (for the default heap: the
-		 * eagerly mapped run ukboot sized) and it never grows into
-		 * frames the frame allocator still holds. Free pages inside
-		 * the domain tell an exhausted heap apart from a request
-		 * larger than any single free block.
-		 */
+		/* Free pages distinguish exhaustion from fragmentation. */
 		struct uk_bbpalloc_memr *memr;
 		unsigned long total_pages = 0, domain_base = 0;
 
@@ -500,11 +492,14 @@ err_nomem:
 			 */
 			domain_base = memr->first_page;
 		}
-		uk_pr_warn("bbuddy: out of memory in domain 0x%lx+%lu MiB (%lu of %lu pages free there): cannot serve %lu pages. The domain is fixed at init; RAM beyond it stays with the frame allocator [Ticket 178]\n",
+		uk_pr_warn("bbuddy: out of memory in domain 0x%lx+%lu MiB (%lu "
+			   "of %lu pages free there): cannot serve %lu pages; "
+			   "%s [Ticket 178]\n",
 			   domain_base,
-			   (unsigned long)((total_pages << __PAGE_SHIFT)
-					   >> 20),
-			   b->nr_free_pages, total_pages, num_pages);
+			   (unsigned long)((total_pages << __PAGE_SHIFT) >> 20),
+			   b->nr_free_pages, total_pages, num_pages,
+			   b->grow ? "growth unavailable or insufficient"
+				   : "domain fixed at init");
 	}
 	uk_pr_warn("%p: Cannot handle palloc request of %lu: Out of memory\n",
 		   a, num_pages);
@@ -531,7 +526,11 @@ static void *bbuddy_palloc(struct uk_alloc *a, unsigned long num_pages)
 	 * fresh memory and retry once. One retry bounds the loop: a
 	 * second miss is terminal and prints the full diagnosis.
 	 */
-	if (!obj && b->grow && b->grow(b->grow_ctx, num_pages) == 0) {
+	if (!obj && b->grow) {
+		/* Retry even on grow failure: another CPU may have freed
+		 * memory, and a definitive miss must account and report ENOMEM.
+		 */
+		b->grow(b->grow_ctx, num_pages);
 		flags = bbuddy_lock(b);
 		obj = bbuddy_palloc_nolock(a, num_pages, 0);
 		bbuddy_unlock(b, flags);
@@ -925,7 +924,7 @@ __sz uk_allocbbuddy_domain(struct uk_alloc *a, __uptr *base)
 	 * name: map_alloc() is called with chunk addresses.
 	 */
 	if (base)
-		*base = (__uptr)lowest->first_page;
+		*base = lowest ? (__uptr)lowest->first_page : 0;
 	return (__sz)(total_pages << __PAGE_SHIFT);
 }
 
