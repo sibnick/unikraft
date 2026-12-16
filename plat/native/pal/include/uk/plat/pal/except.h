@@ -151,6 +151,13 @@ __isr static inline void uk_pal_restore_irqf(unsigned long flags)
 	uk_plat_native_restore_irqf(flags);
 }
 
+#ifdef __uk_plat_native_save_irqf
+#define __uk_pal_save_irqf()		__uk_plat_native_save_irqf()
+#endif
+#ifdef __uk_plat_native_restore_irqf
+#define __uk_pal_restore_irqf(flags)	__uk_plat_native_restore_irqf(flags)
+#endif
+
 __isr static inline int uk_pal_irqs_disabled(void)
 {
 	return uk_plat_native_irqs_disabled();

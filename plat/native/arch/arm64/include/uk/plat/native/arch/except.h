@@ -231,6 +231,31 @@ unsigned long uk_plat_native_daif_get(void)
 	return flags;
 }
 
+#define __uk_plat_native_save_irqf()					\
+	({								\
+		unsigned long __uk_irq_daif;				\
+		__asm__ __volatile__(					\
+			"mrs	%x0, daif\n\t"				\
+			"msr	daifset, #2"				\
+			: "=&r" (__uk_irq_daif)				\
+			:						\
+			: "memory"					\
+		);							\
+		(unsigned long)!(__uk_irq_daif &			\
+				 UK_ARCH_ARM64_DAIF_I_BIT);		\
+	})
+
+#define __uk_plat_native_restore_irqf(flags)				\
+	do {								\
+		unsigned long __uk_irq_flags = (flags);			\
+		if (__uk_irq_flags)					\
+			__asm__ __volatile__("msr daifclr, #2"		\
+					     ::: "memory");		\
+		else							\
+			__asm__ __volatile__("msr daifset, #2"		\
+					     ::: "memory");		\
+	} while (0)
+
 /**
  * Save current IRQ state and disable interrupts.
  * Use with uk_plat_native_restore_irqf() for critical sections.
@@ -240,12 +265,7 @@ unsigned long uk_plat_native_daif_get(void)
 __isr static inline
 unsigned long uk_plat_native_save_irqf(void)
 {
-	unsigned long flags;
-
-	flags = uk_plat_native_daif_get();
-	uk_plat_native_disable_irq();
-
-	return !(flags & UK_ARCH_ARM64_DAIF_I_BIT);
+	return __uk_plat_native_save_irqf();
 }
 
 /**
@@ -256,10 +276,7 @@ unsigned long uk_plat_native_save_irqf(void)
 __isr static inline
 void uk_plat_native_restore_irqf(unsigned long flags)
 {
-	if (flags)
-		uk_plat_native_enable_irq();
-	else
-		uk_plat_native_disable_irq();
+	__uk_plat_native_restore_irqf(flags);
 }
 
 /**

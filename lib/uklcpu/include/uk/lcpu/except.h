@@ -151,6 +151,19 @@ __isr static inline void uk_lcpu_restore_irqf(unsigned long flags)
 	uk_pal_restore_irqf(flags);
 }
 
+/*
+ * Overlay caller-context macros when the active PAL provides them so
+ * normal callers inline without GCC __target__ mismatch while __isr
+ * callers remain bound to their own FP-restricted target attributes.
+ * [Ticket a78f103a79]
+ */
+#ifdef __uk_pal_save_irqf
+#define uk_lcpu_save_irqf()		__uk_pal_save_irqf()
+#endif
+#ifdef __uk_pal_restore_irqf
+#define uk_lcpu_restore_irqf(flags)	__uk_pal_restore_irqf(flags)
+#endif
+
 __isr static inline int uk_lcpu_irqs_disabled(void)
 {
 	return uk_pal_irqs_disabled();
