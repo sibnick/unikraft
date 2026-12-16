@@ -604,6 +604,22 @@ static inline int uk_netdev_tx_one(struct uk_netdev *dev, uint16_t queue_id,
 	return ret;
 }
 
+#ifdef CONFIG_LIBUKNETDEV_STATS
+#if defined(CONFIG_LIBUKNETDEV_TEST)
+/* Test hook used to verify one lock acquisition per burst update. */
+void uk_netdev_test_stats_lock(struct uk_netdev *dev);
+#endif
+
+static inline void uk_netdev_burst_stats_lock(struct uk_netdev *dev)
+{
+#if defined(CONFIG_LIBUKNETDEV_TEST)
+	uk_netdev_test_stats_lock(dev);
+#else
+	ukarch_spin_lock(&dev->_stats_lock);
+#endif
+}
+#endif /* CONFIG_LIBUKNETDEV_STATS */
+
 /**
  * Receive up to @p n packets from a RX queue in one call.
  *
@@ -687,7 +703,7 @@ static inline unsigned int uk_netdev_rx_burst(struct uk_netdev *dev,
 
 		/* One statistic update per burst: this is the amortization
 		 * the fallback path adds over repeated rx_one() calls. */
-		ukarch_spin_lock(&dev->_stats_lock);
+		uk_netdev_burst_stats_lock(dev);
 		dev->_stats.rx_m.bytes += bytes;
 		dev->_stats.rx_m.packets += rc;
 		ukarch_spin_unlock(&dev->_stats_lock);
@@ -800,7 +816,7 @@ static inline unsigned int uk_netdev_tx_burst(struct uk_netdev *dev,
 #ifdef CONFIG_LIBUKNETDEV_STATS
 	if (rc > 0) {
 		/* One statistic update per burst, as in uk_netdev_rx_burst */
-		ukarch_spin_lock(&dev->_stats_lock);
+		uk_netdev_burst_stats_lock(dev);
 		dev->_stats.tx_m.bytes += bytes;
 		dev->_stats.tx_m.packets += rc;
 		ukarch_spin_unlock(&dev->_stats_lock);
