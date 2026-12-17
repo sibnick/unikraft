@@ -252,6 +252,21 @@ int uk_posix_process_create_pthread(struct uk_thread *thread)
 	return 0;
 }
 
+/* Mark the calling posix thread as a kernel worker. Workers are not
+ * released by execve()'s pprocess_cleanup(). Unikernel services that
+ * must serve every generation of the guest image (e.g. the net-stack
+ * pump) call this once at startup. The thread stays in the process,
+ * so its posix context stays valid across the exec. */
+int uk_posix_pthread_set_worker(void)
+{
+	struct posix_thread *pthread = uk_pthread_current();
+
+	if (!pthread)
+		return -ESRCH;
+	pthread->worker = true;
+	return 0;
+}
+
 /* Create a new posix process for a given thread */
 struct posix_process *pprocess_create(struct uk_alloc *a,
 				      struct uk_thread *thread,

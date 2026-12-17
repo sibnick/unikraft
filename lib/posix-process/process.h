@@ -123,6 +123,10 @@ struct posix_thread {
 	struct uk_thread *thread;
 	struct uk_alloc *_a;
 	enum posix_thread_state state;
+	/* Kernel worker: stays alive across execve() of the process.
+	 * Used by unikernel services (e.g. the net-stack pump) that
+	 * must outlive every guest image generation. */
+	bool worker;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_tdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
