@@ -51,6 +51,8 @@ void pprocess_signal_arch_set_ucontext(struct ukarch_execenv *execenv,
 								RSP);
 	ucontext->uc_mcontext.gregs[REG_RIP] = uk_lcpu_regs_get(execenv->regs,
 								RIP);
+	ucontext->uc_mcontext.gregs[REG_EFL] = uk_lcpu_regs_get(execenv->regs,
+								RFLAGS);
 
 	/* TODO Populate the rest of the context */
 }
@@ -95,6 +97,8 @@ void pprocess_signal_arch_get_ucontext(ucontext_t *ucontext,
 			 ucontext->uc_mcontext.gregs[REG_RSP]);
 	uk_lcpu_regs_set(execenv->regs, RIP,
 			 ucontext->uc_mcontext.gregs[REG_RIP]);
+	uk_lcpu_regs_set(execenv->regs, RFLAGS,
+			 ucontext->uc_mcontext.gregs[REG_EFL]);
 
 	/* TODO Populate the rest of the context */
 }
