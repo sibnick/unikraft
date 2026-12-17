@@ -75,6 +75,10 @@ static int pprocess_cleanup(struct posix_process *pprocess)
 	uk_pprocess_foreach_pthread(pprocess, pt, ptn) {
 		if (pt->thread == uk_thread_current())
 			continue;
+		/* Kernel workers (e.g. the net-stack pump) keep the
+		 * guest network alive across the image swap. */
+		if (pt->worker)
+			continue;
 		pprocess_exit_pthread(pt, POSIX_THREAD_EXITED, 0);
 	}
 

@@ -57,6 +57,7 @@ sigprocmask
 tgkill
 signalfd
 uk_posix_process_create_pthread
+uk_posix_pthread_set_worker
 uk_posix_process_run
 sched_setaffinity
 sched_getaffinity
