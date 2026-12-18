@@ -191,6 +191,32 @@ static void test_dev_init(struct burst_test_dev *mock, int native)
 #endif
 }
 
+#ifdef CONFIG_LIBUKNETDEV_STATS
+UK_TESTCASE(uknetdev_burst, test_rx_one_chained_stats)
+{
+	struct burst_test_dev mock = {0};
+	struct uk_netbuf rx_head = {.len = 100};
+	struct uk_netbuf rx_tail = {.len = 10};
+	struct uk_netbuf *pkt = NULL;
+	int ret;
+
+	rx_head.next = &rx_tail;
+	test_dev_init(&mock, 0);
+	mock.rx_status[0] = UK_NETDEV_STATUS_SUCCESS;
+	mock.rx_packets[0] = &rx_head;
+	mock.rx_status_count = 1;
+	test_stats_reset(&mock.netdev);
+
+	ret = uk_netdev_rx_one(&mock.netdev, 0, &pkt);
+
+	test_stats_stop_watch();
+	UK_TEST_EXPECT_SNUM_EQ(ret, UK_NETDEV_STATUS_SUCCESS);
+	UK_TEST_EXPECT_PTR_EQ(pkt, &rx_head);
+	UK_TEST_EXPECT_SNUM_EQ(mock.netdev._stats.rx_m.bytes, 110);
+	UK_TEST_EXPECT_SNUM_EQ(mock.netdev._stats.rx_m.packets, 1);
+}
+#endif
+
 UK_TESTCASE(uknetdev_burst, test_rx_fallback_matches_native)
 {
 	unsigned int native;

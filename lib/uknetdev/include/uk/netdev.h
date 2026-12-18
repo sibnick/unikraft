@@ -513,7 +513,7 @@ static inline int uk_netdev_rx_one(struct uk_netdev *dev, uint16_t queue_id,
 
 		ukarch_spin_lock(&dev->_stats_lock);
 		UK_NETBUF_CHAIN_FOREACH(nb, *pkt)
-			dev->_stats.rx_m.bytes += (*pkt)->len;
+			dev->_stats.rx_m.bytes += nb->len;
 		dev->_stats.rx_m.packets++;
 		ukarch_spin_unlock(&dev->_stats_lock);
 		return ret;
