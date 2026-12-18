@@ -83,6 +83,26 @@
  */
 #define NET_MAX_FRAGMENTS ((__U16_MAX >> __PAGE_SHIFT) + 2)
 
+/*
+ * Upper bound on the number of queue pairs the driver accepts from the
+ * device. With VIRTIO_NET_F_MQ the control virtqueue is the last of the
+ * advertised virtqueues, at index 2 * max_virtqueue_pairs, so every
+ * advertised queue has to be probed to learn the control ring size; the
+ * bound keeps that discovery finite. The VirtIO specification allows
+ * max_virtqueue_pairs values up to 0x8000 (VirtIO v1.2 Sect. 5.1.4); a
+ * device advertising more than this, or an out-of-range value, keeps the
+ * driver in its legacy single-pair mode. [Ticket 0b0063b051]
+ */
+#define VIRTIO_NET_MQ_MAX_PAIRS 64
+
+/*
+ * Bounded poll attempts while waiting for the control virtqueue to
+ * consume a command. QEMU-style backends consume control commands
+ * synchronously with the doorbell, so this bound only trips on a
+ * wedged backend and never sleeps in the boot path. [Ticket 0b0063b051]
+ */
+#define VIRTIO_NET_CTRL_POLL_RETRIES 1000000
+
 #define to_virtionetdev(ndev)                                                  \
 	__containerof(ndev, struct virtio_net_device, netdev)
 
@@ -148,6 +168,14 @@ struct virtio_net_device {
 	struct uk_netdev netdev;
 	/* Count of the number of the virtqueues */
 	__u16 max_vqueue_pairs;
+	/* Number of queue pairs the stack configured (1..max_vqueue_pairs) */
+	__u16 curr_queue_pairs;
+	/*
+	 * Control virtqueue used for VIRTIO_NET_CTRL_MQ commands; NULL
+	 * unless VIRTIO_NET_F_CTRL_VQ and VIRTIO_NET_F_MQ were both
+	 * negotiated. [Ticket 0b0063b051]
+	 */
+	struct virtqueue *cvq;
 	/* List of the Rx/Tx queue */
 	__u16 rx_vqueue_cnt;
 	struct uk_netdev_rx_queue *rxqs;
@@ -231,6 +259,8 @@ static int virtio_netdev_recv_done(struct virtqueue *vq, void *priv);
 static int virtio_netdev_rx_fillup(struct virtio_net_device *vndev,
 				   struct uk_netdev_rx_queue *rxq, __u16 num,
 				   int notify);
+static int virtio_netdev_ctrl_mq_pairs_set(struct virtio_net_device *vndev,
+					   __u16 pairs);
 
 /**
  * Static global constants
@@ -266,6 +296,17 @@ static inline __u16 virtio_net_hdr_size(struct virtio_net_device *vndev)
 		hdr_size -= 8;
 
 	return hdr_size;
+}
+
+/*
+ * Multiqueue is negotiated as a set: VIRTIO_NET_F_MQ requires the control
+ * virtqueue (VirtIO v1.2 Sect. 5.1.6.5.6). [Ticket 0b0063b051]
+ */
+static inline int virtio_netdev_mq_enabled(struct virtio_net_device *vndev)
+{
+	return VIRTIO_FEATURE_HAS(vndev->vdev->features,
+				  VIRTIO_NET_F_CTRL_VQ) &&
+	       VIRTIO_FEATURE_HAS(vndev->vdev->features, VIRTIO_NET_F_MQ);
 }
 
 /**
@@ -984,7 +1025,7 @@ virtio_netdev_rx_queue_setup(struct uk_netdev *n, __u16 queue_id, __u16 nb_desc,
 	UK_ASSERT(conf->alloc_rxpkts);
 
 	vndev = to_virtionetdev(n);
-	if (queue_id >= vndev->max_vqueue_pairs) {
+	if (queue_id >= vndev->curr_queue_pairs) {
 		uk_pr_err("Invalid virtqueue identifier: %"__PRIu16
 			  "\n",
 			  queue_id);
@@ -1040,12 +1081,18 @@ static int virtio_netdev_vqueue_setup(struct virtio_net_device *vndev,
 	struct virtqueue *vq;
 
 	if (queue_type == VNET_RX) {
-		id = vndev->rx_vqueue_cnt;
+		/*
+		 * The queue is addressed by its user-visible identifier: the
+		 * stack may set up queue pairs in any order once
+		 * virtio_netdev_rxtx_alloc() has programmed the per-pair
+		 * hardware identifiers. [Ticket 0b0063b051]
+		 */
+		id = queue_id;
 		callback = virtio_netdev_recv_done;
 		max_desc = vndev->rxqs[id].max_nb_desc;
 		hwvq_id = vndev->rxqs[id].hwvq_id;
 	} else {
-		id = vndev->tx_vqueue_cnt;
+		id = queue_id;
 		/* We don't support the callback from the txqueue yet */
 		callback = NULL;
 		max_desc = vndev->txqs[id].max_nb_desc;
@@ -1092,13 +1139,15 @@ static int virtio_netdev_vqueue_setup(struct virtio_net_device *vndev,
 		vndev->rxqs[id].vq = vq;
 		vndev->rxqs[id].nb_desc = nr_desc;
 		vndev->rxqs[id].lqueue_id = queue_id;
-		vndev->rx_vqueue_cnt++;
+		vndev->rx_vqueue_cnt =
+		    MAX(vndev->rx_vqueue_cnt, (__u16)(id + 1));
 	} else {
 		vndev->txqs[id].vq = vq;
 		vndev->txqs[id].ndev = &vndev->netdev;
 		vndev->txqs[id].nb_desc = nr_desc;
 		vndev->txqs[id].lqueue_id = queue_id;
-		vndev->tx_vqueue_cnt++;
+		vndev->tx_vqueue_cnt =
+		    MAX(vndev->tx_vqueue_cnt, (__u16)(id + 1));
 	}
 	return id;
 }
@@ -1114,7 +1163,7 @@ virtio_netdev_tx_queue_setup(struct uk_netdev *n, __u16 queue_id __unused,
 
 	UK_ASSERT(n);
 	vndev = to_virtionetdev(n);
-	if (queue_id >= vndev->max_vqueue_pairs) {
+	if (queue_id >= vndev->curr_queue_pairs) {
 		uk_pr_err("Invalid virtqueue identifier: %"__PRIu16
 			  "\n",
 			  queue_id);
@@ -1149,7 +1198,7 @@ static int virtio_netdev_rxq_info_get(struct uk_netdev *dev, __u16 queue_id,
 	UK_ASSERT(dev);
 	UK_ASSERT(qinfo);
 	vndev = to_virtionetdev(dev);
-	if (unlikely(queue_id >= vndev->max_vqueue_pairs)) {
+	if (unlikely(queue_id >= vndev->curr_queue_pairs)) {
 		uk_pr_err("Invalid virtqueue id: %"__PRIu16
 			  "\n",
 			  queue_id);
@@ -1177,7 +1226,7 @@ static int virtio_netdev_txq_info_get(struct uk_netdev *dev,
 	UK_ASSERT(qinfo);
 
 	vndev = to_virtionetdev(dev);
-	if (unlikely(queue_id >= vndev->max_vqueue_pairs)) {
+	if (unlikely(queue_id >= vndev->curr_queue_pairs)) {
 		uk_pr_err("Invalid queue_id %"__PRIu16
 			  "\n",
 			  queue_id);
@@ -1317,6 +1366,45 @@ static int virtio_netdev_probe(struct uk_netdev *n)
 	if (VIRTIO_FEATURE_HAS(host_features, VIRTIO_F_EVENT_IDX))
 		VIRTIO_FEATURE_SET(drv_features, VIRTIO_F_EVENT_IDX);
 
+	/**
+	 * Multiqueue (Receive Flow Steering) [Ticket 0b0063b051]
+	 * NOTE: VIRTIO_NET_F_MQ is only negotiated together with the control
+	 *       virtqueue that carries its VIRTIO_NET_CTRL_MQ commands. The
+	 *       device configuration's max_virtqueue_pairs becomes the
+	 *       driver's queue-pair limit; the control virtqueue sits at
+	 *       hardware index 2 * max_virtqueue_pairs as the last queue.
+	 *       A device advertising an out-of-range or oversized pair count
+	 *       keeps the driver in its legacy single-pair mode.
+	 */
+	if (VIRTIO_FEATURE_HAS(host_features, VIRTIO_NET_F_CTRL_VQ) &&
+	    VIRTIO_FEATURE_HAS(host_features, VIRTIO_NET_F_MQ)) {
+		__u16 max_pairs = 0;
+
+		virtio_config_get(
+		    vndev->vdev,
+		    __offsetof(struct virtio_net_config, max_virtqueue_pairs),
+		    &max_pairs, sizeof(max_pairs), 2);
+		if (max_pairs < VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MIN ||
+		    max_pairs > VIRTIO_NET_MQ_MAX_PAIRS) {
+			uk_pr_warn("%p: Device advertises %u queue pairs "
+				   "(driver supports up to %u): staying on a "
+				   "single queue pair\n",
+				   n, max_pairs, VIRTIO_NET_MQ_MAX_PAIRS);
+		} else {
+			VIRTIO_FEATURE_SET(drv_features, VIRTIO_NET_F_CTRL_VQ);
+			VIRTIO_FEATURE_SET(drv_features, VIRTIO_NET_F_MQ);
+			if (VIRTIO_FEATURE_HAS(host_features,
+					       VIRTIO_NET_F_CTRL_MQ))
+				VIRTIO_FEATURE_SET(drv_features,
+						   VIRTIO_NET_F_CTRL_MQ);
+			vndev->max_vqueue_pairs = max_pairs;
+			uk_pr_info("%p: virtio-net multiqueue offered: up to "
+				   "%"__PRIu16
+				   " queue pairs\n",
+				   n, max_pairs);
+		}
+	}
+
 	/* Store the preliminary result in the features field.
 	 * virtio_netdev_feature_negotiate will take care of sending the result
 	 * to the host depending on how the uknetdev client configured the
@@ -1429,17 +1517,47 @@ static int virtio_netdev_rxtx_alloc(struct virtio_net_device *vndev,
 	int rc = 0;
 	int i = 0;
 	int vq_avail = 0;
-	int total_vqs = conf->nb_rx_queues + conf->nb_tx_queues;
-	__u16 qdesc_size[total_vqs];
+	int total_vqs;
+	__u16 cvq_hwvq_id;
+	__u16 pairs;
 
-	if (conf->nb_rx_queues != 1 || conf->nb_tx_queues != 1) {
+	/**
+	 * The data path is organized in RX/TX queue pairs: queue pair i is
+	 * (rxq_i, txq_i) with hardware virtqueues 2*i and 2*i+1. Asymmetric
+	 * or oversized requests cannot be mapped onto that layout, so they
+	 * keep the -ENOTSUP contract of this driver. [Ticket 0b0063b051]
+	 */
+	if (conf->nb_rx_queues != conf->nb_tx_queues) {
 		uk_pr_err("Queue combination not supported: %"__PRIu16
 			  "/%"__PRIu16
-			  " rx/tx\n",
+			  " rx/tx (equal rx and tx queue counts required)\n",
 			  conf->nb_rx_queues, conf->nb_tx_queues);
 
 		return -ENOTSUP;
 	}
+	pairs = conf->nb_rx_queues;
+	if (pairs == 0 || pairs > vndev->max_vqueue_pairs) {
+		uk_pr_err("Requested %"__PRIu16
+			  " rx/tx queue pairs, device "
+			  "supports up to %"__PRIu16
+			  "\n",
+			  conf->nb_rx_queues, vndev->max_vqueue_pairs);
+
+		return -ENOTSUP;
+	}
+	vndev->curr_queue_pairs = pairs;
+
+	/*
+	 * When MQ was negotiated the control virtqueue is the last
+	 * advertised queue, at index 2 * max_vqueue_pairs. Probe the full
+	 * advertised range so its ring size is known even when the stack
+	 * uses fewer pairs. [Ticket 0b0063b051]
+	 */
+	total_vqs = 2 * pairs;
+	cvq_hwvq_id = 2 * vndev->max_vqueue_pairs;
+	if (virtio_netdev_mq_enabled(vndev))
+		total_vqs = cvq_hwvq_id + 1;
+	__u16 qdesc_size[total_vqs];
 
 	/**
 	 * TODO:
@@ -1473,7 +1591,7 @@ static int virtio_netdev_rxtx_alloc(struct virtio_net_device *vndev,
 	 * ...
 	 * Virtqueue-ctrlq
 	 */
-	for (i = 0; i < vndev->max_vqueue_pairs; i++) {
+	for (i = 0; i < pairs; i++) {
 		/**
 		 * Initialize the received queue with the information received
 		 * from the device.
@@ -1496,6 +1614,27 @@ static int virtio_netdev_rxtx_alloc(struct virtio_net_device *vndev,
 				sizeof(vndev->txqs[i].sgsegs[0])),
 			       &vndev->txqs[i].sgsegs[0]);
 	}
+
+	/**
+	 * The control virtqueue never carries data-path traffic: commands are
+	 * submitted and their acknowledgement polled synchronously (see
+	 * virtio_netdev_ctrl_mq_pairs_set()), so it is set up without an
+	 * interrupt callback and with interrupts masked. [Ticket 0b0063b051]
+	 */
+	if (virtio_netdev_mq_enabled(vndev)) {
+		vndev->cvq = virtio_vqueue_setup(
+		    vndev->vdev, cvq_hwvq_id, qdesc_size[cvq_hwvq_id], NULL, a);
+		if (unlikely(PTRISERR(vndev->cvq))) {
+			rc = PTR2ERR(vndev->cvq);
+			vndev->cvq = NULL;
+			uk_pr_err("Failed to set up control virtqueue %"__PRIu16
+				  ": %d\n",
+				  cvq_hwvq_id, rc);
+			goto err_free_txrx;
+		}
+		virtqueue_intr_disable(vndev->cvq);
+	}
+
 exit:
 	return rc;
 
@@ -1618,9 +1757,81 @@ static void virtio_net_info_get(struct uk_netdev *dev,
 		dev_info->features |= UK_NETDEV_F_LRO;
 }
 
+/*
+ * Send VIRTIO_NET_CTRL_MQ | VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET over the control
+ * virtqueue and wait for the device acknowledgement. The device consumes
+ * control commands only once the driver has set DRIVER_OK, so this runs from
+ * virtio_net_start(). After the command succeeds the device steers receive
+ * traffic only onto the first `pairs` RX queues and transmits only from the
+ * first `pairs` TX queues (VirtIO v1.2 Sect. 5.1.6.5.6.6). It is sent even
+ * for pairs == 1 so host and guest always agree on the active pair count.
+ * [Ticket 0b0063b051]
+ */
+static int virtio_netdev_ctrl_mq_pairs_set(struct virtio_net_device *vndev,
+					   __u16 pairs)
+{
+	struct virtio_net_ctrl_hdr ctrl_hdr = {
+	    .class = VIRTIO_NET_CTRL_MQ,
+	    .cmd = VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET,
+	};
+	struct virtio_net_ctrl_mq ctrl_data = {
+	    .virtqueue_pairs = pairs,
+	};
+	virtio_net_ctrl_ack ctrl_ack = VIRTIO_NET_ERR;
+	void *cookie = NULL;
+	struct uk_sglist sg;
+	struct uk_sglist_seg sgsegs[3];
+	int rc;
+	int tries;
+
+	UK_ASSERT(vndev->cvq);
+
+	/* Layout per VirtIO v1.2 Sect. 5.1.6.5.1: class/command header and
+	 * command data device-readable, acknowledgement byte device-writable.
+	 */
+	uk_sglist_init(&sg, sizeof(sgsegs) / sizeof(sgsegs[0]), sgsegs);
+	uk_sglist_append(&sg, &ctrl_hdr, sizeof(ctrl_hdr));
+	uk_sglist_append(&sg, &ctrl_data, sizeof(ctrl_data));
+	uk_sglist_append(&sg, &ctrl_ack, sizeof(ctrl_ack));
+
+	rc = virtqueue_buffer_enqueue(vndev->cvq, &ctrl_ack, &sg, 2, 1);
+	if (unlikely(rc < 0)) {
+		uk_pr_err("Failed to enqueue control command: %d\n", rc);
+		return rc;
+	}
+	virtqueue_host_notify_force(vndev->cvq);
+
+	/*
+	 * QEMU-style backends consume the command synchronously with the
+	 * doorbell write; the bounded retry only guards against a wedged
+	 * backend and never yields, keeping this usable before the scheduler
+	 * owns the device.
+	 */
+	rc = -ENOMSG;
+	for (tries = VIRTIO_NET_CTRL_POLL_RETRIES; tries > 0; tries--) {
+		rc = virtqueue_buffer_dequeue(vndev->cvq, &cookie, NULL);
+		if (rc >= 0)
+			break;
+	}
+	if (rc < 0) {
+		uk_pr_err("Control command timed out (MQ pairs %u)\n", pairs);
+		return -ETIMEDOUT;
+	}
+	if (ctrl_ack != VIRTIO_NET_OK) {
+		uk_pr_err("Device rejected MQ VQ_PAIRS_SET(%u)\n", pairs);
+		return -EIO;
+	}
+
+	uk_pr_info(DRIVER_NAME ": %"__PRIu16
+			       " queue pair(s) active\n",
+		   pairs);
+	return 0;
+}
+
 static int virtio_net_start(struct uk_netdev *n)
 {
 	struct virtio_net_device *d;
+	int rc = 0;
 	int i = 0;
 
 	UK_ASSERT(n != NULL);
@@ -1651,6 +1862,18 @@ static int virtio_net_start(struct uk_netdev *n)
 
 	for (i = 0; i < d->rx_vqueue_cnt; i++)
 		virtqueue_host_notify(d->rxqs[i].vq);
+
+	/*
+	 * Multiqueue takes effect only after DRIVER_OK: tell the device how
+	 * many of the negotiated queue pairs the stack actually services,
+	 * otherwise it may steer receive traffic onto queues we never drain.
+	 * [Ticket 0b0063b051]
+	 */
+	if (d->cvq && virtio_netdev_mq_enabled(d)) {
+		rc = virtio_netdev_ctrl_mq_pairs_set(d, d->curr_queue_pairs);
+		if (rc != 0)
+			return rc;
+	}
 
 	return 0;
 }
@@ -1702,10 +1925,13 @@ static int virtio_net_add_dev(struct virtio_dev *vdev)
 	vndev->promisc = 0;
 
 	/**
-	 * TODO:
-	 * Adding multiqueue support for the virtio net driver.
+	 * One queue pair by default. virtio_netdev_probe() raises this to the
+	 * device's max_virtqueue_pairs when VIRTIO_NET_F_MQ is negotiated, and
+	 * the stack selects the active pair count in virtio_netdev_configure().
+	 * [Ticket 0b0063b051]
 	 */
 	vndev->max_vqueue_pairs = 1;
+	vndev->curr_queue_pairs = 1;
 	uk_pr_debug("virtio-net device registered with libuknet\n");
 
 exit:
