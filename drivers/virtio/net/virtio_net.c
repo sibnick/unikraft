@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <uk/print.h>
+#include <uk/sched.h>
 #include <uk/assert.h>
 #include <uk/bitops.h>
 #include <uk/essentials.h>
@@ -102,6 +103,13 @@
  * wedged backend and never sleeps in the boot path. [Ticket 0b0063b051]
  */
 #define VIRTIO_NET_CTRL_POLL_RETRIES 1000000
+
+/*
+ * Attempts to wait with a scheduler yield when the fast spin phase did not
+ * see the acknowledgement, covering backends that process the control
+ * virtqueue asynchronously. [Ticket 0b0063b051]
+ */
+#define VIRTIO_NET_CTRL_POLL_YIELDS 100000
 
 #define to_virtionetdev(ndev)                                                  \
 	__containerof(ndev, struct virtio_net_device, netdev)
@@ -1770,17 +1778,23 @@ static void virtio_net_info_get(struct uk_netdev *dev,
 static int virtio_netdev_ctrl_mq_pairs_set(struct virtio_net_device *vndev,
 					   __u16 pairs)
 {
-	struct virtio_net_ctrl_hdr ctrl_hdr = {
-	    .class = VIRTIO_NET_CTRL_MQ,
-	    .cmd = VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET,
-	};
-	struct virtio_net_ctrl_mq ctrl_data = {
-	    .virtqueue_pairs = pairs,
+	struct {
+		struct virtio_net_ctrl_hdr hdr;
+		struct virtio_net_ctrl_mq data;
+	} __packed ctrl_cmd = {
+		.hdr = {
+		    .class = VIRTIO_NET_CTRL_MQ,
+		    .cmd = VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET,
+		},
+		.data = {
+		    .virtqueue_pairs = pairs,
+		},
 	};
 	virtio_net_ctrl_ack ctrl_ack = VIRTIO_NET_ERR;
+	struct uk_sglist_seg *last;
 	void *cookie = NULL;
 	struct uk_sglist sg;
-	struct uk_sglist_seg sgsegs[3];
+	struct uk_sglist_seg sgsegs[2];
 	int rc;
 	int tries;
 
@@ -1788,13 +1802,34 @@ static int virtio_netdev_ctrl_mq_pairs_set(struct virtio_net_device *vndev,
 
 	/* Layout per VirtIO v1.2 Sect. 5.1.6.5.1: class/command header and
 	 * command data device-readable, acknowledgement byte device-writable.
+	 * uk_sglist_append() coalesces physically contiguous buffers, so
+	 * enqueue exactly the segments the list ended up with: everything
+	 * but the last one readable, the acknowledgement writable. If the
+	 * acknowledgement byte got coalesced onto the command, split it
+	 * back off to keep the device-writable tail separate.
 	 */
 	uk_sglist_init(&sg, sizeof(sgsegs) / sizeof(sgsegs[0]), sgsegs);
-	uk_sglist_append(&sg, &ctrl_hdr, sizeof(ctrl_hdr));
-	uk_sglist_append(&sg, &ctrl_data, sizeof(ctrl_data));
-	uk_sglist_append(&sg, &ctrl_ack, sizeof(ctrl_ack));
+	rc = uk_sglist_append(&sg, &ctrl_cmd, sizeof(ctrl_cmd));
+	if (unlikely(rc < 0)) {
+		uk_pr_err("Failed to build control command: %d\n", rc);
+		return rc;
+	}
+	rc = uk_sglist_append(&sg, &ctrl_ack, sizeof(ctrl_ack));
+	if (unlikely(rc < 0)) {
+		uk_pr_err("Failed to build control command: %d\n", rc);
+		return rc;
+	}
+	if (unlikely(sg.sg_nseg == 1)) {
+		last = &sg.sg_segs[0];
+		sg.sg_segs[1].ss_paddr = last->ss_paddr + last->ss_len -
+					 sizeof(ctrl_ack);
+		sg.sg_segs[1].ss_len = sizeof(ctrl_ack);
+		last->ss_len -= sizeof(ctrl_ack);
+		sg.sg_nseg = 2;
+	}
 
-	rc = virtqueue_buffer_enqueue(vndev->cvq, &ctrl_ack, &sg, 2, 1);
+	rc = virtqueue_buffer_enqueue(vndev->cvq, &ctrl_ack, &sg,
+				      sg.sg_nseg - 1, 1);
 	if (unlikely(rc < 0)) {
 		uk_pr_err("Failed to enqueue control command: %d\n", rc);
 		return rc;
@@ -1802,16 +1837,25 @@ static int virtio_netdev_ctrl_mq_pairs_set(struct virtio_net_device *vndev,
 	virtqueue_host_notify_force(vndev->cvq);
 
 	/*
-	 * QEMU-style backends consume the command synchronously with the
-	 * doorbell write; the bounded retry only guards against a wedged
-	 * backend and never yields, keeping this usable before the scheduler
-	 * owns the device.
+	 * Backends that consume control commands synchronously with the
+	 * doorbell write (typical for split-ring implementations in machine
+	 * emulation) complete during the first, yield-free phase. Backends
+	 * that process the control virtqueue from an event loop answer
+	 * asynchronously, so a second bounded phase polls with scheduler
+	 * yields: virtio_netdev_start() runs in thread context. A wedged
+	 * backend is reported with -ETIMEDOUT after both phases, keeping the
+	 * failure mode bounded.
+	 * [Ticket 0b0063b051]
 	 */
 	rc = -ENOMSG;
-	for (tries = VIRTIO_NET_CTRL_POLL_RETRIES; tries > 0; tries--) {
+	for (tries = VIRTIO_NET_CTRL_POLL_RETRIES; tries > 0 && rc < 0;
+	     tries--) {
 		rc = virtqueue_buffer_dequeue(vndev->cvq, &cookie, NULL);
-		if (rc >= 0)
-			break;
+	}
+	for (tries = VIRTIO_NET_CTRL_POLL_YIELDS; tries > 0 && rc < 0;
+	     tries--) {
+		uk_sched_yield();
+		rc = virtqueue_buffer_dequeue(vndev->cvq, &cookie, NULL);
 	}
 	if (rc < 0) {
 		uk_pr_err("Control command timed out (MQ pairs %u)\n", pairs);
@@ -1870,7 +1914,7 @@ static int virtio_net_start(struct uk_netdev *n)
 	 * [Ticket 0b0063b051]
 	 */
 	if (d->cvq && virtio_netdev_mq_enabled(d)) {
-		rc = virtio_netdev_ctrl_mq_pairs_set(d, d->curr_queue_pairs);
+	rc = virtio_netdev_ctrl_mq_pairs_set(d, d->curr_queue_pairs);
 		if (rc != 0)
 			return rc;
 	}
