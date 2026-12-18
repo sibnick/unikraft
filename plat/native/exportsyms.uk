@@ -34,6 +34,7 @@ uk_plat_native_except_send_nmi
 uk_plat_native_except_switch_stack
 uk_plat_native_except_stack_base
 uk_plat_native_paging_init
+uk_plat_native_page_lx_has
 uk_plat_native_pte_create
 uk_plat_native_pte_change_attr
 uk_plat_native_attr_from_pte
