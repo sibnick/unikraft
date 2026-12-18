@@ -2427,6 +2427,14 @@ int uk_paging_init(void)
 	unsigned long prot;
 	int rc;
 
+#if CONFIG_ARCH_X86_64 && CONFIG_PLAT_KVM && CONFIG_HAVE_SMP &&                \
+    !CONFIG_LIBUKPAGING_DIRECTMAP
+	/* libukpt reaches page-table frames through the direct-map alias. */
+	uk_pr_err("ukpaging: x86_64 KVM SMP requires the direct map to access "
+		  "page-table frames\n");
+	return -EOPNOTSUPP;
+#endif
+
 	/* Initialize the frame allocator with the free physical memory
 	 * regions supplied via the boot info. The new page table uses the
 	 * one currently active.
