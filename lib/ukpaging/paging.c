@@ -376,6 +376,28 @@ static __u64 uk_paging_tlb_shootdown(struct uk_pagetable *pt)
 
 void uk_paging_tlb_self_fence(void) {}
 void uk_paging_tlb_halted_set(int halted __unused) {}
+
+/* [Ticket abea1ee174] posix-process' fatal-fault handler reads the
+ * shootdown telemetry unconditionally; with no SMP there is none, so
+ * serve zeroes. Keeps !CONFIG_HAVE_SMP builds with
+ * CONFIG_LIBPOSIX_PROCESS_SIGNAL=y linkable.
+ */
+void uk_paging_sd_stats(__u64 *sent, __u64 *rx, __u64 *err, __u64 *gen,
+			__u64 *acks, unsigned int n)
+{
+	unsigned int i;
+
+	if (sent)
+		*sent = 0;
+	if (rx)
+		*rx = 0;
+	if (err)
+		*err = 0;
+	if (gen)
+		*gen = 0;
+	for (i = 0; acks && i < n; i++)
+		acks[i] = 0;
+}
 #endif /* CONFIG_HAVE_SMP */
 
 /* Forward declarations */
