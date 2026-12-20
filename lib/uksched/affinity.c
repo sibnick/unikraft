@@ -433,11 +433,19 @@ int uk_sched_thread_migrate_handoff(struct uk_thread *thread)
 	 * move with `uk_sched_thread_rehome_dequeued()`, when the thread
 	 * is safely off the CPU and off every queue.
 	 */
+	/* [Ticket 6cbd4d0fce] Flag before parking: once
+	 * `thread_blocked()` publishes the thread on the source sleep
+	 * queue, another CPU's steal scan may walk it. With the flag
+	 * set only after the park, that window shows the thread
+	 * stealable (`migrate_pending` filters it otherwise). Set the
+	 * flag first, under the affinity lock, so no observer ever
+	 * sees the parked thread without it.
+	 */
+	thread->migrate_pending = 1;
 	uk_thread_set_blocked(thread);
 	uk_thread_set_queueable(thread);
 	thread->wakeup_time = ukplat_monotonic_clock();
 	src->thread_blocked(src, thread);
-	thread->migrate_pending = 1;
 
 	uk_pr_debug("thread %p (%s): hand-off from cpu%d\n", thread,
 		    thread->name ? thread->name : "<unnamed>", src->cpu_id);
