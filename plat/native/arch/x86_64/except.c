@@ -264,8 +264,17 @@ static struct uk_event *trap_event_table[] = {
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_BUS_ERROR),
 	[UK_ARCH_X86_64_TRAPNUM_STACK_ERROR] =
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_BUS_ERROR),
+	/* [Ticket 6cbd4d0fce] A #GP raised by application code is an
+	 * invalid-memory-access signal (non-canonical address, e.g.
+	 * from a JVM heap corruption case), exactly what the
+	 * page-fault event already delivers to posix as SIGSEGV.
+	 * Linux turns the same #GP into SIGSEGV and the JVM absorbs
+	 * or reports it through its own handler; with no listener on
+	 * the GP event the whole unikernel panicked instead. The GP
+	 * event stays declared for future native consumers.
+	 */
 	[UK_ARCH_X86_64_TRAPNUM_GP_FAULT] =
-		UK_EVENT_PTR(UK_PLAT_NATIVE_X86_64_EXCEPT_EVENT_ERR_GP_FAULT),
+		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_PAGE_FAULT),
 	[UK_ARCH_X86_64_TRAPNUM_PAGE_FAULT] =
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_PAGE_FAULT),
 	[UK_ARCH_X86_64_TRAPNUM_COPROC_ERROR] =
@@ -320,7 +329,12 @@ void uk_plat_native_except_err_handler(int trapnr,
 		.str = x86_exception_table[trapnr],
 		.error_code = error_code,
 		.handler_err = 0,
-		.cr2 = uk_arch_x86_64_rdcr2(),
+		/* [Ticket 6cbd4d0fce] For #GP, CR2 is stale (it only
+		 * tracks page faults); report the faulting rip so the
+		 * siginfo address is at least in the right ballpark.
+		 */
+		.cr2 = (trapnr == UK_ARCH_X86_64_TRAPNUM_GP_FAULT)
+		       ? regs->rip : uk_arch_x86_64_rdcr2(),
 	};
 
 	rc = uk_raise_event_ptr(trap_event_table[trapnr], &ctx);
