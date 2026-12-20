@@ -274,6 +274,14 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	{
 		if (!uk_thread_is_runnable(t) || uk_thread_is_exited(t) ||
 		    uk_thread_is_executing(t) || t->ctx_dirty || !t->started ||
+		    /* [Ticket 6cbd4d0fce] A run-queue link is owned
+		     * by the run queue only while the thread's link
+		     * token says RUN: a MOVE (affinity inbox/hand-off)
+		     * or SLEEP token means another structure owns the
+		     * `queue` link, and stealing through it relinks
+		     * one thread onto two CPUs.
+		     */
+		    t->queued != UK_THREAD_QUEUED_RUN ||
 		    t->migrate_pending ||
 		    /* Victim set [Ticket 839d290d, design 48629827]:
 		     * only posix process threads that opted in
@@ -320,7 +328,17 @@ static struct uk_thread *schedcoop_steal_take(struct schedcoop *v,
 	UK_TAILQ_FOREACH_SAFE(t, &v->sleep_queue, queue, tmp)
 	{
 		if (!t->wakeup_time || t->wakeup_time > now ||
-		    uk_thread_is_exited(t) || t->ctx_dirty || !t->started ||
+		    uk_thread_is_exited(t) || uk_thread_is_executing(t) ||
+		    t->ctx_dirty || !t->started ||
+		    /* [Ticket 6cbd4d0fce] Same link-ownership rule as
+		     * the run-queue branch, transposed to this queue:
+		     * only a SLEEP token means the sleep queue owns
+		     * the link. The is_executing check mirrors the
+		     * run-queue branch: an executing thread must never
+		     * be stolen, whatever queue it is (wrongly) listed
+		     * on.
+		     */
+		    t->queued != UK_THREAD_QUEUED_SLEEP ||
 		    t->migrate_pending ||
 		    t->posix_only != UK_THREAD_POSIX_LIVE ||
 		    !uk_thread_affinity_allows(t, cpu))
