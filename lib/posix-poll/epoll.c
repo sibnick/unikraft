@@ -29,6 +29,18 @@
 
 static const char EPOLL_VOLID[] = "epoll_vol";
 
+/* NetKraft can link a strong inline drain hook. A guest without it
+ * resolves this weak symbol to NULL and keeps the original wait path.
+ *
+ * [Ticket 8c5a2c4632]
+ */
+extern void netkraft_posix_epoll_inline_poll(void) __weak;
+
+/* Park slice while the hook is present. The caller deadline still
+ * bounds the total wait.
+ */
+#define NK_EPOLL_INLINE_PARK_NS 100000
+
 #define EPOLL_FNAME "epollfd"
 #define EPOLL_FNAME_LEN (sizeof(EPOLL_FNAME) - 1)
 
@@ -634,6 +646,7 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 {
 	struct epoll_alloc *al = __containerof(epf, struct epoll_alloc, f);
 	__nsec deadline;
+	int has_hook = !!netkraft_posix_epoll_inline_poll;
 
 	if (unlikely(epf->vol != EPOLL_VOLID))
 		return -EINVAL;
@@ -660,10 +673,45 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 	uk_sched_yield();
 #endif /* CONFIG_LIBPOSIX_POLL_YIELD */
 
-	while (uk_file_poll_until(epf, UKFD_POLLIN, deadline)) {
+	while (1) {
+		__nsec slice;
+		__nsec now;
 		int lvlev = 0;
 		int nout = 0;
 		struct epoll_entry **pp;
+
+		/* Do not start another drain after a finite deadline.
+		 */
+		if (deadline && ukplat_monotonic_clock() >= deadline) {
+			if (!uk_file_poll_immediate(epf, UKFD_POLLIN))
+				break;
+		}
+
+		/* Drain before parking when the inline hook is linked.
+		 */
+		if (has_hook &&
+		    uk_file_poll_immediate(epf, UKFD_POLLIN) == 0)
+			netkraft_posix_epoll_inline_poll();
+
+		/* Bound each park to a slice, never past the caller deadline.
+		 */
+		slice = deadline;
+		if (has_hook) {
+			now = ukplat_monotonic_clock();
+			slice = now + NK_EPOLL_INLINE_PARK_NS;
+			if (deadline && deadline < slice)
+				slice = deadline;
+		}
+		if (!uk_file_poll_until(epf, UKFD_POLLIN, slice)) {
+			/* A slice expiry is not a caller timeout for an
+			 * infinite wait. Continue until an event arrives.
+			 */
+			if (!has_hook)
+				break;
+			if (deadline && ukplat_monotonic_clock() >= deadline)
+				break;
+			continue;
+		}
 
 		uk_file_event_clear(epf, UKFD_POLLIN);
 		uk_file_wlock(epf);

@@ -42,6 +42,20 @@ static int test_open(int i, uk_pollevent ev)
 	return uk_fdtab_open(&tf->f, O_RDWR);
 }
 
+static int test_inline_poll_active;
+static int test_inline_poll_calls;
+static int test_inline_poll_event_at;
+
+void __weak netkraft_posix_epoll_inline_poll(void)
+{
+	if (!test_inline_poll_active)
+		return;
+
+	test_inline_poll_calls++;
+	if (test_inline_poll_calls == test_inline_poll_event_at)
+		uk_file_event_set(&test_files[0].f, EPOLLIN);
+}
+
 static int test_select(int nfds, fd_set *rd, fd_set *wr, fd_set *ex)
 {
 	struct timespec ts = { 0 };
@@ -172,5 +186,84 @@ UK_TESTCASE(posix_poll_select, requested_event_ends_wait)
 		uk_sched_yield();
 	uk_sys_close(fd);
 }
+
+#if !CONFIG_LIBNETKRAFT
+UK_TESTCASE(posix_poll_select, inline_hook_keeps_infinite_wait_alive)
+{
+	struct pollfd pfd = {
+		.fd = test_open(0, 0),
+		.events = POLLIN,
+	};
+
+	UK_TEST_EXPECT_SNUM_GE(pfd.fd, 0);
+	if (pfd.fd < 0)
+		return;
+
+	test_inline_poll_calls = 0;
+	test_inline_poll_event_at = 3;
+	test_inline_poll_active = 1;
+
+	UK_TEST_EXPECT_SNUM_EQ(uk_sys_ppoll(&pfd, 1, NULL, NULL, 0), 1);
+	UK_TEST_EXPECT_SNUM_GE(test_inline_poll_calls, 3);
+	UK_TEST_EXPECT(pfd.revents & POLLIN);
+
+	test_inline_poll_active = 0;
+	uk_sys_close(pfd.fd);
+}
+
+UK_TESTCASE(posix_poll_select, inline_hook_zero_timeout_skips_drain)
+{
+	struct pollfd pfd = {
+		.fd = test_open(0, 0),
+		.events = POLLIN,
+	};
+	struct timespec ts = { 0 };
+
+	UK_TEST_EXPECT_SNUM_GE(pfd.fd, 0);
+	if (pfd.fd < 0)
+		return;
+
+	test_inline_poll_calls = 0;
+	test_inline_poll_event_at = 1;
+	test_inline_poll_active = 1;
+
+	UK_TEST_EXPECT_SNUM_EQ(uk_sys_ppoll(&pfd, 1, &ts, NULL, 0), 0);
+	UK_TEST_EXPECT_SNUM_EQ(test_inline_poll_calls, 0);
+	UK_TEST_EXPECT(!pfd.revents);
+
+	test_inline_poll_active = 0;
+	uk_sys_close(pfd.fd);
+}
+
+UK_TESTCASE(posix_poll_select, inline_hook_finite_wait_stops_at_deadline)
+{
+	struct pollfd pfd = {
+		.fd = test_open(0, 0),
+		.events = POLLIN,
+	};
+	struct timespec ts = { .tv_nsec = 10 * 1000 * 1000 };
+	__nsec t0;
+
+	UK_TEST_EXPECT_SNUM_GE(pfd.fd, 0);
+	if (pfd.fd < 0)
+		return;
+
+	test_inline_poll_calls = 0;
+	test_inline_poll_event_at = 0;
+	test_inline_poll_active = 1;
+
+	t0 = ukplat_monotonic_clock();
+	UK_TEST_EXPECT_SNUM_EQ(uk_sys_ppoll(&pfd, 1, &ts, NULL, 0), 0);
+	UK_TEST_EXPECT_SNUM_GE(ukplat_monotonic_clock() - t0,
+			       10 * 1000 * 1000);
+	UK_TEST_EXPECT_SNUM_LT(ukplat_monotonic_clock() - t0,
+			       500 * 1000 * 1000);
+	UK_TEST_EXPECT_SNUM_GE(test_inline_poll_calls, 1);
+	UK_TEST_EXPECT(!pfd.revents);
+
+	test_inline_poll_active = 0;
+	uk_sys_close(pfd.fd);
+}
+#endif /* !CONFIG_LIBNETKRAFT */
 
 uk_testsuite_register(posix_poll_select, NULL);
