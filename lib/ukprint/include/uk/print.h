@@ -231,6 +231,22 @@ static inline void uk_printk_once_isr(int flags __unused,
 
 #endif /* !(CONFIG_LIBUKPRINT_PRINTK) */
 
+#if defined(__INTERRUPTSAFE__)
+/* The normal printk implementation may use vector registers.  A translation
+ * unit in the |isr variant must use the ISR implementation instead, including
+ * when printing through UK_ASSERT, UK_CRASH or a uk_pr_* convenience macro.
+ */
+#undef uk_vprintk
+#undef uk_vprintk_once
+#undef uk_printk
+#undef uk_printk_once
+#define uk_vprintk(flags, fmt, ap) uk_vprintk_isr(flags, fmt, ap)
+#define uk_vprintk_once(flags, fmt, ap) uk_vprintk_once_isr(flags, fmt, ap)
+#define uk_printk(flags, fmt, ...) uk_printk_isr(flags, fmt, ##__VA_ARGS__)
+#define uk_printk_once(flags, fmt, ...) \
+	uk_printk_once_isr(flags, fmt, ##__VA_ARGS__)
+#endif /* defined(__INTERRUPTSAFE__) */
+
 /*
  * Convenience wrappers for uk_printk(). This is similar to the
  * pr_* variants that you find in the Linux kernel

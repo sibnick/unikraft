@@ -694,6 +694,7 @@ void uk_plat_native_ectx_assert_equal(struct uk_plat_native_ectx *state)
 
 ectx_corrupted:
 	uk_pr_crit("Modified ECTX detected!\n");
+#if !__INTERRUPTSAFE__
 	uk_pr_crit("Current:\n");
 	uk_hexdumpk(UK_PRINT_KLVL_CRIT, current, ectx_size,
 		    UK_HXDF_ADDR | UK_HXDF_GRPQWORD | UK_HXDF_COMPRESS, 2);
@@ -701,6 +702,7 @@ ectx_corrupted:
 	uk_pr_crit("Expected:\n");
 	uk_hexdumpk(UK_PRINT_KLVL_CRIT, state, ectx_size,
 		    UK_HXDF_ADDR | UK_HXDF_GRPQWORD | UK_HXDF_COMPRESS, 2);
+#endif /* !__INTERRUPTSAFE__ */
 
 	UK_CRASH("Modified ECTX\n");
 }

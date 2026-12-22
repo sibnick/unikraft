@@ -146,8 +146,8 @@ static void binary_syscall_debug_handler(struct uk_syscall_enter_ctx *enter_ctx)
 
 	execenv = enter_ctx->execenv;
 
-	_uk_printk(UK_PRINT_KLVL_DEBUG,
-		   uk_libid_self(), __STR_BASENAME__, __LINE__,
+	_uk_printk_isr(UK_PRINT_KLVL_DEBUG,
+		       uk_libid_self(), __STR_BASENAME__, __LINE__,
 		   "Binary system call request \"%s\" (%lu) at ip:%p (arg0=0x%lx, arg1=0x%lx, ...)\n",
 		   uk_syscall_name(_UK_EXECENV_REGS_GET(execenv,
 							__syscall_rsyscall)),

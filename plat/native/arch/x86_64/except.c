@@ -311,6 +311,14 @@ void uk_plat_native_except_err_handler(int trapnr,
 				       __u64 error_code)
 {
 	struct uk_plat_native_except_err_ctx ctx;
+#if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
+	__sz ectx_align = UK_PLAT_NATIVE_ECTX_ALIGN;
+	__u8 ectxbuf[UK_PLAT_NATIVE_ECTX_SIZE + ectx_align];
+	struct uk_plat_native_ectx *ectx = (struct uk_plat_native_ectx *)
+					ALIGN_UP((__uptr)ectxbuf, ectx_align);
+
+	uk_plat_native_ectx_init(ectx);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
 	int rc;
 
 	/*
@@ -320,7 +328,7 @@ void uk_plat_native_except_err_handler(int trapnr,
 	 */
 	if (trapnr == UK_ARCH_X86_64_TRAPNUM_NMI) {
 		uk_tlbi_nmi_hook();
-		return;
+		goto out;
 	}
 
 	ctx = (struct uk_plat_native_except_err_ctx){
@@ -341,7 +349,7 @@ void uk_plat_native_except_err_handler(int trapnr,
 	if (unlikely(rc < 0))
 		uk_pr_crit("event handler returned error: %d\n", rc);
 	else if (rc != UK_EVENT_NOT_HANDLED)
-		return;
+		goto out;
 
 	if (trap_event_table[trapnr] ==
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_UNHANDLED))
@@ -359,6 +367,12 @@ trap_halt:
 	 * the above conditional.
 	 */
 	uk_pm_syscrash();
+
+out:
+#if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
+	uk_plat_native_ectx_assert_equal(ectx);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
+	return;
 }
 
 UK_EVENT(UK_PLAT_NATIVE_EXCEPT_EVENT_IRQ);

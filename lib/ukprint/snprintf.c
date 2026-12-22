@@ -13,6 +13,7 @@
 #include "snprintf.h"
 
 #include <uk/essentials.h>
+#include <uk/isr/string.h>
 
 /* 64 bits + 0-Byte at end */
 #define MAXNBUF 65
@@ -216,9 +217,13 @@ reswitch:
 			p = va_arg(ap, char *);
 			if (p == NULL)
 				p = "(null)";
-			if (!dot)
+			if (!dot) {
+#if !__INTERRUPTSAFE__
 				n = strlen(p);
-			else
+#else /* __INTERRUPTSAFE__ */
+				n = strlen_isr(p);
+#endif /* __INTERRUPTSAFE__ */
+			} else
 				for (n = 0; n < dwidth && p[n]; n++)
 					continue;
 

@@ -35,6 +35,7 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 {
 	unsigned long lflags;
 	int signum;
+	struct uk_signal_queue *sigqueue;
 
 	UK_ASSERT(sig);
 	UK_ASSERT(pproc);
@@ -44,39 +45,45 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 
 	lflags = posix_signal_lock_acquire();
 
+	signum = sig->siginfo.si_signo;
+	if (unlikely(!IS_VALID(signum))) {
+		posix_signal_lock_release(lflags);
+		return -EINVAL;
+	}
+
+	sigqueue = pthread ? &pthread->signal->sigqueue
+			   : &pproc->signal->sigqueue;
+
+	/* A standard signal already pending stands for this one, even when
+	 * the queue is full. The caller frees the new allocation.
+	 */
+	if (signum < SIGRTMIN && IS_PENDING(*sigqueue, signum)) {
+		posix_signal_lock_release(lflags);
+		return 1;
+	}
+
+	/* Keep the existing process-wide limit for now. Full Linux
+	 * RLIMIT_SIGPENDING accounting is a separate review item.
+	 */
 	if (unlikely(pproc->signal->queued_count >= pproc->signal->queued_max)) {
 		posix_signal_lock_release(lflags);
 		return -EAGAIN;
 	}
 
-	signum = sig->siginfo.si_signo;
-
 	if (pthread) {
-		/* Standard signals can be queued once */
-		if (signum < SIGRTMIN && IS_PENDING(pthread->signal->sigqueue, signum)) {
-			posix_signal_lock_release(lflags);
-			return 0;
-		}
-
 		uk_pr_debug("Queueing signal %d for tid %d (pid %d)\n",
 			    signum, pthread->tid, pproc->pid);
 
 		uk_list_add_tail(&sig->list_head,
 				 &pthread->signal->sigqueue.list_head[signum]);
-		SET_PENDING(pproc->signal->sigqueue, signum);
+		SET_PENDING(*sigqueue, signum);
 	} else {
-		/* Standard signals can be queued once */
-		if (signum < SIGRTMIN && IS_PENDING(pproc->signal->sigqueue, signum)) {
-			posix_signal_lock_release(lflags);
-			return 0;
-		}
-
 		uk_pr_debug("Queueing signal %d for pid %d\n",
 			    signum, pproc->pid);
 
 		uk_list_add_tail(&sig->list_head,
 				 &pproc->signal->sigqueue.list_head[signum]);
-		SET_PENDING(pproc->signal->sigqueue, signum);
+		SET_PENDING(*sigqueue, signum);
 	}
 
 	pproc->signal->queued_count++;
@@ -202,6 +209,9 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	struct uk_signal *sig;
 	int rc;
 
+	if (unlikely(!IS_VALID(signum)))
+		return -EINVAL;
+
 	sig = uk_signal_alloc(proc->_a);
 	if (unlikely(!sig)) {
 		uk_pr_err("Could not allocate signal\n");
@@ -214,11 +224,14 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 		set_siginfo_kill(signum, &sig->siginfo);
 
 	rc = pprocess_signal_enqueue(proc, NULL, sig);
-	if (unlikely(rc)) {
+	if (rc == 1) {
+		/* The queued standard signal stands for this one. */
+		uk_signal_free(proc->_a, sig);
+	} else if (unlikely(rc)) {
 		/* issue a warning as this may be temporary */
 		uk_pr_warn("Could not queue signal\n");
 		uk_signal_free(proc->_a, sig);
-		return -EAGAIN;
+		return rc;
 	}
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
@@ -250,6 +263,17 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 	if (!pid || pid < -1) {
 		uk_pr_warn("pgroups not supported, delivering to every process\n");
 		pid = -1;
+	}
+
+	/* Signal 0 is an existence/permission probe, never a queued signal.
+	 * Preserve the current no-process-group fallback without rewriting it.
+	 */
+	if (!signum && pid == -1) {
+		uk_pprocess_foreach(pproc) {
+			if (signal_check_perm(pproc))
+				return 0;
+		}
+		return -ESRCH;
 	}
 
 	/* pid == -1 -> Send the signal to every process for which the
@@ -312,12 +336,19 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 	struct uk_signal *sig;
 	int rc;
 
+	if (unlikely(signum != 0 && !IS_VALID(signum)))
+		return -EINVAL;
+
 	pthread = tid2pthread(tid);
 	if (unlikely(!pthread))
 		return -EINVAL;
 
 	pproc = tid2pprocess(tid);
 	UK_ASSERT(pproc);
+
+	/* Signal 0 checks only that the thread exists. */
+	if (!signum)
+		return 0;
 
 	sig = uk_signal_alloc(pthread->_a);
 	if (unlikely(!sig)) {
@@ -331,7 +362,10 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 		set_siginfo_kill(signum, &sig->siginfo);
 
 	rc = pprocess_signal_enqueue(pproc, pthread, sig);
-	if (unlikely(rc)) {
+	if (rc == 1) {
+		/* The queued standard signal stands for this one. */
+		uk_signal_free(pthread->_a, sig);
+	} else if (unlikely(rc)) {
 		/* issue a warning as this may be temporary */
 		uk_pr_warn("Could not queue signal\n");
 		uk_signal_free(pthread->_a, sig);
@@ -401,7 +435,7 @@ int pprocess_signal_pdesc_init(struct posix_process *process)
 	pprocess_signal_foreach(signum)
 		pprocess_signal_sigaction_clear(KERN_SIGACTION(process, signum));
 
-	pd->altstack.ss_flags = SS_DISABLE;
+	pd->altstack = (stack_t){ .ss_flags = SS_DISABLE };
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
 	uk_signal_files_ctx_init(&pd->sigfiles_ctx);

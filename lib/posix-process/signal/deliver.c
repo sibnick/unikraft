@@ -123,8 +123,8 @@ static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
 	 * while we are executing on it, neither sigaction() modifies
 	 * sa_flags->SA_ONSTACK.
 	 */
-	if ((ks->ks_flags & SA_ONSTACK) && !(altstack->ss_flags & SS_DISABLE)) {
-		UK_ASSERT(altstack->ss_sp);
+	if ((ks->ks_flags & SA_ONSTACK) &&
+	    !(altstack->ss_flags & SS_DISABLE) && altstack->ss_sp) {
 		UK_ASSERT(!(altstack->ss_flags & SS_ONSTACK));
 
 		altstack->ss_flags |= SS_ONSTACK;

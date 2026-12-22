@@ -2,10 +2,13 @@
 /* Test for circular log buffer implementation */
 
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
+#if CONFIG_LIBUKRANDOM
 #include <uk/random.h>
+#endif /* CONFIG_LIBUKRANDOM */
 #include <uk/test.h>
 
 #include "../logbuf.h"
@@ -20,6 +23,7 @@
 
 static UK_LOGBUF(uk_logbuf_test);
 
+#if CONFIG_LIBUKRANDOM
 static long gen_random(void)
 {
 	unsigned long buf;
@@ -46,6 +50,7 @@ static char *testbuf_gen_random_msg(size_t len)
 
 	return msg;
 }
+#endif /* CONFIG_LIBUKRANDOM */
 
 /* Flush test buffer. Assumes all messages statically
  * allocated, or managed by caller otherwise.
@@ -57,19 +62,22 @@ static inline void testbuf_flush(void)
 }
 
 /* Write a message to the log buffer */
-static void testbuf_write(const char *fmt, ...)
+static int testbuf_write(const char *fmt, ...)
 {
 	struct uk_print_msg msg;
 	va_list ap;
+	int rc;
 
 	va_start(ap, fmt);
 	UK_PRINT_MSG_ALLOC(msg, UK_PRINT_RAW, uk_libid_self(),
 			   __STR_BASENAME__, __LINE__, fmt, ap);
 
-	uk_logbuf_write(&uk_logbuf_test, &msg);
+	rc = uk_logbuf_write(&uk_logbuf_test, &msg);
 
 	UK_PRINT_MSG_FREE(msg);
 	va_end(ap);
+
+	return rc;
 }
 
 /* Count messages in the log buffer */
@@ -96,6 +104,7 @@ static __bool testbuf_equal(const char *str_vec[])
 	return true;
 }
 
+#if CONFIG_LIBUKRANDOM
 /* Check logbuf contains last N messages */
 static __bool testbuf_contains(const char *str_vec[], size_t vec_len)
 {
@@ -125,6 +134,7 @@ static __bool testbuf_last(const char *msg)
 	lm = uk_logbuf_test.tail;
 	return strcmp(lm->msg.msg, msg) ? false : true;
 }
+#endif /* CONFIG_LIBUKRANDOM */
 
 /* Test: Empty buf */
 UK_TESTCASE(logbuf_testsuite, test_empty_buf)
@@ -168,6 +178,47 @@ UK_TESTCASE(logbuf_testsuite, test_varied_length_messages)
 	UK_TEST_EXPECT(testbuf_equal(str_vec));
 }
 
+/* Test: Write fixed-size messages until the buffer wraps around */
+UK_TESTCASE(logbuf_testsuite, test_wraparound_fixed_msg_len)
+{
+	struct uk_logbuf_msg *lm;
+	static const char fmt[] = "This is a fixed message, counter=%04u";
+	char expected[sizeof(fmt)];
+	unsigned int n = 0, i = 0;
+	unsigned int max_msgs =
+		CONFIG_LIBUKPRINT_LOGBUF_SIZE / UK_LOGMSG_ALIGN + 1;
+	int rc;
+
+	UK_TEST_ASSERT(max_msgs < 10000);
+	if (max_msgs >= 10000)
+		return;
+
+	testbuf_flush();
+
+	for (n = 0; n < max_msgs; n++) {
+		rc = testbuf_write(fmt, n);
+		UK_TEST_EXPECT(rc == 0);
+		if (rc)
+			return;
+		if (n > 0 && uk_logbuf_test.tail == uk_logbuf_test.buf)
+			break;
+	}
+
+	UK_TEST_EXPECT(n < max_msgs);
+	if (n == max_msgs)
+		return;
+
+	UK_TEST_EXPECT_PTR_EQ(uk_logbuf_test.tail, uk_logbuf_test.buf);
+
+	/* The wrap write replaces message zero. Verify messages 1..n. */
+	uk_logbuf_foreach(&uk_logbuf_test, lm) {
+		snprintf(expected, sizeof(expected), fmt, ++i);
+		UK_TEST_EXPECT_ZERO(strcmp(lm->msg.msg, expected));
+	}
+	UK_TEST_EXPECT_SNUM_EQ(n, i);
+}
+
+#if CONFIG_LIBUKRANDOM
 /* Test: Random length messages with possible wrap around */
 UK_TESTCASE(logbuf_testsuite, test_random_length_messages)
 {
@@ -245,5 +296,6 @@ UK_TESTCASE(logbuf_testsuite, test_stress_random)
 	UK_TEST_EXPECT_SNUM_GT(testbuf_count(), 0);
 	UK_TEST_EXPECT_SNUM_LE(testbuf_count(), ARRAY_SIZE(msg_vec));
 }
+#endif /* CONFIG_LIBUKRANDOM */
 
 uk_testsuite_register(logbuf_testsuite, NULL);

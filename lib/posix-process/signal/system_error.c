@@ -9,6 +9,7 @@
 #include <uk/event.h>
 #include <uk/plat/config.h>
 #include <uk/lcpu.h>
+#include <uk/lcpu/ectx.h>
 #include <uk/thread.h>
 #include <uk/vmem.h>
 #include <uk/list.h>
@@ -28,14 +29,23 @@ static int sys_error_handler_except(int signum,
 				    struct uk_lcpu_except_err_ctx *trap_ctx)
 {
 	__uptr auxsp, handler_sp, curr_sp;
+	__u64 cpu_idx;
 	struct sys_error_desc *handler_desc;
 	struct ukarch_auxspcb *auxspcb;
 	struct ukarch_ctx ctx;
+#if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
+	__sz ectx_align = UK_LCPU_ECTX_ALIGN;
+	__u8 ectxbuf[UK_LCPU_ECTX_SIZE + ectx_align];
+	struct uk_lcpu_ectx *ectx =
+	    (struct uk_lcpu_ectx *)ALIGN_UP((__uptr)ectxbuf, ectx_align);
+
+	uk_lcpu_ectx_init(ectx);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
 
 	UK_ASSERT(trap_ctx);
 
-	auxsp = uk_pcpuvar_lval(uk_lcpu_get_current_idx_in_except(),
-				UK_LCPU_AUXSP_SYM);
+	cpu_idx = uk_lcpu_get_current_idx_in_except();
+	auxsp = uk_pcpuvar_lval(cpu_idx, UK_LCPU_AUXSP_SYM);
 	curr_sp =
 	    uk_lcpu_regs_get(uk_lcpu_except_err_ctx_get_regs(trap_ctx), SP);
 
@@ -83,43 +93,59 @@ static int sys_error_handler_except(int signum,
 			if (me_dbg && me_dbg->name &&
 			    (unsigned long)(void *)me_dbg->name > 0x1000UL &&
 			    (unsigned long)(void *)me_dbg->name <
-			    0x40000000000UL)
+				0x40000000000UL)
 				th_dbg = me_dbg->name;
 			uk_pr_crit(
 			    "SIGFAULT cpu%d sig=%d th=%s vaddr=%p rip=%p fs=%p "
 			    "sd s=%llu r=%llu e=%llu g=%llu "
 			    "a=%llu,%llu,%llu,%llu\n",
-			    uk_sched_current_cpu(), signum, th_dbg,
+			    (int)cpu_idx, signum, th_dbg,
 			    (void *)handler_desc->vaddr,
 			    (void *)uk_lcpu_regs_get(
 				uk_lcpu_except_err_ctx_get_regs(trap_ctx), PC),
-			    (void *)uk_lcpu_tlsp_get(),
-			    (unsigned long long)snt, (unsigned long long)rx,
-			    (unsigned long long)err, (unsigned long long)gen,
+			    (void *)uk_lcpu_tlsp_get(), (unsigned long long)snt,
+			    (unsigned long long)rx, (unsigned long long)err,
+			    (unsigned long long)gen,
 			    (unsigned long long)acks4[0],
 			    (unsigned long long)acks4[1],
 			    (unsigned long long)acks4[2],
 			    (unsigned long long)acks4[3]);
 			{
-				struct ukarch_regs *rg =
+				struct uk_lcpu_regs *rg =
 				    uk_lcpu_except_err_ctx_get_regs(trap_ctx);
 
 				if (0)
-				uk_pr_crit("SFRG rip=%p rsp=%p rax=%lx rbx=%lx rcx=%lx rdx=%lx rsi=%lx rdi=%lx rbp=%lx r8=%lx r12=%lx\n",
-					   (void *)uk_lcpu_regs_get(rg, RIP),
-					   (void *)uk_lcpu_regs_get(rg, RSP),
-					   (__u64)(unsigned long)uk_lcpu_regs_get(rg, RAX),
-					   (__u64)(unsigned long)uk_lcpu_regs_get(rg, RBX),
-					   (__u64)(unsigned long)uk_lcpu_regs_get(rg, RCX),
-					   (__u64)(unsigned long)uk_lcpu_regs_get(rg, RDX),
-					   (__u64)(unsigned long)uk_lcpu_regs_get(rg, RSI),
-					   (__u64)(unsigned long)uk_lcpu_regs_get(rg, RDI),
-					   (__u64)(unsigned long)uk_lcpu_regs_get(rg, RBP),
-					   (__u64)(unsigned long)uk_lcpu_regs_get(rg, R8),
-					   (__u64)(unsigned long)uk_lcpu_regs_get(rg, R12));
+					uk_pr_crit(
+					    "SFRG rip=%p rsp=%p rax=%lx "
+					    "rbx=%lx rcx=%lx rdx=%lx rsi=%lx "
+					    "rdi=%lx rbp=%lx r8=%lx r12=%lx\n",
+					    (void *)uk_lcpu_regs_get(rg, RIP),
+					    (void *)uk_lcpu_regs_get(rg, RSP),
+					    (__u64)(unsigned long)
+						uk_lcpu_regs_get(rg, RAX),
+					    (__u64)(unsigned long)
+						uk_lcpu_regs_get(rg, RBX),
+					    (__u64)(unsigned long)
+						uk_lcpu_regs_get(rg, RCX),
+					    (__u64)(unsigned long)
+						uk_lcpu_regs_get(rg, RDX),
+					    (__u64)(unsigned long)
+						uk_lcpu_regs_get(rg, RSI),
+					    (__u64)(unsigned long)
+						uk_lcpu_regs_get(rg, RDI),
+					    (__u64)(unsigned long)
+						uk_lcpu_regs_get(rg, RBP),
+					    (__u64)(unsigned long)
+						uk_lcpu_regs_get(rg, R8),
+					    (__u64)(unsigned long)
+						uk_lcpu_regs_get(rg, R12));
 			}
 		}
 	}
+
+#if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
+	uk_lcpu_ectx_assert_equal(ectx);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
 
 	/* Jump away from the exception context */
 	ukarch_ctx_init_ehtrampo(
