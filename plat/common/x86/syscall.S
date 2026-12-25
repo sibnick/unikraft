@@ -219,30 +219,45 @@ ENTRY(_ukplat_syscall)
 	 * NOTE: Stack pointer as "struct uk_syscall_ctx *" argument
 	 *       (calling convention: 1st arg on %rdi)
 	 */
-	movq %rsp, %rdi
+	/*
+	 * Fast-path: skip expensive ECTX (XSAVE/XRSTOR) on hot I/O & poll
+	 * syscalls that never inspect execenv->ectx (read, write, send/recv,
+	 * epoll, futex, nanosleep, clock_gettime). %r12 is already saved on
+	 * the trap frame and is callee-saved across C calls, so use %r12b as
+	 * the skip_ectx flag. Note: uk_plat_native_ectx_store() already
+	 * sanitizes the XSAVE header, so the redundant sanitize call is also
+	 * dropped on the slow path.
+	 */
+	xorl	%r12d, %r12d
+	cmpq	$1, %rax		/* 0=read, 1=write */
+	jbe	.Lskip_ectx_store
+	cmpq	$281, %rax		/* epoll_pwait */
+	je	.Lskip_ectx_store
+	cmpq	$202, %rax		/* futex */
+	je	.Lskip_ectx_store
+	cmpq	$232, %rax		/* epoll_wait */
+	je	.Lskip_ectx_store
+	cmpq	$233, %rax		/* epoll_ctl */
+	je	.Lskip_ectx_store
+	cmpq	$228, %rax		/* clock_gettime */
+	je	.Lskip_ectx_store
+	cmpq	$35, %rax		/* nanosleep */
+	je	.Lskip_ectx_store
+	cmpq	$44, %rax		/* 44..47 = sendto/recvfrom/sendmsg/recvmsg */
+	jb	.Ldo_ectx_store
+	cmpq	$47, %rax
+	jbe	.Lskip_ectx_store
 
-	/**
-	 * Store execenv's stored ECTX which resides at offset:
-	 * sizeof(struct uk_lcpu_regs) + sizeof(struct uk_lcpu_sysctx)
-	 * from beginning of execenv.
-	 *
-	 * NOTE: Always sanitize the ECTX slot first to ensure that the XSAVE
-	 * header is not dirty.
-	 */
-	addq	$(UK_LCPU_REGS_SIZE + UK_LCPU_SYSCTX_SIZE), %rdi
-	call	UK_LCPU_ECTX_SANITIZE_FNSYM
-	/**
-	 * After function calls, %rsp preserved value of execenv pointer so
-	 * restore that into %rdi.
-	 */
+.Ldo_ectx_store:
 	movq	%rsp, %rdi
 	addq	$(UK_LCPU_REGS_SIZE + UK_LCPU_SYSCTX_SIZE), %rdi
 	call	UK_LCPU_ECTX_STORE_FNSYM
+	jmp	.Lafter_ectx_store
 
-	/**
-	 * After function calls, %rsp preserved value of execenv pointer so
-	 * restore that into %rdi.
-	 */
+.Lskip_ectx_store:
+	movl	$1, %r12d
+
+.Lafter_ectx_store:
 	movq	%rsp, %rdi
 
 	/**
@@ -269,25 +284,19 @@ ENTRY(_ukplat_syscall)
 
 	cli
 
-	/**
-	 * Assign pointer to execution environment to load (first argument).
-	 * We do this because it will be easy to keep track of it as, unlike
-	 * %rdi, we do not have to store/restore %rsp across function calls.
-	 */
-	movq	%rsp, %rdi
+	testl	%r12d, %r12d
+	jnz	.Lskip_ectx_load
 
-	/**
-	 * Load execenv's stored ECTX which resides at offset:
-	 * sizeof(struct uk_lcpu_regs) + sizeof(struct uk_lcpu_sysctx)
-	 * from beginning of execenv.
-	 */
+	movq	%rsp, %rdi
 	addq	$(UK_LCPU_REGS_SIZE + UK_LCPU_SYSCTX_SIZE), %rdi
 	call	UK_LCPU_ECTX_LOAD_FNSYM
+	jmp	.Lafter_ectx_load
 
-	/**
-	 * As stated previously, after function calls, %rsp preserved value of
-	 * execenv pointer so restore that into %rdi.
-	 */
+.Lskip_ectx_load:
+	/* Guarantee Go's XMM15 zero-register invariant on return. */
+	pxor	%xmm15, %xmm15
+
+.Lafter_ectx_load:
 	movq	%rsp, %rdi
 
 	/**
