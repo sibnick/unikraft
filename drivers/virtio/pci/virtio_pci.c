@@ -38,6 +38,11 @@
 #include <uk/lcpu.h>
 #include <uk/intctlr.h>
 #include <uk/bus/pci.h>
+#if CONFIG_LIBUKVMEM
+#include <uk/vmem.h>
+#elif CONFIG_LIBUKPAGING
+#include <uk/paging.h>
+#endif
 #include <virtio/virtio_config.h>
 #include <virtio/virtio_bus.h>
 #include <virtio/virtqueue.h>
@@ -45,6 +50,7 @@
 
 #define VENDOR_QUMRANET_VIRTIO           (0x1AF4)
 #define VIRTIO_PCI_MODERN_DEVICEID_START (0x1040)
+#define VPCI_MAX_QUEUES                  (64)
 
 static struct uk_alloc *a;
 
@@ -54,12 +60,20 @@ static struct uk_alloc *a;
 struct virtio_pci_dev {
 	/* Virtio Device */
 	struct virtio_dev vdev;
-	/* Pci base address */
+	/* Pci base address (legacy I/O BAR0) */
 	__u64 pci_base_addr;
-	/* ISR Address Range */
+	/* ISR Address Range (legacy) */
 	__u64 pci_isr_addr;
 	/* Pci device information */
 	struct pci_device *pdev;
+	/* Modern VirtIO 1.0 MMIO regions */
+	__u8 is_modern;
+	volatile __u8 *modern_common;
+	volatile __u8 *modern_notify;
+	volatile __u8 *modern_isr;
+	volatile __u8 *modern_dev_cfg;
+	__u32 notify_off_multiplier;
+	volatile __u16 *notify_addr[VPCI_MAX_QUEUES];
 };
 
 /**
@@ -134,7 +148,10 @@ static int virtio_pci_handle(void *arg)
 	UK_ASSERT(arg);
 
 	/* Reading the isr status is used to acknowledge the interrupt */
-	isr_status = virtio_cread8((void *)d->pci_isr_addr, 0);
+	if (d->is_modern)
+		isr_status = *d->modern_isr;
+	else
+		isr_status = virtio_cread8((void *)d->pci_isr_addr, 0);
 
 	if (isr_status & VIRTIO_PCI_ISR_CONFIG) {
 		/* We don't support configuration interrupt on the device */
@@ -393,6 +410,466 @@ static int virtio_pci_legacy_add_dev(struct pci_device *pci_dev,
 	return 0;
 }
 
+/* --- Modern VirtIO 1.0 PCI transport (spec 4.1.4) --- */
+
+static inline __u8 vpci_mread8(volatile __u8 *base, __u32 off)
+{
+	return *(volatile __u8 *)(base + off);
+}
+
+static inline __u16 vpci_mread16(volatile __u8 *base, __u32 off)
+{
+	return *(volatile __u16 *)(base + off);
+}
+
+static inline __u32 vpci_mread32(volatile __u8 *base, __u32 off)
+{
+	return *(volatile __u32 *)(base + off);
+}
+
+static inline void vpci_mwrite8(volatile __u8 *base, __u32 off, __u8 v)
+{
+	*(volatile __u8 *)(base + off) = v;
+}
+
+static inline void vpci_mwrite16(volatile __u8 *base, __u32 off, __u16 v)
+{
+	*(volatile __u16 *)(base + off) = v;
+}
+
+static inline void vpci_mwrite32(volatile __u8 *base, __u32 off, __u32 v)
+{
+	*(volatile __u32 *)(base + off) = v;
+}
+
+#if !CONFIG_LIBUKVMEM && CONFIG_LIBUKPAGING
+static int vpci_mmio_mapx_apply(struct uk_pagetable *pt __unused,
+				__vaddr_t vaddr __unused,
+				__vaddr_t pt_vaddr __unused,
+				unsigned int level __unused,
+				__pte_t *pte __unused,
+				void *ctx __unused)
+{
+	return 0;
+}
+
+static const struct uk_paging_page_mapx vpci_mmio_mapx = {
+	vpci_mmio_mapx_apply, NULL
+};
+#endif
+
+static volatile __u8 *vpci_map_mmio(__paddr_t phys, __sz size, const char *name)
+{
+	if (!size)
+		size = 0x1000;
+#if CONFIG_LIBUKVMEM
+	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
+	__paddr_t paddr_aligned = UK_PAGING_PAGE_ALIGN_DOWN(phys);
+	__sz offset = phys - paddr_aligned;
+	__sz len = UK_PAGING_PAGE_ALIGN_UP(size + offset);
+	int rc;
+
+	rc = uk_vma_map_dma(uk_vas_get_active(), &vaddr, len,
+			    UK_PAGING_PAGE_ATTR_PROT_RW, UK_VMA_MAP_POPULATE,
+			    name, paddr_aligned);
+	if (rc != 0) {
+		uk_pr_err("virtio-pci: map %s failed: paddr=0x%lx len=0x%lx (%d)\n",
+			  name, (unsigned long)paddr_aligned,
+			  (unsigned long)len, rc);
+		return NULL;
+	}
+	return (volatile __u8 *)(vaddr + offset);
+#elif CONFIG_LIBUKPAGING
+	__paddr_t paddr_aligned = UK_PAGING_PAGE_ALIGN_DOWN(phys);
+	__sz offset = phys - paddr_aligned;
+	__sz len = UK_PAGING_PAGE_ALIGN_UP(size + offset);
+	struct uk_pagetable *pt = uk_paging_pt_get_active();
+	int rc;
+
+	(void)name;
+	rc = uk_paging_page_mapx(pt, (__vaddr_t)paddr_aligned, paddr_aligned,
+				 len >> UK_PAGING_PAGE_SHIFT,
+				 UK_PAGING_PAGE_ATTR_PROT_RW, 0,
+				 &vpci_mmio_mapx);
+	if (rc != 0) {
+		uk_pr_err("virtio-pci: page_mapx failed: paddr=0x%lx (%d)\n",
+			  (unsigned long)paddr_aligned, rc);
+		return NULL;
+	}
+	return (volatile __u8 *)(paddr_aligned + offset);
+#else
+	(void)name;
+	return (volatile __u8 *)(unsigned long)phys;
+#endif
+}
+
+static int vpci_modern_notify(struct virtio_dev *vdev, __u16 queue_id)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+
+	if (likely(queue_id < VPCI_MAX_QUEUES && vpdev->notify_addr[queue_id]))
+		*vpdev->notify_addr[queue_id] = queue_id;
+	else
+		vpci_mwrite16(vpdev->modern_notify,
+			      (__u32)queue_id * vpdev->notify_off_multiplier,
+			      queue_id);
+	return 0;
+}
+
+static __u8 vpci_modern_status_get(struct virtio_dev *vdev)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+
+	return vpci_mread8(vpdev->modern_common, VIRTIO_PCI_COMMON_STATUS);
+}
+
+static void vpci_modern_status_set(struct virtio_dev *vdev, __u8 status)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+	__u8 curr = vpci_modern_status_get(vdev);
+
+	vpci_mwrite8(vpdev->modern_common, VIRTIO_PCI_COMMON_STATUS,
+		     curr | status);
+}
+
+static void vpci_modern_dev_reset(struct virtio_dev *vdev)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+
+	vpci_mwrite8(vpdev->modern_common, VIRTIO_PCI_COMMON_STATUS,
+		     VIRTIO_CONFIG_STATUS_RESET);
+	while (vpci_mread8(vpdev->modern_common, VIRTIO_PCI_COMMON_STATUS) !=
+	       VIRTIO_CONFIG_STATUS_RESET)
+		;
+}
+
+static __u64 vpci_modern_features_get(struct virtio_dev *vdev)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+	__u32 lo, hi;
+
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_DFSELECT, 0);
+	lo = vpci_mread32(vpdev->modern_common, VIRTIO_PCI_COMMON_DF);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_DFSELECT, 1);
+	hi = vpci_mread32(vpdev->modern_common, VIRTIO_PCI_COMMON_DF);
+	return ((__u64)hi << 32) | (__u64)lo;
+}
+
+static void vpci_modern_features_set(struct virtio_dev *vdev)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+
+	vdev->features = virtqueue_feature_negotiate(vdev->features);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_GFSELECT, 0);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_GF,
+		      (__u32)vdev->features);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_GFSELECT, 1);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_GF,
+		      (__u32)(vdev->features >> 32));
+	vpci_modern_status_set(vdev, VIRTIO_PCI_STATUS_FEATURES_OK);
+	if (!(vpci_modern_status_get(vdev) & VIRTIO_PCI_STATUS_FEATURES_OK))
+		uk_pr_err("virtio-pci: modern device rejected FEATURES_OK\n");
+}
+
+static int vpci_modern_config_get(struct virtio_dev *vdev, __u16 offset,
+				  void *buf, __u32 len, __u8 type_len)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+	__u32 total, i;
+	__u8 *dst = (__u8 *)buf;
+
+	if (!vpdev->modern_dev_cfg)
+		return -ENOTSUP;
+
+	if (type_len == len && type_len == 1) {
+		*dst = vpci_mread8(vpdev->modern_dev_cfg, offset);
+		return 0;
+	} else if (type_len == len && type_len == 2) {
+		*(__u16 *)buf = vpci_mread16(vpdev->modern_dev_cfg, offset);
+		return 0;
+	} else if (type_len == len && type_len == 4) {
+		*(__u32 *)buf = vpci_mread32(vpdev->modern_dev_cfg, offset);
+		return 0;
+	}
+
+	if (__builtin_umul_overflow(len, type_len, &total))
+		return -EFAULT;
+	for (i = 0; i < total; i++)
+		dst[i] = vpci_mread8(vpdev->modern_dev_cfg, offset + i);
+	return 0;
+}
+
+static int vpci_modern_config_set(struct virtio_dev *vdev, __u16 offset,
+				  const void *buf, __u32 len)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+	const __u8 *src = (const __u8 *)buf;
+	__u32 i;
+
+	if (!vpdev->modern_dev_cfg)
+		return -ENOTSUP;
+	for (i = 0; i < len; i++)
+		vpci_mwrite8(vpdev->modern_dev_cfg, offset + i, src[i]);
+	return 0;
+}
+
+static int vpci_modern_vq_find(struct virtio_dev *vdev, __u16 num_vqs,
+			       __u16 *qdesc_size)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+	int vq_cnt = 0, i, rc;
+
+	rc = uk_intctlr_irq_register(vpdev->pdev->irq, virtio_pci_handle,
+				     vpdev);
+	if (rc != 0) {
+		uk_pr_err("Failed to register modern virtio-pci interrupt\n");
+		return rc;
+	}
+
+	for (i = 0; i < num_vqs; i++) {
+		vpci_mwrite16(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_SELECT,
+			      (__u16)i);
+		qdesc_size[i] = vpci_mread16(vpdev->modern_common,
+					     VIRTIO_PCI_COMMON_Q_SIZE);
+		if (unlikely(!qdesc_size[i])) {
+			uk_pr_err("Modern virtqueue %d not available\n", i);
+			continue;
+		}
+		vq_cnt++;
+	}
+	return vq_cnt;
+}
+
+static struct virtqueue *vpci_modern_vq_setup(struct virtio_dev *vdev,
+					      __u16 queue_id,
+					      __u16 num_desc,
+					      virtqueue_callback_t callback,
+					      struct uk_alloc *alloc)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+	struct virtqueue *vq;
+	__u64 addr;
+	__u16 noff;
+	long flags;
+
+	vq = virtqueue_create(queue_id, num_desc, VIRTIO_PCI_VRING_ALIGN,
+			      callback, vpci_modern_notify, vdev, alloc);
+	if (PTRISERR(vq)) {
+		uk_pr_err("Failed to create modern virtqueue: %d\n",
+			  PTR2ERR(vq));
+		return vq;
+	}
+
+	vpci_mwrite16(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_SELECT,
+		      queue_id);
+	vpci_mwrite16(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_SIZE,
+		      num_desc);
+	vpci_mwrite16(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_MSIX,
+		      VIRTIO_MSI_NO_VECTOR);
+
+	addr = virtqueue_physaddr(vq);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_DESCLO,
+		      (__u32)addr);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_DESCHI,
+		      (__u32)(addr >> 32));
+
+	addr = virtqueue_get_avail_addr(vq);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_AVAILLO,
+		      (__u32)addr);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_AVAILHI,
+		      (__u32)(addr >> 32));
+
+	addr = virtqueue_get_used_addr(vq);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_USEDLO,
+		      (__u32)addr);
+	vpci_mwrite32(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_USEDHI,
+		      (__u32)(addr >> 32));
+
+	noff = vpci_mread16(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_NOFF);
+	if (queue_id < VPCI_MAX_QUEUES)
+		vpdev->notify_addr[queue_id] = (volatile __u16 *)(
+			vpdev->modern_notify +
+			(__sz)noff * vpdev->notify_off_multiplier);
+
+	vpci_mwrite16(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_ENABLE, 1);
+
+	flags = uk_lcpu_save_irqf();
+	UK_TAILQ_INSERT_TAIL(&vpdev->vdev.vqs, vq, next);
+	uk_lcpu_restore_irqf(flags);
+	return vq;
+}
+
+static void vpci_modern_vq_release(struct virtio_dev *vdev,
+				   struct virtqueue *vq,
+				   struct uk_alloc *alloc)
+{
+	struct virtio_pci_dev *vpdev = to_virtiopcidev(vdev);
+	long flags;
+
+	vpci_mwrite16(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_SELECT,
+		      vq->queue_id);
+	vpci_mwrite16(vpdev->modern_common, VIRTIO_PCI_COMMON_Q_ENABLE, 0);
+
+	flags = uk_lcpu_save_irqf();
+	UK_TAILQ_REMOVE(&vpdev->vdev.vqs, vq, next);
+	uk_lcpu_restore_irqf(flags);
+
+	virtqueue_destroy(VIRTIO_PCI_VRING_ALIGN, vq, alloc);
+}
+
+static struct virtio_config_ops vpci_modern_ops = {
+	.device_reset = vpci_modern_dev_reset,
+	.config_get   = vpci_modern_config_get,
+	.config_set   = vpci_modern_config_set,
+	.features_get = vpci_modern_features_get,
+	.features_set = vpci_modern_features_set,
+	.status_get   = vpci_modern_status_get,
+	.status_set   = vpci_modern_status_set,
+	.vqs_find     = vpci_modern_vq_find,
+	.vq_setup     = vpci_modern_vq_setup,
+	.vq_release   = vpci_modern_vq_release,
+};
+
+struct vpci_cap_loc {
+	__u8 found;
+	__u8 bar;
+	__u32 offset;
+	__u32 length;
+};
+
+static int virtio_pci_modern_add_dev(struct pci_device *pci_dev,
+				     struct virtio_pci_dev *vpci_dev)
+{
+	__u32 cmd_stat, cap_dword, bar_dword;
+	__u8 cap_ptr;
+	int guard = 0;
+	struct vpci_cap_loc common = {0}, notify = {0}, isr = {0}, devcfg = {0};
+	__u32 notify_mult = 0;
+	__u64 bar_phys;
+
+	if (pci_dev->id.device_id < 0x1000 || pci_dev->id.device_id > 0x107f)
+		return -EINVAL;
+
+	/* Check PCI status Capabilities List bit (bit 4 of status = bit 20). */
+	cmd_stat = uk_pci_read_config32(&pci_dev->addr, 0x04);
+	if (!(cmd_stat & (1U << 20)))
+		return -ENOTSUP;
+
+	cap_ptr = (__u8)(uk_pci_read_config32(&pci_dev->addr, 0x34) & 0xFCU);
+	while (cap_ptr != 0 && guard++ < 48) {
+		__u8 vndr, next, cfg_type, bar;
+		__u32 off, len;
+
+		cap_dword = uk_pci_read_config32(&pci_dev->addr, cap_ptr);
+		vndr = (__u8)(cap_dword & 0xFFU);
+		next = (__u8)((cap_dword >> 8) & 0xFCU);
+		cfg_type = (__u8)((cap_dword >> 24) & 0xFFU);
+
+		if (vndr == 0x09) {
+			bar_dword = uk_pci_read_config32(&pci_dev->addr,
+							 cap_ptr + 4);
+			bar = (__u8)(bar_dword & 0xFFU);
+			off = uk_pci_read_config32(&pci_dev->addr, cap_ptr + 8);
+			len = uk_pci_read_config32(&pci_dev->addr, cap_ptr + 12);
+			if (bar <= 5) {
+				switch (cfg_type) {
+				case VIRTIO_PCI_CAP_COMMON_CFG:
+					if (!common.found) {
+						common = (struct vpci_cap_loc){
+							1, bar, off, len };
+					}
+					break;
+				case VIRTIO_PCI_CAP_NOTIFY_CFG:
+					if (!notify.found) {
+						notify = (struct vpci_cap_loc){
+							1, bar, off, len };
+						notify_mult = uk_pci_read_config32(
+							&pci_dev->addr,
+							cap_ptr + 16);
+					}
+					break;
+				case VIRTIO_PCI_CAP_ISR_CFG:
+					if (!isr.found) {
+						isr = (struct vpci_cap_loc){
+							1, bar, off, len };
+					}
+					break;
+				case VIRTIO_PCI_CAP_DEVICE_CFG:
+					if (!devcfg.found) {
+						devcfg = (struct vpci_cap_loc){
+							1, bar, off, len };
+					}
+					break;
+				default:
+					break;
+				}
+			}
+		}
+		cap_ptr = next;
+	}
+
+	if (!common.found || !notify.found || !isr.found)
+		return -ENOTSUP;
+
+	/* Enable PCI Memory Space + Bus Master. */
+	cmd_stat = (cmd_stat & 0xFFFFU) | 0x06U;
+	uk_pci_write_config32(&pci_dev->addr, 0x04, cmd_stat);
+
+	bar_phys = uk_pci_read_bar(&pci_dev->addr,
+				   PCI_BASE_ADDRESS_0 + common.bar * 4);
+	if (!bar_phys)
+		return -EIO;
+	vpci_dev->modern_common = vpci_map_mmio(bar_phys + common.offset,
+						common.length,
+						"vpci_common");
+	if (!vpci_dev->modern_common)
+		return -ENOMEM;
+
+	bar_phys = uk_pci_read_bar(&pci_dev->addr,
+				   PCI_BASE_ADDRESS_0 + notify.bar * 4);
+	if (!bar_phys)
+		return -EIO;
+	vpci_dev->modern_notify = vpci_map_mmio(bar_phys + notify.offset,
+						notify.length,
+						"vpci_notify");
+	if (!vpci_dev->modern_notify)
+		return -ENOMEM;
+	vpci_dev->notify_off_multiplier = notify_mult;
+
+	bar_phys = uk_pci_read_bar(&pci_dev->addr,
+				   PCI_BASE_ADDRESS_0 + isr.bar * 4);
+	if (!bar_phys)
+		return -EIO;
+	vpci_dev->modern_isr = vpci_map_mmio(bar_phys + isr.offset,
+					     isr.length,
+					     "vpci_isr");
+	if (!vpci_dev->modern_isr)
+		return -ENOMEM;
+
+	if (devcfg.found) {
+		bar_phys = uk_pci_read_bar(&pci_dev->addr,
+					   PCI_BASE_ADDRESS_0 + devcfg.bar * 4);
+		if (bar_phys)
+			vpci_dev->modern_dev_cfg = vpci_map_mmio(
+				bar_phys + devcfg.offset, devcfg.length,
+				"vpci_devcfg");
+	}
+
+	vpci_dev->is_modern = 1;
+	vpci_dev->vdev.cops = &vpci_modern_ops;
+	if (pci_dev->id.device_id >= VIRTIO_PCI_MODERN_DEVICEID_START)
+		vpci_dev->vdev.id.virtio_device_id =
+			pci_dev->id.device_id - VIRTIO_PCI_MODERN_DEVICEID_START;
+	else
+		vpci_dev->vdev.id.virtio_device_id =
+			pci_dev->id.subsystem_device_id;
+
+	uk_pr_info("Added modern virtio-pci 1.0 device %04x (virtio_id=%04x, notify_mult=%u)\n",
+		   pci_dev->id.device_id, vpci_dev->vdev.id.virtio_device_id,
+		   notify_mult);
+	return 0;
+}
+
 
 static int virtio_pci_add_dev(struct pci_device *pci_dev)
 {
@@ -401,7 +878,7 @@ static int virtio_pci_add_dev(struct pci_device *pci_dev)
 
 	UK_ASSERT(pci_dev != NULL);
 
-	vpci_dev = uk_malloc(a, sizeof(*vpci_dev));
+	vpci_dev = uk_calloc(a, 1, sizeof(*vpci_dev));
 	if (!vpci_dev) {
 		uk_pr_err("Failed to allocate virtio-pci device\n");
 		return -ENOMEM;
@@ -411,15 +888,14 @@ static int virtio_pci_add_dev(struct pci_device *pci_dev)
 	vpci_dev->pdev = pci_dev;
 	vpci_dev->pci_base_addr = pci_dev->base;
 
-	/**
-	 * Probing for the legacy virtio device. We separate the legacy probing
-	 * with the possibility of supporting the modern PCI device in the
-	 * future.
-	 */
-	rc = virtio_pci_legacy_add_dev(pci_dev, vpci_dev);
+	/* Prefer Modern VirtIO 1.0 PCI; fall back to legacy if unavailable. */
+	rc = virtio_pci_modern_add_dev(pci_dev, vpci_dev);
 	if (rc != 0) {
-		uk_pr_err("Failed to probe (legacy) pci device: %d\n", rc);
-		goto free_pci_dev;
+		rc = virtio_pci_legacy_add_dev(pci_dev, vpci_dev);
+		if (rc != 0) {
+			uk_pr_err("Failed to probe pci device: %d\n", rc);
+			goto free_pci_dev;
+		}
 	}
 
 	rc = virtio_bus_register_device(&vpci_dev->vdev);
