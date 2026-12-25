@@ -40,6 +40,7 @@ extern void netkraft_posix_epoll_inline_poll(void) __weak;
  * bounds the total wait.
  */
 #define NK_EPOLL_INLINE_PARK_NS 100000
+#define NK_EPOLL_BUSY_POLL_NS   200000
 
 #define EPOLL_FNAME "epollfd"
 #define EPOLL_FNAME_LEN (sizeof(EPOLL_FNAME) - 1)
@@ -688,10 +689,25 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 		}
 
 		/* Drain before parking when the inline hook is linked.
+		 * Adaptive busy-poll: under active traffic, spin-poll the
+		 * inline hook for up to NK_EPOLL_BUSY_POLL_NS before falling
+		 * back to a 100 us timer park (eliminates 100 us HLT/LAPIC
+		 * stalls between back-to-back requests while staying idle
+		 * when no traffic is arriving).
 		 */
 		if (has_hook &&
-		    uk_file_poll_immediate(epf, UKFD_POLLIN) == 0)
-			netkraft_posix_epoll_inline_poll();
+		    uk_file_poll_immediate(epf, UKFD_POLLIN) == 0) {
+			__nsec spin_end = ukplat_monotonic_clock() +
+					  NK_EPOLL_BUSY_POLL_NS;
+			if (deadline && deadline < spin_end)
+				spin_end = deadline;
+			do {
+				netkraft_posix_epoll_inline_poll();
+				if (uk_file_poll_immediate(epf, UKFD_POLLIN))
+					break;
+				__asm__ __volatile__("pause" ::: "memory");
+			} while (ukplat_monotonic_clock() < spin_end);
+		}
 
 		/* Bound each park to a slice, never past the caller deadline.
 		 */
