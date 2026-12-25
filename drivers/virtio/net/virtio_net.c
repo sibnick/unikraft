@@ -270,6 +270,10 @@ static int virtio_netdev_rx_fillup(struct virtio_net_device *vndev,
 static int virtio_netdev_ctrl_mq_pairs_set(struct virtio_net_device *vndev,
 					   __u16 pairs);
 
+/* Global on purpose: the NetKraft netdev shim reaches it through a
+ * weak extern to ring a deferred TX batch [net-stack 9708d7c1cd]. */
+void virtio_netdev_tx_flush(struct uk_netdev *ndev);
+
 /**
  * Static global constants
  */
@@ -598,9 +602,14 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 	if (likely(rc >= 0)) {
 		status |= UK_NETDEV_STATUS_SUCCESS;
 		/**
-		 * Notify the host the new buffer.
+		 * Deferred doorbell [net-stack ticket 9708d7c1cd]:
+		 * the submit only enqueues. The TX owner rings the
+		 * queue once per batch through virtio_netdev_tx_flush,
+		 * so a burst costs one host notify instead of one per
+		 * frame. Every TX submitter on this core must call the
+		 * flush after its last accepted submit; the NetKraft
+		 * netdev shim does, on each flush and immediate send.
 		 */
-		virtqueue_host_notify(queue->vq);
 		/**
 		 * When there is further space available in the ring
 		 * return UK_NETDEV_STATUS_MORE.
@@ -617,6 +626,24 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 		virtqueue_host_notify_force(queue->vq);
 	}
 	return status;
+}
+
+/*
+ * Ring the doorbell of every configured transmit queue once
+ * [net-stack ticket 9708d7c1cd]. virtio_netdev_xmit enqueues without
+ * notifying; the TX owner calls this after its last accepted submit
+ * of a batch, turning N per-frame notifies into one. A redundant
+ * notify on a queue with nothing new is legal per the virtio spec,
+ * so flushing all transmit queues is correct for a batch that used
+ * only some of them.
+ */
+void virtio_netdev_tx_flush(struct uk_netdev *ndev)
+{
+	struct virtio_net_device *vndev = to_virtionetdev(ndev);
+	__u16 i;
+
+	for (i = 0; i < vndev->tx_vqueue_cnt; i++)
+		virtqueue_host_notify(vndev->txqs[i].vq);
 }
 
 /*
