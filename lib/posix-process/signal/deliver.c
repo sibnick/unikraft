@@ -338,6 +338,8 @@ static int deliver_pending_thread(struct posix_thread *thread,
 	 * all signals in order.
 	 */
 	pprocess_signal_foreach(signum) {
+		if (!IS_PENDING(thread->signal->sigqueue, signum))
+			continue;
 		if (!pprocess_signal_is_deliverable(thread, signum))
 			continue;
 
@@ -373,6 +375,11 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 
 	pproc = uk_pprocess_current();
 	UK_ASSERT(pproc);
+
+	/* Fast-path: zero pending signals in both process and thread queues. */
+	if (likely(uk_sigisempty(&pproc->signal->sigqueue.pending) &&
+		   uk_sigisempty(&pthread->signal->sigqueue.pending)))
+		return;
 
 	/* If there's SIGKILL pending, kill the process right away */
 	if (IS_PENDING(pproc->signal->sigqueue, SIGKILL)) {
