@@ -245,6 +245,35 @@ void virtqueue_host_notify(struct virtqueue *vq)
 	}
 }
 
+/*
+ * Ring the doorbell regardless of any host-provided notification-suppression
+ * hint (VRING_USED_F_NO_NOTIFY / VIRTIO_RING_F_EVENT_IDX).
+ *
+ * Suppression assumes the device re-checks the available ring after clearing
+ * its hint with correct ordering. If one check and one publication are
+ * interleaved wrongly across that window, the host can idle with unconsumed
+ * descriptors in the ring while the driver believes the host has seen them.
+ * A polling driver with no completion interrupts then has no way to recover:
+ * a TX ring-full loop never reaches a successful enqueue, so it never
+ * doorbells again. Forcing one doorbell restores liveness; the host simply
+ * re-scans the available ring. Extra notifications are always safe.
+ * [Ticket b2eb2eeba8]
+ */
+void virtqueue_host_notify_force(struct virtqueue *vq)
+{
+	struct virtqueue_vring *vrq;
+
+	UK_ASSERT(vq);
+
+	vrq = to_virtqueue_vring(vq);
+
+	uk_arch_mb();
+	if (vq->vq_notify_host) {
+		vrq->last_notified_idx = vrq->vring.avail->idx;
+		vq->vq_notify_host(vq->vdev, vq->queue_id);
+	}
+}
+
 static inline int virtqueue_buffer_enqueue_segments(
 		struct virtqueue_vring *vrq,
 		__u16 head, struct uk_sglist *sg, __u16 read_bufs,

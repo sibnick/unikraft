@@ -1,4 +1,6 @@
 uk_alloc_register
+uk_alloc_set_default
+uk_alloc_unregister
 uk_alloc_get_default
 uk_malloc_ifpages
 uk_free_ifpages
@@ -19,6 +21,9 @@ uk_alloc_pmaxalloc_compat
 uk_alloc_pavailmem_compat
 uk_alloc_availmem_total
 uk_alloc_pavailmem_total
+uk_alloc_get_current
+uk_alloc_canary_check
+uk_pcpuvar_percore_alloc
 _uk_alloc_head
 uk_alloc_stats_get
 _uk_alloc_stats_global

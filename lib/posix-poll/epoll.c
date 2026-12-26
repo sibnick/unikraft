@@ -29,6 +29,19 @@
 
 static const char EPOLL_VOLID[] = "epoll_vol";
 
+/* NetKraft can link a strong inline drain hook. A guest without it
+ * resolves this weak symbol to NULL and keeps the original wait path.
+ *
+ * [Ticket 8c5a2c4632]
+ */
+extern void netkraft_posix_epoll_inline_poll(void) __weak;
+
+/* Park slice while the hook is present. The caller deadline still
+ * bounds the total wait.
+ */
+#define NK_EPOLL_INLINE_PARK_NS 100000
+#define NK_EPOLL_BUSY_POLL_NS   200000
+
 #define EPOLL_FNAME "epollfd"
 #define EPOLL_FNAME_LEN (sizeof(EPOLL_FNAME) - 1)
 
@@ -49,6 +62,8 @@ struct epoll_legacy {
 
 struct epoll_entry {
 	struct epoll_entry *next;
+	struct epoll_entry *ready_next;
+	unsigned char on_ready;
 	const struct uk_file *epf;
 #if CONFIG_LIBVFSCORE
 	int legacy;
@@ -81,12 +96,70 @@ struct epoll_alloc {
 	uk_file_refcnt frefcnt;
 	struct uk_file_state fstate;
 	struct epoll_entry *list;
+	struct epoll_entry *inbox;
+	struct epoll_entry *ready;
 };
 
 union epoll_shim_file {
 	const struct uk_file *file;
 	struct vfscore_file *vfile;
 };
+
+/* Ready-list support.
+ *
+ * The wake path must report only entries that have pending events. Two
+ * structures back this:
+ *   inbox: a lock-free Treiber stack. The poll callback pushes here.
+ *   ready: a plain list. Only the wake path and the remove path touch it,
+ *          and both hold the epoll file write lock.
+ * The on_ready flag marks an entry as reachable in one of the two. It
+ * stops an entry from being queued twice.
+ */
+
+static void epoll_ready_enqueue(struct epoll_alloc *al, struct epoll_entry *ent)
+{
+	struct epoll_entry *head;
+
+	if (uk_compare_exchange_sync(&ent->on_ready, 0, 1) != 1)
+		return;
+	do {
+		head = uk_load_n(&al->inbox);
+		ent->ready_next = head;
+	} while (!uk_compare_exchange_n(&al->inbox, &head, ent));
+}
+
+/* Move every inbox entry to the ready list. Caller holds the write lock. */
+static void epoll_ready_drain(struct epoll_alloc *al)
+{
+	struct epoll_entry *head = uk_exchange_n(&al->inbox, NULL);
+	struct epoll_entry *tail = head;
+
+	if (!head)
+		return;
+	while (tail->ready_next)
+		tail = tail->ready_next;
+	tail->ready_next = al->ready;
+	al->ready = head;
+}
+
+/* Drop ent from the ready structures. Caller holds the write lock and has
+ * unregistered ent's poll tick, so no callback can re-queue ent. */
+static void epoll_ready_remove(struct epoll_alloc *al, struct epoll_entry *ent)
+{
+	struct epoll_entry **p;
+
+	if (!uk_load_n(&ent->on_ready))
+		return;
+	epoll_ready_drain(al);
+	for (p = &al->ready; *p; p = &(*p)->ready_next) {
+		if (*p == ent) {
+			*p = ent->ready_next;
+			break;
+		}
+	}
+	uk_store_n(&ent->on_ready, 0);
+	ent->ready_next = NULL;
+}
 
 static void epoll_unregister_entry(struct epoll_entry *ent)
 {
@@ -113,8 +186,12 @@ static void epoll_event_callback(uk_pollevent set,
 		struct epoll_entry *ent = __containerof(
 			tick, struct epoll_entry, tick);
 		struct uk_pollq *upq = (struct uk_pollq *)tick->arg;
+		struct epoll_alloc *al =
+			__containerof(ent->epf, struct epoll_alloc, f);
+		uk_pollevent prev = uk_or(&ent->revents, set);
 
-		(void)uk_or(&ent->revents, set);
+		if (!prev)
+			epoll_ready_enqueue(al, ent);
 		uk_pollq_set_n(upq, UKFD_POLLIN, IS_EDGEPOLL(ent));
 		if (IS_ONESHOT(ent))
 			tick->mask = 0;
@@ -183,6 +260,7 @@ static void epoll_entry_del(const struct uk_file *epf, struct epoll_entry **p)
 
 	*p = ent->next;
 	epoll_unregister_entry(ent);
+	epoll_ready_remove(al, ent);
 	uk_free(al->alloc, ent);
 }
 
@@ -218,6 +296,7 @@ static struct epoll_entry **epoll_find(const struct uk_file *epf, int fd,
 static void epoll_autodel(void *arg)
 {
 	struct epoll_entry *ent = arg;
+	const struct uk_file *epf = ent->epf;
 	union epoll_shim_file sf;
 	struct epoll_entry **entp;
 
@@ -226,19 +305,19 @@ static void epoll_autodel(void *arg)
 #endif /* CONFIG_LIBVFSCORE */
 
 	sf.file = ent->f;
-	uk_file_wlock(ent->epf);
+	uk_file_wlock(epf);
 
 #if CONFIG_LIBVFSCORE
-	entp = epoll_find(ent->epf, ent->fd, 0, sf);
+	entp = epoll_find(epf, ent->fd, 0, sf);
 #else /* !CONFIG_LIBVFSCORE */
-	entp = epoll_find(ent->epf, ent->fd, sf);
+	entp = epoll_find(epf, ent->fd, sf);
 #endif /* !CONFIG_LIBVFSCORE */
 
 	if (entp) {
 		uk_pr_info("Removing closed file fd:%d (@%p)\n", ent->fd, ent);
-		epoll_entry_del(ent->epf, entp);
+		epoll_entry_del(epf, entp);
 	}
-	uk_file_wunlock(ent->epf);
+	uk_file_wunlock(epf);
 }
 
 static void epoll_register(const struct uk_file *epf, struct epoll_entry *ent,
@@ -256,8 +335,12 @@ static void epoll_register(const struct uk_file *epf, struct epoll_entry *ent,
 	if (register_finalizer)
 		uk_file_finalizer_register(ent->f, &ent->fin);
 	if (ev) {
+		struct epoll_alloc *al =
+			__containerof(epf, struct epoll_alloc, f);
+
 		/* Need atomic OR since we're registered for updates */
 		(void)uk_or(&ent->revents, ev);
+		epoll_ready_enqueue(al, ent);
 		uk_pollq_set_n(&epf->state->pollq, UKFD_POLLIN, edge);
 	}
 }
@@ -277,6 +360,8 @@ static int epoll_add(const struct uk_file *epf, struct epoll_entry **tail,
 	uk_file_acquire_weak(f);
 	*ent = (struct epoll_entry){
 		.next = NULL,
+		.ready_next = NULL,
+		.on_ready = 0,
 		.epf = epf,
 #if CONFIG_LIBVFSCORE
 		.legacy = 0,
@@ -425,6 +510,8 @@ struct uk_file *uk_epollfile_create(void)
 	/* Set fields */
 	al->alloc = a;
 	al->list = NULL;
+	al->inbox = NULL;
+	al->ready = NULL;
 	al->fstate = UK_FILE_STATE_INIT_VALUE(al->fstate);
 	al->frefcnt = UK_FILE_REFCNT_INIT_VALUE(al->frefcnt);
 	al->f = (struct uk_file){
@@ -558,8 +645,9 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 			int maxevents, const struct timespec *timeout,
 			const sigset_t *sigmask, size_t sigsetsize __unused)
 {
-	struct epoll_entry **list;
+	struct epoll_alloc *al = __containerof(epf, struct epoll_alloc, f);
 	__nsec deadline;
+	int has_hook = !!netkraft_posix_epoll_inline_poll;
 
 	if (unlikely(epf->vol != EPOLL_VOLID))
 		return -EINVAL;
@@ -571,8 +659,6 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 		uk_pr_warn_once("STUB: epoll_pwait no sigmask support\n");
 		return -ENOSYS;
 	}
-
-	list = (struct epoll_entry **)epf->node;
 
 	if (timeout) {
 		__snsec tout = uk_time_spec_to_nsec(timeout);
@@ -588,19 +674,75 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 	uk_sched_yield();
 #endif /* CONFIG_LIBPOSIX_POLL_YIELD */
 
-	while (uk_file_poll_until(epf, UKFD_POLLIN, deadline)) {
+	while (1) {
+		__nsec slice;
+		__nsec now;
 		int lvlev = 0;
 		int nout = 0;
+		struct epoll_entry **pp;
+
+		/* Do not start another drain after a finite deadline.
+		 */
+		if (deadline && ukplat_monotonic_clock() >= deadline) {
+			if (!uk_file_poll_immediate(epf, UKFD_POLLIN))
+				break;
+		}
+
+		/* Drain before parking when the inline hook is linked.
+		 * Adaptive busy-poll: under active traffic, spin-poll the
+		 * inline hook for up to NK_EPOLL_BUSY_POLL_NS before falling
+		 * back to a 100 us timer park (eliminates 100 us HLT/LAPIC
+		 * stalls between back-to-back requests while staying idle
+		 * when no traffic is arriving).
+		 */
+		if (has_hook &&
+		    uk_file_poll_immediate(epf, UKFD_POLLIN) == 0) {
+			__nsec spin_end = ukplat_monotonic_clock() +
+					  NK_EPOLL_BUSY_POLL_NS;
+			if (deadline && deadline < spin_end)
+				spin_end = deadline;
+			do {
+				netkraft_posix_epoll_inline_poll();
+				if (uk_file_poll_immediate(epf, UKFD_POLLIN))
+					break;
+				__asm__ __volatile__("pause" ::: "memory");
+			} while (ukplat_monotonic_clock() < spin_end);
+		}
+
+		/* Bound each park to a slice, never past the caller deadline.
+		 */
+		slice = deadline;
+		if (has_hook) {
+			now = ukplat_monotonic_clock();
+			slice = now + NK_EPOLL_INLINE_PARK_NS;
+			if (deadline && deadline < slice)
+				slice = deadline;
+		}
+		if (!uk_file_poll_until(epf, UKFD_POLLIN, slice)) {
+			/* A slice expiry is not a caller timeout for an
+			 * infinite wait. Continue until an event arrives.
+			 */
+			if (!has_hook)
+				break;
+			if (deadline && ukplat_monotonic_clock() >= deadline)
+				break;
+			continue;
+		}
 
 		uk_file_event_clear(epf, UKFD_POLLIN);
-		uk_file_rlock(epf);
+		uk_file_wlock(epf);
 
-		/* gather & output event list */
-		for (struct epoll_entry *p = *list;
-		     p && nout < maxevents;
-		     p = p->next) {
+		/* Move newly-ready entries from the inbox to the ready list.
+		 * The walk below visits only those entries, not every fd. */
+		epoll_ready_drain(al);
+
+		/* gather & output event list, walking only ready entries */
+		pp = &al->ready;
+		while (*pp && nout < maxevents) {
+			struct epoll_entry *p = *pp;
 			unsigned int revents;
 			unsigned int *revp;
+			int keep = 0;
 
 #if CONFIG_LIBVFSCORE
 			if (p->legacy)
@@ -612,9 +754,8 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 			revents = uk_exchange_n(revp, 0);
 			if (revents) {
 				if (!IS_EDGEPOLL(p)) {
-					unsigned int mask;
-
-					mask = events2mask(p->event.events);
+					unsigned int mask =
+						events2mask(p->event.events);
 #if CONFIG_LIBVFSCORE
 					if (p->legacy) {
 						vfs_poll(p->vf, &revents,
@@ -622,22 +763,37 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 						revents &= mask;
 					} else
 #endif /* CONFIG_LIBVFSCORE */
-					{
-						revents = uk_file_poll_immediate(p->f, mask);
+						revents = uk_file_poll_immediate(
+							p->f, mask);
+					if (revents) {
+						lvlev = 1;
+						(void)uk_or(revp, revents);
+						keep = 1;
 					}
-					if (!revents)
-						continue;
-
-					lvlev = 1;
-					(void)uk_or(revp, revents);
 				}
+				if (revents) {
+					events[nout].events = revents;
+					events[nout].data = p->event.data;
+					nout++;
+				}
+			}
 
-				events[nout].events = revents;
-				events[nout].data = p->event.data;
-				nout++;
+			if (keep) {
+				/* Level entry still ready: keep it queued. */
+				pp = &p->ready_next;
+			} else {
+				/* Consumed or no longer ready. Unlink p from
+				 * the ready list first, then release its flag.
+				 * A callback may have set events on p while we
+				 * worked; re-queue p so those are not lost. */
+				*pp = p->ready_next;
+				p->ready_next = NULL;
+				uk_store_n(&p->on_ready, 0);
+				if (uk_load_n(revp))
+					epoll_ready_enqueue(al, p);
 			}
 		}
-		uk_file_runlock(epf);
+		uk_file_wunlock(epf);
 
 		/* If lvlev or limited by maxevents, update pollin back in */
 		if (lvlev || nout == maxevents)

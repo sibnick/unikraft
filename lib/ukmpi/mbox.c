@@ -15,6 +15,8 @@ struct uk_mbox *uk_mbox_create(struct uk_alloc *a, size_t size)
 
 	m->len = size + 1;
 
+	ukarch_spin_init(&m->lock);
+
 	uk_semaphore_init(&m->readsem, 0);
 	m->readpos = 0;
 

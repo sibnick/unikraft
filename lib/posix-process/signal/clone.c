@@ -91,6 +91,9 @@ int uk_posix_clone_sighand(void *arg)
 		goto fail_tdesc_alloc;
 	}
 
+	/* A newly allocated process descriptor starts with no altstack. */
+	cp->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
+
 	/* CLONE_CLEAR_SIGHAND: Reset child's signal dispositions to default. */
 	if (!pp || (cl_args->flags & CLONE_CLEAR_SIGHAND)) {
 		uk_pr_debug("CLONE_SIGHAND: pid %d gets default signal dispositions\n",
@@ -142,7 +145,8 @@ int uk_posix_clone_sighand(void *arg)
 		 */
 		memcpy(&cp->signal->altstack, &pp->signal->altstack, sizeof(stack_t));
 		if ((cl_args->flags & CLONE_VM) && !(cl_args->flags & CLONE_VFORK))
-			cp->signal->altstack.ss_flags = SS_DISABLE;
+			cp->signal->altstack =
+				(stack_t){ .ss_flags = SS_DISABLE };
 	}
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD

@@ -4,3 +4,21 @@ config LIBUKALLOCPOOL
 	select LIBNOLIBC if !HAVE_LIBC
 	select LIBUKDEBUG
 	select LIBUKALLOC
+	select LIBUKLCPU if HAVE_SMP
+	select LIBUKPCPUVAR if HAVE_SMP
+
+if LIBUKALLOCPOOL
+
+config LIBUKALLOCPOOL_SANITY
+	bool "Enable object-ownership sanity checks"
+	help
+	  Assert that returned objects belong to the pool's arena and
+	  that objects are only taken on the pool's owner CPU. Catches
+	  frees into the wrong per-queue pool early.
+
+config LIBUKALLOCPOOL_TEST
+	bool "Enable tests"
+	default n
+	select LIBUKTEST
+
+endif # LIBUKALLOCPOOL

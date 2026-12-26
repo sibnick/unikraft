@@ -3,6 +3,7 @@ menuconfig LIBUKALLOC
 	default y
 	select LIBNOLIBC if !HAVE_LIBC
 	select LIBUKDEBUG
+	select LIBUKLCPU if HAVE_SMP
 
 if LIBUKALLOC
 	config LIBUKALLOC_IFMALLOC

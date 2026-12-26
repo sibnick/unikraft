@@ -22,6 +22,8 @@
 #include <uk/assert.h>
 #include <x86/traps.h>
 #include <uk/pm.h>
+#include <uk/lcpu.h>
+#include <uk/arch.h>
 
 /*
  * CPUs should get dedicated IRQ and exception stacks. We use the interrupt
@@ -127,6 +129,7 @@ void uk_plat_native_except_push_nested(void)
 	struct uk_arch_x86_64_seg_gate_desc64 *idt;
 	__u8 *disable_nesting;
 	__u8 *ist_saved;
+	__u8 old_nesting;
 	unsigned int i;
 	__u32 idx;
 
@@ -135,7 +138,14 @@ void uk_plat_native_except_push_nested(void)
 	disable_nesting = &idt_ist_disable_nesting[idx];
 	UK_ASSERT(*disable_nesting < __U8_MAX);
 
-	if (*disable_nesting++)
+	/* NB: explicit read/store rather than the compound `if
+	 * (*disable_nesting++)` form: in the |isr build variant the
+	 * compound form was emitted without the store, leaving the
+	 * guard unarmed.  [Ticket 0b5fc23821]
+	 */
+	old_nesting = *disable_nesting;
+	*disable_nesting = (__u8)(old_nesting + 1);
+	if (old_nesting != 0)
 		return;
 
 	idt = cpu_idt[idx];
@@ -155,15 +165,21 @@ void uk_plat_native_except_pop_nested(void)
 	struct uk_arch_x86_64_seg_gate_desc64 *idt;
 	__u8 *disable_nesting;
 	__u8 *ist_saved;
+	__u8 old_nesting;
 	unsigned int i;
 	__u32 idx;
 
 	idx = uk_lcpu_get_current_idx_in_except();
 
 	disable_nesting = &idt_ist_disable_nesting[idx];
-	UK_ASSERT(*disable_nesting > 1);
+	/* A balanced first push/pop cycle ends at count 1, so the
+	 * guard must allow popping at 1.  [Ticket 0b5fc23821]
+	 */
+	UK_ASSERT(*disable_nesting > 0);
 
-	if (--*disable_nesting != 0)
+	old_nesting = *disable_nesting;
+	*disable_nesting = (__u8)(old_nesting - 1);
+	if (old_nesting != 1)
 		return;
 
 	idt = cpu_idt[idx];
@@ -248,8 +264,17 @@ static struct uk_event *trap_event_table[] = {
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_BUS_ERROR),
 	[UK_ARCH_X86_64_TRAPNUM_STACK_ERROR] =
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_BUS_ERROR),
+	/* [Ticket 6cbd4d0fce] A #GP raised by application code is an
+	 * invalid-memory-access signal (non-canonical address, e.g.
+	 * from a JVM heap corruption case), exactly what the
+	 * page-fault event already delivers to posix as SIGSEGV.
+	 * Linux turns the same #GP into SIGSEGV and the JVM absorbs
+	 * or reports it through its own handler; with no listener on
+	 * the GP event the whole unikernel panicked instead. The GP
+	 * event stays declared for future native consumers.
+	 */
 	[UK_ARCH_X86_64_TRAPNUM_GP_FAULT] =
-		UK_EVENT_PTR(UK_PLAT_NATIVE_X86_64_EXCEPT_EVENT_ERR_GP_FAULT),
+		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_PAGE_FAULT),
 	[UK_ARCH_X86_64_TRAPNUM_PAGE_FAULT] =
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_PAGE_FAULT),
 	[UK_ARCH_X86_64_TRAPNUM_COPROC_ERROR] =
@@ -266,12 +291,45 @@ static struct uk_event *trap_event_table[] = {
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_ERR_SECURITY),
 };
 
+/*
+ * [Ticket 8921c68fee] Shootdown fence hook.
+ *
+ * A remote CPU running with interrupts masked cannot take the fixed
+ * shootdown IPI, so a TLB invalidation could go unacknowledged for as
+ * long as that CPU stays inside a long kernel section (this scheduler
+ * is cooperative: no preemption point exists there). The NMI vector
+ * ignores IF, so it reaches every CPU at any instruction boundary;
+ * the paging hook performs the flush at that exact interrupted point
+ * and acknowledges, which bounds the shootdown fence by hardware.
+ */
+__weak void uk_tlbi_nmi_hook(void)
+{
+}
+
 void uk_plat_native_except_err_handler(int trapnr,
 				       struct uk_plat_native_regs *regs,
 				       __u64 error_code)
 {
 	struct uk_plat_native_except_err_ctx ctx;
+#if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
+	__sz ectx_align = UK_PLAT_NATIVE_ECTX_ALIGN;
+	__u8 ectxbuf[UK_PLAT_NATIVE_ECTX_SIZE + ectx_align];
+	struct uk_plat_native_ectx *ectx = (struct uk_plat_native_ectx *)
+					ALIGN_UP((__uptr)ectxbuf, ectx_align);
+
+	uk_plat_native_ectx_init(ectx);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
 	int rc;
+
+	/*
+	 * [Ticket 8921c68fee] The shootdown fence NMI must return
+	 * transparently; do not raise the event, whose unhandled path
+	 * would halt the machine.
+	 */
+	if (trapnr == UK_ARCH_X86_64_TRAPNUM_NMI) {
+		uk_tlbi_nmi_hook();
+		goto out;
+	}
 
 	ctx = (struct uk_plat_native_except_err_ctx){
 		.regs = regs,
@@ -279,14 +337,19 @@ void uk_plat_native_except_err_handler(int trapnr,
 		.str = x86_exception_table[trapnr],
 		.error_code = error_code,
 		.handler_err = 0,
-		.cr2 = uk_arch_x86_64_rdcr2(),
+		/* [Ticket 6cbd4d0fce] For #GP, CR2 is stale (it only
+		 * tracks page faults); report the faulting rip so the
+		 * siginfo address is at least in the right ballpark.
+		 */
+		.cr2 = (trapnr == UK_ARCH_X86_64_TRAPNUM_GP_FAULT)
+		       ? regs->rip : uk_arch_x86_64_rdcr2(),
 	};
 
 	rc = uk_raise_event_ptr(trap_event_table[trapnr], &ctx);
 	if (unlikely(rc < 0))
 		uk_pr_crit("event handler returned error: %d\n", rc);
 	else if (rc != UK_EVENT_NOT_HANDLED)
-		return;
+		goto out;
 
 	if (trap_event_table[trapnr] ==
 		UK_EVENT_PTR(UK_PLAT_NATIVE_EXCEPT_EVENT_UNHANDLED))
@@ -304,6 +367,12 @@ trap_halt:
 	 * the above conditional.
 	 */
 	uk_pm_syscrash();
+
+out:
+#if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
+	uk_plat_native_ectx_assert_equal(ectx);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
+	return;
 }
 
 UK_EVENT(UK_PLAT_NATIVE_EXCEPT_EVENT_IRQ);
@@ -654,68 +723,87 @@ __isr __uptr uk_plat_native_except_get_except_stack_base(void)
 }
 
 #if CONFIG_HAVE_SMP
-static inline int x2apic_enable(void)
+static __u64 apic_base_addr;
+
+/*
+ * Force the local APIC into xAPIC (MMIO) mode. The EXTD bit (19)
+ * of the APIC base MSR stays clear, so the x2APIC TSC-deadline
+ * timer is never used: secondary cores rely on the xAPIC one-shot
+ * timer for waking from hlt.
+ */
+static inline int apic_enable(void)
 {
-	__u32 eax, ebx, ecx, edx;
+	__u32 eax, edx;
 
-	/* Check for x2APIC support */
-	uk_arch_x86_64_cpuid(1, 0, &eax, &ebx, &ecx, &edx);
-	if (!(ecx & UK_ARCH_X86_64_CPUID1_ECX_X2APIC))
-		return -ENOTSUP;
+	uk_arch_x86_64_rdmsr(UK_ARCH_X86_64_APIC_MSR_BASE, &eax, &edx);
 
-	/* Check if APIC is active */
-	uk_arch_x86_64_rdmsr(UK_ARCH_X86_64_APIC_MSR_BASE,
-			     &eax, &edx);
-	if (!(eax & UK_ARCH_X86_64_APIC_BASE_EN))
-		return -ENOTSUP;
+	/* MMIO base is bits 35:12 of the base MSR; default is 0xFEE00000 */
+	apic_base_addr = (((__u64)edx << 32) | (__u64)eax) & 0xFFFFF000UL;
+	if (!apic_base_addr)
+		apic_base_addr = 0xFEE00000UL;
 
-	/* Switch to x2APIC mode */
-	eax |= UK_ARCH_X86_64_APIC_BASE_EXTD;
-	uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_BASE,
-			     eax, edx);
-
-	/* Set APIC software enable flag if necessary */
-	uk_arch_x86_64_rdmsr(UK_ARCH_X86_64_APIC_MSR_SVR,
-					    &eax, &edx);
-	if ((eax & UK_ARCH_X86_64_APIC_SVR_EN) == 0) {
-		eax |= UK_ARCH_X86_64_APIC_SVR_EN;
-		uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_SVR,
-				     eax, edx);
-	}
+	/* Set the xAPIC enable (bit 11), clear the x2APIC enable (bit 10) */
+	eax |= UK_ARCH_X86_64_APIC_BASE_EN;
+	eax &= ~UK_ARCH_X86_64_APIC_BASE_EXTD;
+	uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_BASE, eax, edx);
 
 	/*
-	 * TODO: Configure spurious interrupt vector number
-	 * After power-up or reset this is 0xff, which might not be
-	 * configured in the trap table
+	 * Software enable: set the enable bit (0x100) and the spurious
+	 * vector in the SVR register at offset 0xF0.
 	 */
+	volatile __u32 *svr = (volatile __u32 *)(apic_base_addr + 0xF0);
+
+	*svr = (*svr) | 0x100 | 0xFF;
 
 	return 0;
 }
 
-static inline void x2apic_send_ipi(__u32 irqno, __u64 dest)
+/* xAPIC ICR is two MMIO registers: destination in ICR-high bits
+ * 31:24, command in ICR-low. Disable maskable interrupts around the
+ * pair so an interrupt sender on this CPU cannot change the destination
+ * between writes. NMI handlers must not send IPIs using this interface.
+ */
+static int apic_send_command(__u64 dest, __u32 command)
 {
-	__u32 eax;
+	volatile __u32 *icr_lo = (volatile __u32 *)(apic_base_addr + 0x300);
+	volatile __u32 *icr_hi = (volatile __u32 *)(apic_base_addr + 0x310);
+	unsigned long flags;
+	unsigned int i;
 
-	UK_ASSERT(((32 + irqno) & 0xff) == (32 + irqno));
-
-	eax = UK_ARCH_X86_64_APIC_ICR_TRIGGER_LEVEL |
-	      UK_ARCH_X86_64_APIC_ICR_LEVEL_ASSERT |
-	      UK_ARCH_X86_64_APIC_ICR_DESTMODE_PHYSICAL |
-	      UK_ARCH_X86_64_APIC_ICR_DMODE_FIXED | (32 + irqno);
-
-	uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_ICR, eax, dest);
+	if (dest > 255)
+		return -EINVAL;
+	flags = uk_lcpu_save_irqf();
+	/* Wait for the previous ICR command, not for target completion. */
+	for (i = 0; i < 100000 && (*icr_lo & (1U << 12)); i++)
+		uk_arch_spinwait();
+	if (*icr_lo & (1U << 12)) {
+		uk_lcpu_restore_irqf(flags);
+		return -EBUSY;
+	}
+	*icr_hi = (__u32)dest << 24;
+	*icr_lo = command;
+	uk_lcpu_restore_irqf(flags);
+	return 0;
 }
-
-#define apic_enable		x2apic_enable
-#define apic_send_ipi		x2apic_send_ipi
 
 int uk_plat_native_except_send_ipi(__u64 id, __u32 irq)
 {
-	apic_send_ipi(irq, id);
-	return 0;
+	if (irq > 223)
+		return -EINVAL;
+	return apic_send_command(id, 32 + irq);
+}
+
+/* Fixed physical destination with NMI delivery mode (bits 10:8). */
+int uk_plat_native_except_send_nmi(__u64 id)
+{
+	return apic_send_command(id, 1U << 10);
 }
 #endif /* CONFIG_HAVE_SMP */
 
+/*
+ * Keep this outside the SMP guard: the single-core x86_64 build also
+ * calls it through the native PAL header.
+ */
 __isr int uk_plat_native_except_init(void)
 {
 	int rc __maybe_unused;

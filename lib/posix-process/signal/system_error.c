@@ -9,6 +9,7 @@
 #include <uk/event.h>
 #include <uk/plat/config.h>
 #include <uk/lcpu.h>
+#include <uk/lcpu/ectx.h>
 
 #include "signal.h"
 
@@ -18,21 +19,29 @@ void sys_error_handler(struct ukarch_execenv *ee __unused, long arg);
  *
  * Notice: isr-safe calls here only
  */
-static
-int sys_error_handler_except(int signum,
-			     struct uk_lcpu_except_err_ctx *trap_ctx)
+static int sys_error_handler_except(int signum,
+				    struct uk_lcpu_except_err_ctx *trap_ctx)
 {
 	__uptr auxsp, handler_sp, curr_sp;
+	__u64 cpu_idx;
 	struct sys_error_desc *handler_desc;
 	struct ukarch_auxspcb *auxspcb;
 	struct ukarch_ctx ctx;
+#if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
+	__sz ectx_align = UK_LCPU_ECTX_ALIGN;
+	__u8 ectxbuf[UK_LCPU_ECTX_SIZE + ectx_align];
+	struct uk_lcpu_ectx *ectx =
+	    (struct uk_lcpu_ectx *)ALIGN_UP((__uptr)ectxbuf, ectx_align);
+
+	uk_lcpu_ectx_init(ectx);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
 
 	UK_ASSERT(trap_ctx);
 
-	auxsp = uk_pcpuvar_lval(uk_lcpu_get_current_idx_in_except(),
-				UK_LCPU_AUXSP_SYM);
-	curr_sp = uk_lcpu_regs_get(uk_lcpu_except_err_ctx_get_regs(trap_ctx),
-				   SP);
+	cpu_idx = uk_lcpu_get_current_idx_in_except();
+	auxsp = uk_pcpuvar_lval(cpu_idx, UK_LCPU_AUXSP_SYM);
+	curr_sp =
+	    uk_lcpu_regs_get(uk_lcpu_except_err_ctx_get_regs(trap_ctx), SP);
 
 	/* If there is no auxsp, the fault happened during boot before
 	 * an aux stack is set up. If, however, we are executing in auxsp
@@ -54,12 +63,15 @@ int sys_error_handler_except(int signum,
 	handler_desc->auxsp = auxsp;
 	handler_desc->vaddr = uk_lcpu_except_err_ctx_get_fault_addr(trap_ctx);
 
+#if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
+	uk_lcpu_ectx_assert_equal(ectx);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
+
 	/* Jump away from the exception context */
-	ukarch_ctx_init_ehtrampo(&ctx,
-				 (struct uk_lcpu_regs *)
-				 uk_lcpu_except_err_ctx_get_regs(trap_ctx),
-				 handler_sp,
-				 sys_error_handler, (long)handler_desc);
+	ukarch_ctx_init_ehtrampo(
+	    &ctx,
+	    (struct uk_lcpu_regs *)uk_lcpu_except_err_ctx_get_regs(trap_ctx),
+	    handler_sp, sys_error_handler, (long)handler_desc);
 	ukarch_ctx_jump(&ctx);
 	UK_BUG(); /* noreturn */
 
@@ -100,8 +112,8 @@ UK_EVENT_HANDLER_PRIO(UK_LCPU_EXCEPT_EVENT_ERR_PAGE_FAULT,
 		      pprocess_signal_pf_handler, UK_PRIO_LATEST);
 UK_EVENT_HANDLER_PRIO(UK_LCPU_EXCEPT_EVENT_ERR_INVALID_OP,
 		      pprocess_signal_invop_handler, UK_PRIO_LATEST);
-UK_EVENT_HANDLER_PRIO(UK_LCPU_EXCEPT_EVENT_DEBUG,
-		      pprocess_signal_dbg_handler, UK_PRIO_LATEST);
+UK_EVENT_HANDLER_PRIO(UK_LCPU_EXCEPT_EVENT_DEBUG, pprocess_signal_dbg_handler,
+		      UK_PRIO_LATEST);
 UK_EVENT_HANDLER_PRIO(UK_LCPU_EXCEPT_EVENT_ERR_BUS_ERROR,
 		      pprocess_signal_bus_handler, UK_PRIO_LATEST);
 UK_EVENT_HANDLER_PRIO(UK_LCPU_EXCEPT_EVENT_ERR_MATH,

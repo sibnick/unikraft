@@ -1,10 +1,14 @@
 uk_allocpool_alloc
+uk_allocpool_alloc_aligned
+uk_allocpool_set_owner
+uk_allocpool_owner
 uk_allocpool_free
 uk_allocpool_init
 uk_allocpool_reqmem
 uk_allocpool_availcount
 uk_allocpool_maxcount
 uk_allocpool_objlen
+uk_allocpool_obj_in_arena
 uk_allocpool_take
 uk_allocpool_take_batch
 uk_allocpool_return

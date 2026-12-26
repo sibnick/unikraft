@@ -27,9 +27,11 @@
 
 #include <stdlib.h>
 #include <uk/alloc.h>
+#include <uk/arch/spinlock.h>
 #include <uk/atomic.h>
 #include <uk/bitops/bitmap.h>
 #include <uk/lcpu.h>
+#include <uk/pcpuvar.h>
 #include <uk/plat/time.h>
 #include <uk/intctlr.h>
 #include <uk/intctlr/limits.h>
@@ -55,6 +57,14 @@
 #define LAST_ALLOCABLE_IRQ		UK_INTCTLR_LAST_ALLOCABLE_IRQ
 
 struct uk_intctlr_desc *uk_intctlr;
+
+/*
+ * Per-vCPU early-wake flags. Set by uk_intctlr_irq_handle() for any
+ * non-timer interrupt and consumed by the per-CPU halting loop
+ * (time_block_until), so a device interrupt always cuts short the
+ * sleep of the core it targets.
+ */
+unsigned long uk_intctlr_pending_events[16];
 
 UK_TRACEPOINT(trace_uk_intctlr_unhandled_irq, "Unhandled irq=%lu\n",
 	      unsigned long);
@@ -162,7 +172,9 @@ void uk_intctlr_irq_handle(struct uk_lcpu_except_irq_ctx *ctx)
 		if (irq_handlers[irq][i].func == NULL)
 			break;
 		h = &irq_handlers[irq][i];
-		if (irq != ukplat_time_get_irq())
+		if (irq != ukplat_time_get_irq()) {
+			unsigned int id;
+
 			/* ukplat_time_get_irq() gives the IRQ reserved for a timer,
 			 * responsible to wake up cpu from halt, so it can check if
 			 * it has something to do. Effectively it is OS ticks.
@@ -174,6 +186,18 @@ void uk_intctlr_irq_handle(struct uk_lcpu_except_irq_ctx *ctx)
 			 * that work.
 			 */
 			uk_or_relax(&sched_have_pending_events, 1);
+
+			/*
+			 * Also flag the current CPU. The shared flag
+			 * above is one slot for all CPUs, so another
+			 * core's halting loop can consume it before
+			 * this core wakes. The per-CPU flag cuts
+			 * short only this core's sleep.
+			 */
+			id = uk_pcpuvar_current_get(uk_pcpuvar_cpu_id);
+			if (id < 16)
+				uk_intctlr_pending_events[id] = 1;
+		}
 
 		if (h->func(h->arg) == 1)
 			return;
@@ -224,17 +248,35 @@ int uk_intctlr_irq_fdt_xlat(const void *fdt, int nodeoffset, __u32 index,
 	return uk_intctlr->ops->fdt_xlat(fdt, nodeoffset, index, irq);
 }
 
+/*
+ * Guards the irqs_allocated bitmap. uk_intctlr_irq_alloc() finds a free
+ * range of vectors and then marks it. That find-then-set window lets two
+ * cores allocate the same MSI-X vector, for example when the JVM brings
+ * up two per-core net queue groups at the same time. The lock covers
+ * free as well so the bitmap is never updated concurrently from
+ * different paths, and it is taken with interrupts off. [Ticket
+ * f05cbd814a]
+ */
+static __spinlock irq_alloc_lock = UKARCH_SPINLOCK_INITIALIZER();
+
 int uk_intctlr_irq_alloc(unsigned int *irqs, __sz count)
 {
 	unsigned long start, idx;
+	unsigned long irqf;
+	int rc = 0;
 
 	UK_ASSERT(irqs);
+
+	irqf = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&irq_alloc_lock);
 
 	start = uk_bitmap_find_next_zero_area(irqs_allocated,
 					      ALLOCABLE_IRQ_COUNT, 0,
 					      count, 0);
-	if (start == ALLOCABLE_IRQ_COUNT)
-		return -ENOSPC;
+	if (start == ALLOCABLE_IRQ_COUNT) {
+		rc = -ENOSPC;
+		goto out;
+	}
 
 	uk_bitmap_set(irqs_allocated, start, count);
 	for (idx = start; idx < (start + count); idx++) {
@@ -242,14 +284,21 @@ int uk_intctlr_irq_alloc(unsigned int *irqs, __sz count)
 		irqs++;
 	}
 
-	return 0;
+out:
+	ukarch_spin_unlock(&irq_alloc_lock);
+	uk_lcpu_restore_irqf(irqf);
+	return rc;
 }
 
 int uk_intctlr_irq_free(unsigned int *irqs, __sz count)
 {
 	int rc = 0;
+	unsigned long irqf;
 
 	UK_ASSERT(irqs);
+
+	irqf = uk_lcpu_save_irqf();
+	ukarch_spin_lock(&irq_alloc_lock);
 
 	for (__sz i = 0; i < count; i++) {
 		UK_ASSERT(irqs[i] >= FIRST_ALLOCABLE_IRQ &&
@@ -260,6 +309,8 @@ int uk_intctlr_irq_free(unsigned int *irqs, __sz count)
 		UK_ASSERT(rc);
 	}
 
+	ukarch_spin_unlock(&irq_alloc_lock);
+	uk_lcpu_restore_irqf(irqf);
 	return !rc;
 }
 

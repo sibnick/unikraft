@@ -262,6 +262,7 @@ int virtqueue_intr_enable(struct virtqueue *vq);
  *      Reference to the virtual queue.
  */
 void virtqueue_host_notify(struct virtqueue *vq);
+void virtqueue_host_notify_force(struct virtqueue *vq);
 
 #ifdef __cplusplus
 }

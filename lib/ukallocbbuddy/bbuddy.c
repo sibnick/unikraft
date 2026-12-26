@@ -50,7 +50,11 @@
 #include <uk/arch/limits.h>
 #include <uk/atomic.h>
 #include <uk/bitops/bitscan.h>
+#include <uk/lcpu.h>
 #include <uk/print.h>
+#if CONFIG_LIBUKLOCKSTAT
+#include <uk/lockstat.h>
+#endif
 #include <uk/assert.h>
 #include <uk/list.h>
 #include <uk/paging.h>
@@ -60,13 +64,13 @@ struct chunk_head {
 	unsigned int page_order;
 };
 
-#define CHUNK_END(buf, ord) \
+#define CHUNK_END(buf, ord)                                                    \
 	((void *)(((char *)(buf)) + (1ULL << ((ord) + __PAGE_SHIFT))))
 
 /* Linked lists of free chunks of different powers-of-two in size. */
 #define FREELIST_SIZE ((sizeof(void *) << 3) - __PAGE_SHIFT)
 #define FREELIST_EMPTY(_l) uk_hlist_empty((_l))
-#define FREELIST_ALIGNED(ptr, lvl) \
+#define FREELIST_ALIGNED(ptr, lvl)                                             \
 	!((uintptr_t)(ptr) & ((1ULL << ((lvl) + __PAGE_SHIFT)) - 1))
 
 /* keep a bitmap for each memory region separately */
@@ -82,7 +86,70 @@ struct uk_bbpalloc {
 	unsigned long nr_free_pages;
 	struct uk_hlist_head free_head[FREELIST_SIZE];
 	struct uk_bbpalloc_memr *memr_head;
+	/* Guards the free lists. Every instance takes this lock, with
+	 * interrupts off, on every operation. The default heap is used
+	 * by every core. A per-core heap can also receive a cross-core
+	 * free: for example, one core frees a netbuf that another core
+	 * allocated. Without the lock, such use corrupts the free
+	 * lists. [Ticket d4c2a6bd2a, 5bec1639dc] */
+	unsigned int lock;
+	/* Set once the ENOMEM path has printed its detailed diagnosis
+	 * for this instance, so the serial does not flood on a failing
+	 * loop. Guarded by the lock like everything else here.
+	 * [Ticket 178] */
+	unsigned int nomem_warned;
+	/* Optional grow hook, set once at boot by ukboot [Ticket
+	 * 5761806920]: called by bbuddy_palloc with the allocator lock
+	 * DROPPED and interrupts enabled, after a request failed inside
+	 * the domain. The hook maps fresh frames and calls the instance
+	 * addmem before returning 0; palloc then retries once. NULL (the
+	 * default, and every per-core instance) keeps the fixed-domain
+	 * behavior byte-for-byte.
+	 */
+	int (*grow)(void *ctx, unsigned long num_pages);
+	void *grow_ctx;
 };
+
+/*
+ * Take the allocator lock with interrupts off. The lock word guards
+ * the free lists. Turning interrupts off stops an interrupt handler
+ * on the lock holder from allocating or freeing on the same core. The
+ * return value carries the saved interrupt flags to the matching
+ * unlock. [Ticket f9d24435b8]
+ */
+static inline unsigned long bbuddy_lock(struct uk_bbpalloc *b)
+{
+	unsigned long flags = uk_lcpu_save_irqf();
+	unsigned int exp = 0;
+#if CONFIG_LIBUKLOCKSTAT
+	/* Acquire-side wait is timed here; the counter is updated once
+	 * the lock word is ours, so it stays off the release path. The
+	 * CAS loop only runs when another CPU held the lock, so a single
+	 * trip marks this acquisition contended. [Ticket afeafc9837]
+	 */
+	__u64 ls_t0 = uk_lockstat_tsc();
+	int ls_cont = 0;
+#endif
+
+	while (!uk_compare_exchange_n(&b->lock, &exp, 1u)) {
+		exp = 0;
+#if CONFIG_LIBUKLOCKSTAT
+		ls_cont = 1;
+#endif
+	}
+#if CONFIG_LIBUKLOCKSTAT
+	uk_lockstat_add(UK_LS_ALLOCBBUDDY,
+			uk_lockstat_delta(ls_t0, uk_lockstat_tsc()), ls_cont);
+#endif
+
+	return flags;
+}
+
+static inline void bbuddy_unlock(struct uk_bbpalloc *b, unsigned long flags)
+{
+	uk_exchange_n(&b->lock, 0u);
+	uk_lcpu_restore_irqf(flags);
+}
 
 #if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
 /* Provide sanity checking of freelists, walking their length and checking
@@ -91,47 +158,56 @@ struct uk_bbpalloc {
 
 #include <uk/paging.h>
 #define _FREESAN_NONCANON(x) ((x) && (~(uintptr_t)(x)))
-#define _FREESAN_BAD_CHUNKPTR(x) \
-	(((uintptr_t)x & (sizeof(void *) - 1)) || \
-	_FREESAN_NONCANON((uintptr_t)(x) >> \
-	UK_PAGING_PAGE_Lx_SHIFT(UK_PAGING_PT_LEVELS - 1)))
+#define _FREESAN_BAD_CHUNKPTR(x)                                               \
+	(((uintptr_t)x & (sizeof(void *) - 1)) ||                              \
+	 _FREESAN_NONCANON((uintptr_t)(x) >>                                   \
+			   UK_PAGING_PAGE_Lx_SHIFT(UK_PAGING_PT_LEVELS - 1)))
 
 #define _FREESAN_LOCFMT "\t@ %p (free_head[%zu](%p) + %zu): "
 
-#define _FREESAN_HEAD(head, ord)					\
-do {									\
-	size_t off = 0;							\
-	struct chunk_head *c;						\
-									\
-	uk_hlist_for_each_entry(c, (head), link) {			\
-		if (_FREESAN_BAD_CHUNKPTR(c)) {				\
-			uk_pr_err("Invalid chunk pointer" _FREESAN_LOCFMT "\n",\
-				  c, (ord), (head), off);		\
-			break;						\
-		}							\
-		if (!FREELIST_ALIGNED(c, (ord)))			\
-			uk_pr_err("Unaligned chunk" _FREESAN_LOCFMT	\
-				  "%p not aligned to %llx boundary\n",	\
-				  c, (ord), (head), off, c, BBUDDY_LEN((ord)));\
-		if (c->page_order != (ord))				\
-			uk_pr_err("Bad page level" _FREESAN_LOCFMT	\
-				  "got %u, expected %zu\n",		\
-				  c, (ord), (head), off, c->page_order, (ord));\
-		if (c->link.pprev && (*c->link.pprev)->next != &c->link) \
-			uk_pr_err("Bad backlink" _FREESAN_LOCFMT	\
-				  "got %p, expected %p\n",		\
-				  c, (ord), (head), off,		\
-				  (*c->link.pprev)->next, &c->link);	\
-	}								\
-} while (0)
+#define _FREESAN_HEAD(head, ord)                                               \
+	do {                                                                   \
+		size_t off = 0;                                                \
+		struct chunk_head *c;                                          \
+                                                                               \
+		uk_hlist_for_each_entry(c, (head), link)                       \
+		{                                                              \
+			if (_FREESAN_BAD_CHUNKPTR(c)) {                        \
+				uk_pr_err(                                     \
+				    "Invalid chunk pointer" _FREESAN_LOCFMT    \
+				    "\n",                                      \
+				    c, (ord), (head), off);                    \
+				break;                                         \
+			}                                                      \
+			if (!FREELIST_ALIGNED(c, (ord)))                       \
+				uk_pr_err("Unaligned chunk" _FREESAN_LOCFMT    \
+					  "%p not aligned to %llx boundary\n", \
+					  c, (ord), (head), off, c,            \
+					  BBUDDY_LEN((ord)));                  \
+			if (c->page_order != (ord))                            \
+				uk_pr_err("Bad page level" _FREESAN_LOCFMT     \
+					  "got %u, expected %zu\n",            \
+					  c, (ord), (head), off,               \
+					  c->page_order, (ord));               \
+			if (!c->link.pprev || *c->link.pprev != &c->link)      \
+				uk_pr_err("Bad backlink" _FREESAN_LOCFMT       \
+					  "got %p, expected %p\n",             \
+					  c, (ord), (head), off,               \
+					  c->link.pprev ? *c->link.pprev       \
+							: NULL,                \
+					  &c->link);                           \
+		}                                                              \
+	} while (0)
 
-#define freelist_sanitycheck(free_head)					\
-for (size_t i = 0; i < FREELIST_SIZE; i++)				\
+#define freelist_sanitycheck(free_head)                                        \
+	for (size_t i = 0; i < FREELIST_SIZE; i++)                             \
 	_FREESAN_HEAD(&(free_head)[i], i)
 
 #else /* !CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY */
 
-#define freelist_sanitycheck(x) do {} while (0)
+#define freelist_sanitycheck(x)                                                \
+	do {                                                                   \
+	} while (0)
 
 #endif /* CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY */
 
@@ -146,9 +222,9 @@ for (size_t i = 0; i < FREELIST_SIZE; i++)				\
  *  *_idx == Index into `mm_alloc_bitmap' array.
  *  *_off == Bit offset within an element of the `mm_alloc_bitmap' array.
  */
-#define BITS_PER_BYTE       8
-#define BYTES_PER_MAPWORD   (sizeof(unsigned long))
-#define PAGES_PER_MAPWORD   (BYTES_PER_MAPWORD * BITS_PER_BYTE)
+#define BITS_PER_BYTE 8
+#define BYTES_PER_MAPWORD (sizeof(unsigned long))
+#define PAGES_PER_MAPWORD (BYTES_PER_MAPWORD * BITS_PER_BYTE)
 
 static inline struct uk_bbpalloc_memr *map_get_memr(struct uk_bbpalloc *b,
 						    unsigned long page_va)
@@ -160,12 +236,11 @@ static inline struct uk_bbpalloc_memr *map_get_memr(struct uk_bbpalloc *b,
 	 * This is a linear search but it is expected that we have only a few
 	 * of them. It should be just one region in most cases
 	 */
-	for (memr = b->memr_head; memr != NULL; memr = memr->next) {
-		if ((page_va >= memr->first_page)
-		    && (page_va < (memr->first_page +
-		    (memr->nr_pages << __PAGE_SHIFT))))
+	for (memr = b->memr_head; memr != NULL; memr = memr->next)
+		if ((page_va >= memr->first_page) &&
+		    (page_va <
+		     (memr->first_page + (memr->nr_pages << __PAGE_SHIFT))))
 			return memr;
-	}
 
 	/*
 	 * No region found
@@ -174,7 +249,7 @@ static inline struct uk_bbpalloc_memr *map_get_memr(struct uk_bbpalloc *b,
 }
 
 static inline unsigned long allocated_in_map(struct uk_bbpalloc *b,
-				   unsigned long page_va)
+					     unsigned long page_va)
 {
 	struct uk_bbpalloc_memr *memr = map_get_memr(b, page_va);
 	unsigned long page_idx;
@@ -205,8 +280,8 @@ static void map_alloc(struct uk_bbpalloc *b, uintptr_t first_page,
 	 */
 	memr = map_get_memr(b, first_page);
 	UK_ASSERT(memr != NULL);
-	UK_ASSERT((first_page + (nr_pages << __PAGE_SHIFT))
-		  <= (memr->first_page + (memr->nr_pages << __PAGE_SHIFT)));
+	UK_ASSERT((first_page + (nr_pages << __PAGE_SHIFT)) <=
+		  (memr->first_page + (memr->nr_pages << __PAGE_SHIFT)));
 
 	first_page -= memr->first_page;
 	first_page_idx = first_page >> __PAGE_SHIFT;
@@ -243,8 +318,8 @@ static void map_free(struct uk_bbpalloc *b, uintptr_t first_page,
 	 */
 	memr = map_get_memr(b, first_page);
 	UK_ASSERT(memr != NULL);
-	UK_ASSERT((first_page + (nr_pages << __PAGE_SHIFT))
-		  <= (memr->first_page + (memr->nr_pages << __PAGE_SHIFT)));
+	UK_ASSERT((first_page + (nr_pages << __PAGE_SHIFT)) <=
+		  (memr->first_page + (memr->nr_pages << __PAGE_SHIFT)));
 
 	first_page -= memr->first_page;
 	first_page_idx = first_page >> __PAGE_SHIFT;
@@ -274,7 +349,7 @@ static void map_free(struct uk_bbpalloc *b, uintptr_t first_page,
 #define BBUDDY_LEN(ord) (BBUDDY_PAGES((ord)) << __PAGE_SHIFT)
 
 /* Address of buddy page of `ptr` at page order `ord` */
-#define BBUDDY_BUDDY_ADDR(ptr, ord) \
+#define BBUDDY_BUDDY_ADDR(ptr, ord)                                            \
 	((void *)(((uintptr_t)(ptr)) ^ BBUDDY_LEN(ord)))
 
 /* Non-zero if `ptr` would be the head buddy in page order `ord` */
@@ -356,7 +431,13 @@ static inline void bbuddy_trim(struct uk_bbpalloc *b, struct chunk_head *ch,
 	}
 }
 
-static void *bbuddy_palloc(struct uk_alloc *a, unsigned long num_pages)
+/* `transient` marks an in-domain miss that the grow hook may yet cover:
+ * the ENOMEM diagnostics (and the penomem stat) stay off the serial and
+ * off the counters until the final attempt, so a workload that grows
+ * through is never reported as having failed. [Ticket 5761806920]
+ */
+static void *bbuddy_palloc_nolock(struct uk_alloc *a, unsigned long num_pages,
+				  int transient)
 {
 	struct uk_bbpalloc *const b = (struct uk_bbpalloc *)&a->priv;
 	struct chunk_head *alloc_ch;
@@ -375,8 +456,8 @@ static void *bbuddy_palloc(struct uk_alloc *a, unsigned long num_pages)
 		goto err_nomem;
 
 	/* Grab & unlink a chunk */
-	alloc_ch = uk_hlist_entry(b->free_head[ord].first, struct chunk_head,
-				  link);
+	alloc_ch =
+	    uk_hlist_entry(b->free_head[ord].first, struct chunk_head, link);
 	uk_hlist_del(&alloc_ch->link);
 	UK_ASSERT(FREELIST_ALIGNED(alloc_ch, ord));
 
@@ -386,18 +467,75 @@ static void *bbuddy_palloc(struct uk_alloc *a, unsigned long num_pages)
 	/* Mark as in use and return */
 	map_alloc(b, (uintptr_t)alloc_ch, num_pages);
 
-	uk_alloc_stats_count_palloc(a, (void *) alloc_ch, num_pages);
+	uk_alloc_stats_count_palloc(a, (void *)alloc_ch, num_pages);
 	freelist_sanitycheck(b->free_head);
 
 	return (void *)alloc_ch;
 
 err_nomem:
+	if (transient) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	if (!b->nomem_warned) {
+		/* Free pages distinguish exhaustion from fragmentation. */
+		struct uk_bbpalloc_memr *memr;
+		unsigned long total_pages = 0, domain_base = 0;
+
+		b->nomem_warned = 1;
+		for (memr = b->memr_head; memr; memr = memr->next) {
+			total_pages += memr->nr_pages;
+			/* Regions are prepended, so the last one walked
+			 * is the region the instance was initialized
+			 * with. first_page is the start address, despite
+			 * the name.
+			 */
+			domain_base = memr->first_page;
+		}
+		uk_pr_warn("bbuddy: out of memory in domain 0x%lx+%lu MiB (%lu "
+			   "of %lu pages free there): cannot serve %lu pages; "
+			   "%s [Ticket 178]\n",
+			   domain_base,
+			   (unsigned long)((total_pages << __PAGE_SHIFT) >> 20),
+			   b->nr_free_pages, total_pages, num_pages,
+			   b->grow ? "growth unavailable or insufficient"
+				   : "domain fixed at init");
+	}
 	uk_pr_warn("%p: Cannot handle palloc request of %lu: Out of memory\n",
 		   a, num_pages);
 
 	uk_alloc_stats_count_penomem(a, num_pages);
 	errno = ENOMEM;
 	return NULL;
+}
+
+static void *bbuddy_palloc(struct uk_alloc *a, unsigned long num_pages)
+{
+	struct uk_bbpalloc *const b = (struct uk_bbpalloc *)&a->priv;
+	unsigned long flags;
+	void *obj;
+
+	flags = bbuddy_lock(b);
+	obj = bbuddy_palloc_nolock(a, num_pages, b->grow != NULL);
+	bbuddy_unlock(b, flags);
+
+	/* [Ticket 5761806920] The miss happened with the domain
+	 * exhausted (or the request larger than any free chunk). With
+	 * the lock DROPPED - never holding b->lock, so the grower may
+	 * take it via addmem and may fault-free map - ask the hook for
+	 * fresh memory and retry once. One retry bounds the loop: a
+	 * second miss is terminal and prints the full diagnosis.
+	 */
+	if (!obj && b->grow) {
+		/* Retry even on grow failure: another CPU may have freed
+		 * memory, and a definitive miss must account and report ENOMEM.
+		 */
+		b->grow(b->grow_ctx, num_pages);
+		flags = bbuddy_lock(b);
+		obj = bbuddy_palloc_nolock(a, num_pages, 0);
+		bbuddy_unlock(b, flags);
+	}
+	return obj;
 }
 
 /**
@@ -460,7 +598,8 @@ static inline size_t bbuddy_merge(struct uk_bbpalloc *b,
 	return ord;
 }
 
-static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
+static void bbuddy_pfree_nolock(struct uk_alloc *a, void *obj,
+				unsigned long num_pages)
 {
 	struct uk_bbpalloc *const b = (struct uk_bbpalloc *)&a->priv;
 	char *base = obj;
@@ -505,7 +644,17 @@ static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
 	freelist_sanitycheck(b->free_head);
 }
 
-static long bbuddy_pmaxalloc(struct uk_alloc *a)
+static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
+{
+	struct uk_bbpalloc *const b = (struct uk_bbpalloc *)&a->priv;
+	unsigned long flags;
+
+	flags = bbuddy_lock(b);
+	bbuddy_pfree_nolock(a, obj, num_pages);
+	bbuddy_unlock(b, flags);
+}
+
+static long bbuddy_pmaxalloc_nolock(struct uk_alloc *a)
 {
 	struct uk_bbpalloc *b;
 	size_t i, order;
@@ -515,27 +664,50 @@ static long bbuddy_pmaxalloc(struct uk_alloc *a)
 
 	/* Find biggest order that has still elements available */
 	order = FREELIST_SIZE;
-	for (i = 0; i < FREELIST_SIZE; i++) {
+	for (i = 0; i < FREELIST_SIZE; i++)
 		if (!FREELIST_EMPTY(&b->free_head[i]))
 			order = i;
-	}
 	if (order == FREELIST_SIZE)
 		return 0; /* no memory left */
 
-	return (long) (1 << order);
+	return (long)(1 << order);
+}
+
+static long bbuddy_pmaxalloc(struct uk_alloc *a)
+{
+	struct uk_bbpalloc *const b = (struct uk_bbpalloc *)&a->priv;
+	unsigned long flags;
+	long ret;
+
+	/* The walk reads the free list heads. A concurrent alloc or
+	 * free updates them, so take the lock. [Ticket 5bec1639dc] */
+	flags = bbuddy_lock(b);
+	ret = bbuddy_pmaxalloc_nolock(a);
+	bbuddy_unlock(b, flags);
+
+	return ret;
 }
 
 static long bbuddy_pavailmem(struct uk_alloc *a)
 {
 	struct uk_bbpalloc *b;
+	unsigned long flags;
+	long ret;
 
 	UK_ASSERT(a != NULL);
 	b = (struct uk_bbpalloc *)&a->priv;
 
-	return (long) b->nr_free_pages;
+	/* nr_free_pages moves with every alloc and free. Read it
+	 * under the lock so the answer cannot be a torn update.
+	 * [Ticket 5bec1639dc] */
+	flags = bbuddy_lock(b);
+	ret = (long)b->nr_free_pages;
+	bbuddy_unlock(b, flags);
+
+	return ret;
 }
 
-static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
+static int bbuddy_addmem_nolock(struct uk_alloc *a, void *base, size_t len)
 {
 	struct uk_bbpalloc *b;
 	struct uk_bbpalloc_memr *memr;
@@ -553,9 +725,12 @@ static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
 	min = UK_PAGING_PAGE_ALIGN_UP((uintptr_t)base);
 	max = UK_PAGING_PAGE_ALIGN_DOWN((uintptr_t)base + (uintptr_t)len);
 	if (max < min) {
-		uk_pr_err("%"__PRIuptr": Failed to add memory region %"__PRIuptr"-%"__PRIuptr": Invalid range after applying page alignments\n",
-			  (uintptr_t) a, (uintptr_t) base,
-			  (uintptr_t) base + (uintptr_t) len);
+		uk_pr_err("%"__PRIuptr
+			  ": Failed to add memory region %"__PRIuptr
+			  "-%"__PRIuptr
+			  ": Invalid range after applying page alignments\n",
+			  (uintptr_t)a, (uintptr_t)base,
+			  (uintptr_t)base + (uintptr_t)len);
 		return -EINVAL;
 	}
 
@@ -566,9 +741,12 @@ static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
 	 */
 	if (range < UK_PAGING_PAGE_ALIGN_UP(sizeof(*memr) + BYTES_PER_MAPWORD) +
 			__PAGE_SIZE) {
-		uk_pr_err("%"__PRIuptr": Failed to add memory region %"__PRIuptr"-%"__PRIuptr": Not enough space after applying page alignments\n",
-			  (uintptr_t) a, (uintptr_t) base,
-			  (uintptr_t) base + (uintptr_t) len);
+		uk_pr_err("%"__PRIuptr
+			  ": Failed to add memory region %"__PRIuptr
+			  "-%"__PRIuptr
+			  ": Not enough space after applying page alignments\n",
+			  (uintptr_t)a, (uintptr_t)base,
+			  (uintptr_t)base + (uintptr_t)len);
 		return -EINVAL;
 	}
 
@@ -583,9 +761,9 @@ static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
 	 *
 	 */
 	memr->nr_pages = range >> __PAGE_SHIFT;
-	memr->mm_alloc_bitmap = (unsigned long *) (min + sizeof(*memr));
-	memr_size = UK_PAGING_PAGE_ALIGN_UP(sizeof(*memr) +
-		DIV_ROUND_UP(memr->nr_pages, BITS_PER_BYTE));
+	memr->mm_alloc_bitmap = (unsigned long *)(min + sizeof(*memr));
+	memr_size = UK_PAGING_PAGE_ALIGN_UP(
+	    sizeof(*memr) + DIV_ROUND_UP(memr->nr_pages, BITS_PER_BYTE));
 	memr->mm_alloc_bitmap_size = memr_size - sizeof(*memr);
 
 	min += memr_size;
@@ -601,8 +779,8 @@ static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
 	b->memr_head = memr;
 
 	/* All allocated by default. */
-	memset(memr->mm_alloc_bitmap, (unsigned char) ~0,
-			memr->mm_alloc_bitmap_size);
+	memset(memr->mm_alloc_bitmap, (unsigned char)~0,
+	       memr->mm_alloc_bitmap_size);
 
 	/* free up the memory we've been given to play with */
 	map_free(b, min, memr->nr_pages);
@@ -616,7 +794,10 @@ static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
 			if (min & (1UL << i))
 				break;
 
-		uk_pr_debug("%"__PRIuptr": Add allocate unit %"__PRIuptr" - %"__PRIuptr" (order %lu)\n",
+		uk_pr_debug("%"__PRIuptr
+			    ": Add allocate unit %"__PRIuptr
+			    " - %"__PRIuptr
+			    " (order %lu)\n",
 			    (uintptr_t)a, min, (uintptr_t)(min + (1UL << i)),
 			    (i - __PAGE_SHIFT));
 
@@ -633,7 +814,20 @@ static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
 	return 0;
 }
 
-struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len)
+static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
+{
+	struct uk_bbpalloc *b;
+	unsigned long flags;
+	int ret;
+
+	b = (struct uk_bbpalloc *)&a->priv;
+	flags = bbuddy_lock(b);
+	ret = bbuddy_addmem_nolock(a, base, len);
+	bbuddy_unlock(b, flags);
+	return ret;
+}
+
+static struct uk_alloc *bbuddy_init(void *base, size_t len)
 {
 	struct uk_alloc *a;
 	struct uk_bbpalloc *b;
@@ -650,13 +844,16 @@ struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len)
 
 	/* enough space for allocator available? */
 	if (min + metalen > max) {
-		uk_pr_err("Not enough space for allocator: %"__PRIsz" B required but only %"__PRIuptr" B usable\n",
+		uk_pr_err("Not enough space for allocator: %"__PRIsz
+			  " B required but only %"__PRIuptr
+			  " B usable\n",
 			  metalen, (max - min));
 		return NULL;
 	}
 
 	a = (struct uk_alloc *)min;
-	uk_pr_info("Initialize binary buddy allocator %"__PRIuptr"\n",
+	uk_pr_info("Initialize binary buddy allocator %"__PRIuptr
+		   "\n",
 		   (uintptr_t)a);
 	min += metalen;
 	memset(a, 0, metalen);
@@ -665,16 +862,80 @@ struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len)
 	for (i = 0; i < FREELIST_SIZE; i++)
 		UK_INIT_HLIST_HEAD(&b->free_head[i]);
 	b->memr_head = NULL;
+	b->lock = 0;
 
 	/* initialize and register allocator interface */
-	uk_alloc_init_palloc(a, bbuddy_palloc, bbuddy_pfree,
-			     bbuddy_pmaxalloc, bbuddy_pavailmem,
-			     bbuddy_addmem);
+	uk_alloc_init_palloc(a, bbuddy_palloc, bbuddy_pfree, bbuddy_pmaxalloc,
+			     bbuddy_pavailmem, bbuddy_addmem);
 
 	if (max > min)
 		/* add left memory - ignore return value */
-		bbuddy_addmem(a, (void *)(min),
-				 (size_t)(max - min));
+		bbuddy_addmem(a, (void *)(min), (size_t)(max - min));
 
 	return a;
+}
+
+/* [Ticket 178] Report the address domain this instance can hand out:
+ * the total bytes across every region added to it, and the lowest
+ * address through `base`. The default heap is one contiguous region, so
+ * there this is exactly the span the allocator serves; an instance
+ * grown with uk_alloc_addmem() over discontiguous memory reports the
+ * size of the union. Diagnostics and tests: the walk takes the
+ * allocator lock. Returns 0 if `a` is not a bbuddy instance.
+ */
+/* [Ticket 5761806920] Install the grow hook. Call exactly once, at boot,
+ * before any other CPU allocates: the fields are read lock-free on the
+ * ENOMEM path. Returns -EINVAL for non-bbuddy instances.
+ */
+int uk_allocbbuddy_set_grow(struct uk_alloc *a,
+			    int (*grow)(void *ctx, unsigned long num_pages),
+			    void *ctx)
+{
+	struct uk_bbpalloc *b;
+
+	if (!a || a->palloc != bbuddy_palloc)
+		return -EINVAL;
+	b = (struct uk_bbpalloc *)&a->priv;
+	b->grow = grow;
+	b->grow_ctx = ctx;
+	return 0;
+}
+
+__sz uk_allocbbuddy_domain(struct uk_alloc *a, __uptr *base)
+{
+	struct uk_bbpalloc *b;
+	struct uk_bbpalloc_memr *memr, *lowest = NULL;
+	unsigned long total_pages = 0;
+	unsigned long flags;
+
+	if (!a || a->palloc != bbuddy_palloc)
+		return 0;
+	b = (struct uk_bbpalloc *)&a->priv;
+
+	flags = bbuddy_lock(b);
+	for (memr = b->memr_head; memr; memr = memr->next) {
+		total_pages += memr->nr_pages;
+		if (!lowest || memr->first_page < lowest->first_page)
+			lowest = memr;
+	}
+	bbuddy_unlock(b, flags);
+
+	/* memr->first_page is the region's start address, despite the
+	 * name: map_alloc() is called with chunk addresses.
+	 */
+	if (base)
+		*base = lowest ? (__uptr)lowest->first_page : 0;
+	return (__sz)(total_pages << __PAGE_SHIFT);
+}
+
+struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len)
+{
+	return bbuddy_init(base, len);
+}
+
+struct uk_alloc *uk_allocbbuddy_init_shared(void *base, size_t len)
+{
+	/* All instances lock now. Keep this entry point so existing
+	 * call sites keep building. [Ticket 5bec1639dc] */
+	return uk_allocbbuddy_init(base, len);
 }

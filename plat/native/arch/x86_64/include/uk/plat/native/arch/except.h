@@ -221,6 +221,38 @@ __isr static inline void uk_plat_native_disable_irq(void)
 	uk_arch_x86_64_disable_irq();
 }
 
+/*
+ * Caller-context macro primitives for save/restore-IRQF.
+ * Expanding the inline asm directly inside the caller preserves any
+ * __isr target attributes on ISR callers while letting non-__isr
+ * callers inline without GCC target-option mismatch. Also avoids
+ * calling unannotated uk_arch_x86_64_* helpers from __isr contexts.
+ * [Ticket a78f103a79]
+ */
+#define __uk_plat_native_save_irqf()					\
+	({								\
+		__u64 __uk_irq_rflags;					\
+		__asm__ __volatile__(					\
+			"pushfq\n\t"					\
+			"popq	%0\n\t"					\
+			"cli"						\
+			: "=r" (__uk_irq_rflags)			\
+			:						\
+			: "memory"					\
+		);							\
+		(unsigned long)!!(__uk_irq_rflags &			\
+				  UK_ARCH_X86_64_RFLAGS_IF);		\
+	})
+
+#define __uk_plat_native_restore_irqf(flags)				\
+	do {								\
+		unsigned long __uk_irq_flags = (flags);			\
+		if (__uk_irq_flags)					\
+			__asm__ __volatile__("sti" ::: "memory");	\
+		else							\
+			__asm__ __volatile__("cli" ::: "memory");	\
+	} while (0)
+
 /**
  * Save current IRQ state and disable interrupts.
  * Returns 1 if interrupts were enabled, 0 if already disabled.
@@ -230,12 +262,7 @@ __isr static inline void uk_plat_native_disable_irq(void)
  */
 __isr static inline unsigned long uk_plat_native_save_irqf(void)
 {
-	unsigned long flags;
-
-	flags = uk_arch_x86_64_rflags_get();
-	uk_arch_x86_64_disable_irq();
-
-	return !!(flags & UK_ARCH_X86_64_RFLAGS_IF);
+	return __uk_plat_native_save_irqf();
 }
 
 /**
@@ -246,10 +273,7 @@ __isr static inline unsigned long uk_plat_native_save_irqf(void)
  */
 __isr static inline void uk_plat_native_restore_irqf(unsigned long flags)
 {
-	if (flags)
-		uk_arch_x86_64_enable_irq();
-	else
-		uk_arch_x86_64_disable_irq();
+	__uk_plat_native_restore_irqf(flags);
 }
 
 /**

@@ -53,6 +53,12 @@ config LIBUKNETDEV_EINFO_LIBPARAM_MAXCOUNT
 config LIBUKNETDEV_STATS
 	bool "Collect network statistics"
 	default n
+	select LIBUKSTORE
 	help
 		Collect per-interface and global statistics.
+
+config LIBUKNETDEV_TEST
+	bool "Enable netdev unit tests"
+	default n
+	select LIBUKTEST
 endif

@@ -151,6 +151,13 @@ __isr static inline void uk_pal_restore_irqf(unsigned long flags)
 	uk_plat_native_restore_irqf(flags);
 }
 
+#ifdef __uk_plat_native_save_irqf
+#define __uk_pal_save_irqf()		__uk_plat_native_save_irqf()
+#endif
+#ifdef __uk_plat_native_restore_irqf
+#define __uk_pal_restore_irqf(flags)	__uk_plat_native_restore_irqf(flags)
+#endif
+
 __isr static inline int uk_pal_irqs_disabled(void)
 {
 	return uk_plat_native_irqs_disabled();
@@ -185,6 +192,17 @@ __isr static inline int uk_pal_except_init(void)
 static inline int uk_pal_except_send_ipi(__u64 id, __u32 irq)
 {
 	return uk_plat_native_except_send_ipi(id, irq);
+}
+
+/* [Ticket 8921c68fee] NMI for the TLB-shootdown fence.
+ * Do not call from an NMI handler: xAPIC destination and command are
+ * separate MMIO writes protected against maskable IRQs only.
+ */
+int uk_plat_native_except_send_nmi(__u64 id);
+
+static inline int uk_pal_except_send_nmi(__u64 id)
+{
+	return uk_plat_native_except_send_nmi(id);
 }
 #endif /* CONFIG_HAVE_SMP */
 

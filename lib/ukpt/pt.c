@@ -529,10 +529,12 @@ int uk_pt_table_split_at(struct uk_pt *pt, __vaddr_t parent_vaddr,
 	 */
 	new_pte = uk_pal_pt_pte_create(tbl_paddr, level, pte, level);
 
+#if !defined(__X86_64__)
 	/* Replacing a mapping with a page table needs break-before-make */
 	rc = pt_pte_break(pt, parent_vaddr, level, idx, vaddr);
 	if (unlikely(rc))
 		return rc;
+#endif
 
 	rc = uk_pal_pte_write(parent_vaddr, level, idx, new_pte);
 	if (unlikely(rc))

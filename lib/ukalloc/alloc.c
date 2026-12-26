@@ -41,10 +41,30 @@
 #include <uk/assert.h>
 #include <uk/arch/limits.h>
 #include <uk/lcpu.h>
+#if CONFIG_HAVE_SMP
+#include <uk/arch/spinlock.h>
+#include <uk/lcpu/except.h>
+#endif /* CONFIG_HAVE_SMP */
+#include <uk/alloc.h>
 #include <uk/paging.h>
 
 #if CONFIG_HAVE_MEMTAG
 #include <uk/arch/memtag.h>
+#endif
+
+#if defined(CONFIG_LIBUKPCPUVAR) && CONFIG_LIBUKPCPUVAR
+#include <uk/pcpuvar.h>
+#endif /* CONFIG_LIBUKPCPUVAR */
+
+#if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
+#include <uk/print.h>
+/* Heap canary. Place a guard pattern after each allocation's user data
+ * and verify it on free. A clobbered canary names the allocation that
+ * overran into its neighbor. Reuses the bbuddy sanity flag so a single
+ * config turns on all allocator diagnostics. [Ticket a9c6945c21] */
+#define UKALLOC_CANARY_BYTES 16
+#define UKALLOC_CANARY_A 0xdeadbeefcafebabeULL
+#define UKALLOC_CANARY_B 0x0123456789abcdefULL
 #endif
 
 #define size_to_num_pages(size) \
@@ -53,20 +73,146 @@
 
 struct uk_alloc *_uk_alloc_head;
 
+#if CONFIG_HAVE_SMP
+/*
+ * Registry lock. The allocator registry used to be mutated at boot only,
+ * before secondary CPUs were up. Pool-style allocators (per-queue netbuf
+ * pools on SMP) register their embedded `struct uk_alloc` at runtime on
+ * arbitrary CPUs and, once freed, unregister it again, so the list
+ * mutations must be serialized. IRQs are kept off around the lock
+ * following the allocator locking convention (same as the per-queue pool
+ * ingress handoff). The lock is off the allocation fast path: it covers
+ * registry mutations only.
+ * Caveat: the lock-free walkers (uk_alloc_foreach(), e.g.
+ * uk_alloc_availmem_total()) must not run concurrently with
+ * uk_alloc_unregister() of an allocator they may reach; diagnostic
+ * callers are expected to quiesce such teardown. [Ticket 30f5e4b2de]
+ */
+static struct __spinlock _uk_alloc_registry_lock =
+	UKARCH_SPINLOCK_INITIALIZER();
+
+static inline unsigned long _uk_alloc_registry_lock_irqf(void)
+{
+	unsigned long flags = uk_lcpu_save_irqf();
+
+	ukarch_spin_lock(&_uk_alloc_registry_lock);
+	return flags;
+}
+
+static inline void _uk_alloc_registry_unlock_irqf(unsigned long flags)
+{
+	ukarch_spin_unlock(&_uk_alloc_registry_lock);
+	uk_lcpu_restore_irqf(flags);
+}
+#else /* !CONFIG_HAVE_SMP */
+static inline unsigned long _uk_alloc_registry_lock_irqf(void)
+{
+	return 0;
+}
+
+static inline void _uk_alloc_registry_unlock_irqf(unsigned long flags
+						  __maybe_unused)
+{
+}
+#endif /* !CONFIG_HAVE_SMP */
+
+#if defined(CONFIG_LIBUKPCPUVAR) && CONFIG_LIBUKPCPUVAR
+/*
+ * Per-CPU slot holding a pointer to this core's standalone
+ * allocator instance. NULL means "use the default allocator".
+ * Populated at core bring-up when the per-core heap is enabled.
+ */
+struct uk_alloc * __uk_pcpuvar uk_pcpuvar_percore_alloc;
+#endif /* CONFIG_LIBUKPCPUVAR */
+
 int uk_alloc_register(struct uk_alloc *a)
 {
-	struct uk_alloc *this = _uk_alloc_head;
+	struct uk_alloc *this;
+	unsigned long flags = _uk_alloc_registry_lock_irqf();
 
-	if (!_uk_alloc_head) {
+	this = _uk_alloc_head;
+	if (!this) {
 		_uk_alloc_head = a;
 		a->next = __NULL;
+		_uk_alloc_registry_unlock_irqf(flags);
 		return 0;
 	}
 
-	while (this && this->next)
+	while (this->next)
 		this = this->next;
 	this->next = a;
 	a->next = __NULL;
+	_uk_alloc_registry_unlock_irqf(flags);
+	return 0;
+}
+
+/*
+ * Remove a registered allocator from the registry. Required before
+ * freeing memory that contains a registered `struct uk_alloc`, otherwise
+ * the registry keeps a dangling node. Refusing to unregister the head
+ * protects uk_alloc_get_default() callers from losing the default
+ * allocator under their feet. [Ticket 30f5e4b2de]
+ */
+int uk_alloc_unregister(struct uk_alloc *a)
+{
+	struct uk_alloc *this, *prev = __NULL;
+	unsigned long flags;
+
+	if (!a)
+		return -EINVAL;
+
+	flags = _uk_alloc_registry_lock_irqf();
+	if (a == _uk_alloc_head) {
+		_uk_alloc_registry_unlock_irqf(flags);
+		return -EBUSY;
+	}
+	for (this = _uk_alloc_head; this; prev = this, this = this->next) {
+		if (this == a) {
+			prev->next = a->next;
+			a->next = __NULL;
+			_uk_alloc_registry_unlock_irqf(flags);
+			return 0;
+		}
+	}
+	_uk_alloc_registry_unlock_irqf(flags);
+	return -ENOENT;
+}
+
+/*
+ * Make `a` the default allocator (the head of the registry). Allocators
+ * created after the boot heap - such as the mimalloc general heap -
+ * reach the uk_alloc_get_default() position through this call instead
+ * of re-ordering the registry by hand. [Ticket 26eb5c4d50]
+ */
+int uk_alloc_set_default(struct uk_alloc *a)
+{
+	struct uk_alloc *this, *prev = __NULL;
+	unsigned long flags;
+
+	if (!a)
+		return -EINVAL;
+
+	flags = _uk_alloc_registry_lock_irqf();
+	for (this = _uk_alloc_head; this; prev = this, this = this->next)
+		if (this == a)
+			break;
+	if (!this) {
+		/* not registered yet: prepend */
+		a->next = _uk_alloc_head;
+		_uk_alloc_head = a;
+		_uk_alloc_registry_unlock_irqf(flags);
+		return 0;
+	}
+	if (!prev) {
+		_uk_alloc_registry_unlock_irqf(flags);
+		return 0;	/* already the default */
+	}
+
+	/* unlink from its current position, prepend */
+	prev->next = a->next;
+	a->next = _uk_alloc_head;
+	_uk_alloc_head = a;
+	_uk_alloc_registry_unlock_irqf(flags);
 	return 0;
 }
 
@@ -149,7 +295,12 @@ void *uk_malloc_ifpages(struct uk_alloc *a, __sz size)
 #ifdef CONFIG_HAVE_MEMTAG
 	size = MEMTAG_ALIGN(size);
 #endif /* CONFIG_HAVE_MEMTAG */
+#if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
+	__sz realsize = METADATA_IFPAGES_SIZE_POW2 + size +
+			UKALLOC_CANARY_BYTES;
+#else
 	__sz realsize = METADATA_IFPAGES_SIZE_POW2 + size;
+#endif
 
 	UK_ASSERT(a);
 	/* check for invalid size and overflow */
@@ -166,6 +317,16 @@ void *uk_malloc_ifpages(struct uk_alloc *a, __sz size)
 	metadata->size = size;
 	metadata->num_pages = num_pages;
 	metadata->base = (void *) intptr;
+
+#if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
+	{
+		unsigned long long *canary = (unsigned long long *)
+			((char *) intptr + METADATA_IFPAGES_SIZE_POW2 + size);
+
+		canary[0] = UKALLOC_CANARY_A;
+		canary[1] = UKALLOC_CANARY_B;
+	}
+#endif
 
 #ifdef CONFIG_HAVE_MEMTAG
 	return ukarch_memtag_region(
@@ -197,11 +358,56 @@ void uk_free_ifpages(struct uk_alloc *a, void *ptr)
 
 	UK_ASSERT(metadata->base != __NULL);
 	UK_ASSERT(metadata->num_pages != 0);
+
+#if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
+	{
+		/* The canary sits just past the user region: userptr + size.
+		 * For uk_malloc that is base+METADATA+size; for uk_memalign
+		 * the user pointer is alignment-offset, so use ptr itself. */
+		unsigned long long *canary = (unsigned long long *)
+			((char *) ptr + metadata->size);
+
+		if (canary[0] != UKALLOC_CANARY_A ||
+		    canary[1] != UKALLOC_CANARY_B)
+			uk_pr_err("ukalloc canary: heap overrun ptr=%p size=%zu\n",
+				  ptr, (size_t) metadata->size);
+	}
+#endif
+
 	uk_pfree(a, metadata->base, metadata->num_pages);
 
 #ifdef CONFIG_HAVE_MEMTAG
 	ukarch_memtag_region(ptr, size);
 #endif /* CONFIG_HAVE_MEMTAG */
+}
+
+/*
+ * Check the heap canary of the allocation that contains ptr.
+ * Returns 1 if the canary is clobbered (a write ran past the object),
+ * 0 if it is intact or the canary is disabled. Callers use this to
+ * localize where an overrun happened: check at allocation hand-off and
+ * again at free. [Ticket a9c6945c21]
+ */
+int uk_alloc_canary_check(const void *ptr)
+{
+#if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
+	struct metadata_ifpages *metadata;
+	unsigned long long *canary;
+
+	if (!ptr)
+		return 0;
+	metadata = uk_get_metadata((void *)ptr);
+	if (!metadata->base || !metadata->num_pages)
+		return 0;
+	canary = (unsigned long long *)
+		((char *) ptr + metadata->size);
+	if (canary[0] != UKALLOC_CANARY_A || canary[1] != UKALLOC_CANARY_B)
+		return 1;
+	return 0;
+#else
+	(void)ptr;
+	return 0;
+#endif
 }
 
 void *uk_realloc_ifpages(struct uk_alloc *a, void *ptr, __sz size)
@@ -290,6 +496,10 @@ int uk_posix_memalign_ifpages(struct uk_alloc *a,
 	 * order to be sure to find an aligned pointer preceding `size` bytes.
 	 */
 	realsize = size + padding + align;
+#if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
+	/* Room for the heap canary just past the user region. */
+	realsize += UKALLOC_CANARY_BYTES;
+#endif
 
 	/* check for overflow */
 	if (realsize < size)
@@ -312,6 +522,16 @@ int uk_posix_memalign_ifpages(struct uk_alloc *a,
 	metadata->size = size;
 	metadata->num_pages = num_pages;
 	metadata->base = (void *) intptr;
+
+#if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
+	{
+		unsigned long long *canary = (unsigned long long *)
+			((char *) *memptr + size);
+
+		canary[0] = UKALLOC_CANARY_A;
+		canary[1] = UKALLOC_CANARY_B;
+	}
+#endif
 
 #ifdef CONFIG_HAVE_MEMTAG
 	ukarch_memtag_region(*memptr, size);
@@ -628,4 +848,23 @@ unsigned long uk_alloc_pavailmem_total(void)
 			total += pavailmem;
 	}
 	return total;
+}
+
+/*
+ * Return the allocator bound to the current CPU core.
+ *
+ * Returns the per-core standalone allocator instance when one is
+ * bound to the current core (CONFIG_LIBUKBOOT_PERCORE_HEAP), and
+ * the default allocator otherwise.
+ */
+struct uk_alloc *uk_alloc_get_current(void)
+{
+#if defined(CONFIG_LIBUKPCPUVAR) && CONFIG_LIBUKPCPUVAR
+	struct uk_alloc *a = uk_pcpuvar_current_get(uk_pcpuvar_percore_alloc);
+
+	if (a)
+		return a;
+#endif /* CONFIG_LIBUKPCPUVAR */
+
+	return uk_alloc_get_default();
 }

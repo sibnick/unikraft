@@ -21,4 +21,13 @@ CINCLUDES-y   += -I$(LIBUKVMEM_BASE)/tests/include
 CXXINCLUDES-y += -I$(LIBUKVMEM_BASE)/tests/include
 
 LIBUKVMEM_SRCS-y += $(LIBUKVMEM_BASE)/tests/test_vmem.c
+# Track B.0 gate [Ticket c856f2497b]: cross-core TLB shootdown / VMA /
+# frame-reuse stress witnesses.
+LIBUKVMEM_SRCS-y += $(LIBUKVMEM_BASE)/tests/test_vmem_smpstress.c
+# Track B.1b gate [Ticket fc70fb9e58]: per-VMA huge-page granularity and
+# the 2 MiB -> 512 x 4 KiB split/demote path.
+LIBUKVMEM_SRCS-y += $(LIBUKVMEM_BASE)/tests/test_vmem_hugepage.c
+# Track B.1a gate [Ticket 739334deac]: boot-time leaf size of the kernel
+# heap and direct map, and the global demand page-in granularity.
+LIBUKVMEM_SRCS-y += $(LIBUKVMEM_BASE)/tests/test_bootmap.c
 endif

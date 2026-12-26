@@ -38,6 +38,7 @@
 #include <uk/arch/types.h>
 #include <uk/list.h>
 #include <uk/alloc.h>
+#include <uk/arch/spinlock.h>
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif /* CONFIG_LIBUKPAGING */
@@ -70,6 +71,33 @@ struct uk_vas {
 	/** VAS flags */
 #define UK_VAS_FLAG_NO_PAGING		0x1 /* On-demand paging disabled */
 	unsigned long flags;
+
+	/* Lock protecting vma_list and all VMA tree metadata against
+	 * concurrent page-fault handling and map/unmap operations running
+	 * on other CPUs. Only the public uk_vma_* entry points,
+	 * uk_vas_destroy() and the page-fault handler take it; uk_vma_ops
+	 * callbacks always run with it held and must not take it again.
+	 * Lock order is ukvmem (this lock) -> ukpaging -> ukfallocbuddy:
+	 * nothing below ukvmem ever calls back into ukvmem while holding
+	 * a lower-layer lock.
+	 *
+	 * The lock is recursive on the owning thread and does NOT mask
+	 * IRQs. A guarded section allocates through the heap allocator
+	 * (VMA structs, ops callbacks); the heap is demand-paged through
+	 * this same VAS, so a page fault can fire while the lock is held
+	 * and re-enter vmem_pagefault() in the same thread, or wait for
+	 * a page and yield. lock_owner (a thread pointer, or the lcpu
+	 * before one exists) and lock_nest track that nesting: only the
+	 * outermost lock() takes the spinlock, only the outermost
+	 * unlock() releases it. Other threads never re-enter: they yield
+	 * (when in thread context with IRQs enabled) or spin until the
+	 * owner releases. Call the static *_locked() bodies directly
+	 * when the lock is already held on the same thread.
+	 * [Ticket f05cbd814a, Ticket 0b5fc23821]
+	 */
+	__spinlock lock;
+	void *lock_owner;
+	unsigned int lock_nest;
 };
 
 /**

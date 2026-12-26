@@ -358,6 +358,103 @@ void uk_print_console_write(struct uk_print_msg *msg)
 		cons->newline = 1; /* enforce printing the message header */
 	}
 
+	/* [Ticket 8921c68fee] Format-arg validator: a deferred or
+	 * stale argument to %s crashes the kernel inside strlen
+	 * (observed SIGSEGV under load: rip=strlen+0x21, arg=0xc,
+	 * caller uk_print_console_write). Instead of dying, name the
+	 * offending format string and the bogus value: the fmt
+	 * literal identifies the call site.
+	 */
+	{
+		va_list chk;
+		const char *f = msg->fmt;
+		unsigned int ai = 0;
+		int bad = 0;
+		unsigned long badv = 0;
+
+		va_copy(chk, msg->ap);
+		for (; *f && !bad; f++) {
+			if (*f != '%')
+				continue;
+			f++;
+			if (*f == '%')
+				continue;
+			while (*f == '-' || *f == '+' || *f == ' ' ||
+			       *f == '#' || *f == '0')
+				f++;
+			while (*f >= '0' && *f <= '9')
+				f++;
+			if (*f == '.') {
+				f++;
+				while (*f >= '0' && *f <= '9')
+					f++;
+			}
+			{
+				int lng = 0;
+
+				while (*f == 'l' || *f == 'h' || *f == 'z' ||
+				       *f == 'j' || *f == 't' || *f == 'q') {
+					if (*f == 'l' || *f == 'z' ||
+					    *f == 'j' || *f == 't' ||
+					    *f == 'q')
+						lng = 1;
+					f++;
+				}
+				switch (*f) {
+				case 's': {
+					unsigned long sv =
+						(unsigned long)(uintptr_t)
+						va_arg(chk, char *);
+
+					ai++;
+					if (sv != 0 &&
+					    (sv < 0x1000UL ||
+					     sv >= 0x40000000000UL)) {
+						bad = 1;
+						badv = sv;
+					}
+					break;
+				}
+				case 'p':
+					(void) va_arg(chk, void *);
+					ai++;
+					break;
+				case 'd': case 'i': case 'u': case 'x':
+				case 'X': case 'o':
+					ai++;
+					if (lng)
+						(void) va_arg(chk, long);
+					else
+						(void) va_arg(chk, int);
+					break;
+				case 'c':
+					ai++;
+					(void) va_arg(chk, int);
+					break;
+				default:
+					ai++;
+					(void) va_arg(chk, int);
+					break;
+				}
+			}
+		}
+		va_end(chk);
+		if (bad) {
+			/* Print only static literals here. */
+			vprint_cout(cons, "ukprint: BADSTR-ARG fmt=", 22);
+			{
+				char pb[32];
+				int n = uk_snprintf(pb, sizeof(pb),
+						    "%p a%u=0x%lx\n",
+						    (void *)msg->fmt, ai,
+						    badv);
+
+				vprint_cout(cons, pb, n);
+			}
+			return;
+		}
+	}
+
 	len = uk_vsnprintf(lbuf, BUFLEN, msg->fmt, msg->ap);
 	lptr = lbuf;
 	while (len > 0) {

@@ -214,7 +214,8 @@ gdt64_ptr:
 	  UK_ARCH_X86_64_CR4_PAE	/* Physical Address Extension */
 
 #define EFER_BOOT32_SETTINGS						\
-	  UK_ARCH_X86_64_EFER_LME	/* IA-32e Mode */
+	  UK_ARCH_X86_64_EFER_LME	/* IA-32e Mode */		\
+	| UK_ARCH_X86_64_EFER_SCE	/* SYSCALL/SYSRET */
 
 #define CR0_BOOT32_SETTINGS						\
 	  UK_ARCH_X86_64_CR0_PE	/* Protected mode */			\
@@ -228,9 +229,36 @@ ENTRY(lcpu_start32)
 	movl	$CR4_BOOT32_SETTINGS, %eax
 	movl	%eax, %cr4
 
-	/* Switch to IA-32e mode (long mode) */
-	xorl	%edx, %edx
+	/* Switch to IA-32e mode (long mode).
+	 * SCE is set from the start: the kernel assumes SYSCALL/SYSRET
+	 * everywhere (the BSP aborts without it), so APs must not enter
+	 * long mode without it either. NXE is enabled if the CPU has the
+	 * Execute Disable Bit: the live kernel page tables may mark data
+	 * pages NX and, under a hypervisor, an NX PTE seen with NXE clear
+	 * is a reserved-bit violation that shuts the core down on its
+	 * first write.
+	 *
+	 * Program the whole EFER here, before paging is enabled, in one
+	 * write. A hypervisor guest cannot reprogram EFER after paging
+	 * is on without also writing the read-only LMA bit back, which
+	 * not every hypervisor accepts: a rejected WRMSR there faults
+	 * before any IDT exists and kills the core. Setting NXE with
+	 * LME in the pre-paging write is the standard Intel sequence
+	 * and legal on all of them. [Ticket d826397430]
+	 *
+	 * Probe CPUID 80000001H:EDX.NX first: CPUID clobbers EBX (and
+	 * EAX/ECX/EDX), so the EFER value must not be staged in any
+	 * register across the probe. [Ticket f05cbd814a]
+	 */
+	movl	$0x80000001, %eax
+	xorl	%ecx, %ecx
+	cpuid
 	movl	$EFER_BOOT32_SETTINGS, %eax
+	testl	$UK_ARCH_X86_64_CPUID81_NX, %edx
+	jz	1f
+	orl	$UK_ARCH_X86_64_EFER_NXE, %eax
+1:
+	xorl	%edx, %edx
 	movl	$UK_ARCH_X86_64_MSR_EFER, %ecx
 	wrmsr
 
@@ -292,8 +320,26 @@ ENTRY(lcpu_start64)
 	cpuid
 	shrl	$24, %ebx
 
-	/* Use APIC_ID for indexing the cpu var array */
-	uk_pcpuvar_x86_64_gsval	%rsp, %rbx
+	/*
+	 * RSP is 0 here (the 16-bit entry does not set it up). Find the
+	 * per-CPU slot whose uk_pcpuvar_cpu_id matches the APIC ID in %rbx
+	 * and put that slot's offset in RSP.
+	 */
+	movl	%ebx, %eax
+	xorq	%r9, %r9
+1:
+	cmpl	$CONFIG_UKPLAT_CPU_MAXCOUNT, %r9d
+	jae	fail_noslot
+	uk_pcpuvar_x86_64_gsval	%r10, %r9
+	leaq	uk_pcpuvar_cpu_id(%rip), %r11
+	addq	%r10, %r11
+	cmpq	%rbx, (%r11)
+	je	2f
+	incq	%r9
+	jmp	1b
+2:
+	movq	%r10, %rsp
+	/* %rsp now holds the offset for the matching cpu slot */
 
 	/* Compute pointer into CPU variables array and store it in RBP
 	 * We do not use the frame pointer, yet
@@ -302,6 +348,31 @@ ENTRY(lcpu_start64)
 	 */
 	leaq	uk_lcpus(%rip), %rbp
 	addq	%rsp, %rbp
+
+	/* NXE is already programmed: lcpu_start32() wrote it together
+	 * with LME before paging was enabled (see the comment there).
+	 * Do not touch EFER from here: with paging active the read-only
+	 * LMA bit has to be written back as well and not every
+	 * hypervisor accepts that. [Ticket d826397430]
+	 */
+
+	/* The trampoline still runs on the boot page table (identity map
+	 * of the first 4GiB), but the kernel may have long since switched
+	 * to its own page tables, where the AP startup stack published in
+	 * UK_LCPU_SSTACKP_SYM is actually mapped. The BSP hands over the
+	 * live kernel CR3 through the fn.user field of this CPU's lcpu
+	 * slot (see the platform pm .start() op). Load it here, before
+	 * %rsp is pointed at that stack and well before the first push
+	 * in the entry function. A zero field means the boot page table
+	 * is still the live one, so we simply keep going.
+	 */
+#if CONFIG_HAVE_SMP
+	movq	UK_LCPU_FN_USER_OFFSET(%rbp), %rax
+	testq	%rax, %rax
+	jz	3f
+	movq	%rax, %cr3
+3:
+#endif /* CONFIG_HAVE_SMP */
 
 	/* Put CPU into init state */
 	movl	$UK_LCPU_STATE_INIT, UK_LCPU_STATE_OFFSET(%rbp)
@@ -371,6 +442,39 @@ no_pku:
 no_avx512:
 #endif /* !__AVX512F__ */
 
+#if CONFIG_HAVE_SYSCALL
+	/* Program the SYSCALL/SYSRET entry state. The BSP sets these MSRs
+	 * in its C entry (_ukplat_entry), which APs never run, and
+	 * INIT/SIPI leaves them clear on every AP. With LSTAR left zero,
+	 * the first SYSCALL on this core loads RIP from 0 and dies. The
+	 * values mirror those _init_syscall() programs on the BSP, and
+	 * the trampoline runs after the image is relocated, so the
+	 * RIP-relative address of _ukplat_syscall is its final
+	 * address. [Ticket f05cbd814a]
+	 */
+	movl	$UK_ARCH_X86_64_MSR_STAR, %ecx
+	movl	$0x00080008, %edx	/* STAR: CS base and sysret CS
+					 * both 0x08, as on the BSP */
+	xorl	%eax, %eax
+	wrmsr
+
+	movl	$UK_ARCH_X86_64_MSR_LSTAR, %ecx
+	leaq	_ukplat_syscall(%rip), %rax
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	wrmsr
+
+	.set	SYSCALL_FLAGS_MASK, UK_ARCH_X86_64_RFLAGS_TF | \
+			UK_ARCH_X86_64_RFLAGS_DF | \
+			UK_ARCH_X86_64_RFLAGS_IF | \
+			UK_ARCH_X86_64_RFLAGS_AC | \
+			UK_ARCH_X86_64_RFLAGS_NT
+	movl	$UK_ARCH_X86_64_MSR_SYSCALL_MASK, %ecx
+	movl	$SYSCALL_FLAGS_MASK, %eax
+	xorl	%edx, %edx
+	wrmsr
+#endif /* CONFIG_HAVE_SYSCALL */
+
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SARG_SYM), %rdi
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SENTRY_SYM), %rax
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp
@@ -397,7 +501,20 @@ no_avx512:
 .pushsection .rodata
 lcpu_start64_fail_msg:
 .string "\nCRIT: Failed to boot on unsupported CPU: An extension is missing.\n"
+lcpu_start64_noslot_msg:
+.string "\nCRIT: No pcpuvar slot matches this APIC ID. Halting.\n"
 .popsection
+
+fail_noslot:
+	/* This APIC ID has no matching pcpuvar slot. Park this CPU. */
+	LCPU_EARLY_COM1_INIT
+	LCPU_EARLY_COM1_PRINT lcpu_start64_noslot_msg
+
+fail_noslot_loop:
+	cli
+1:
+	hlt
+	jmp	1b
 
 fail:
 	/* Briefly initialize COM1 and print error message */

@@ -9,6 +9,8 @@
 #include <uk/plat/config.h>
 #include <uk/prio.h>
 #include <uk/process.h>
+#include <uk/sched.h>
+#include <uk/lcpu.h>
 #include <uk/syscall.h>
 
 #include "process.h"
@@ -93,10 +95,11 @@ static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
 			struct ukarch_execenv *execenv)
 {
 	struct pprocess_signal_handler_ctx handler_ctx;
-	ucontext_t ucontext;
+	ucontext_t ucontext = {0};
 	struct posix_process *this_process;
 	stack_t *altstack;
 	__uptr ulsp;
+	bool used_altstack = false;
 
 	UK_ASSERT(sig);
 	UK_ASSERT(ks);
@@ -120,19 +123,25 @@ static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
 	 * while we are executing on it, neither sigaction() modifies
 	 * sa_flags->SA_ONSTACK.
 	 */
-	if ((ks->ks_flags & SA_ONSTACK) && !(altstack->ss_flags & SS_DISABLE)) {
-		UK_ASSERT(altstack->ss_sp);
+	if ((ks->ks_flags & SA_ONSTACK) &&
+	    !(altstack->ss_flags & SS_DISABLE) && altstack->ss_sp) {
 		UK_ASSERT(!(altstack->ss_flags & SS_ONSTACK));
 
 		altstack->ss_flags |= SS_ONSTACK;
+		used_altstack = true;
 
 		uk_pr_debug("Using altstack, ss_sp: 0x%lx, ss_size: 0x%lx\n",
 			    (__u64)altstack->ss_sp, altstack->ss_size);
 
 		ulsp = ukarch_gen_sp(altstack->ss_sp, altstack->ss_size);
 	} else {
+#if defined(__X86_64__)
+		ulsp = ALIGN_DOWN(uk_lcpu_regs_get(execenv->regs, SP) - 128UL,
+				  UKARCH_SP_ALIGN);
+#else
 		ulsp = ALIGN_DOWN(uk_lcpu_regs_get(execenv->regs, SP),
 				  UKARCH_SP_ALIGN);
+#endif
 		uk_pr_debug("Using the application stack @ 0x%lx\n", ulsp);
 	}
 
@@ -154,7 +163,7 @@ static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
 		pprocess_signal_jmp_handler(&handler_ctx, execenv);
 	}
 
-	if (ks->ks_flags & SA_ONSTACK) {
+	if (used_altstack) {
 		UK_ASSERT(altstack->ss_flags & SS_ONSTACK);
 		UK_ASSERT(!(altstack->ss_flags & SS_DISABLE));
 		altstack->ss_flags &= ~SS_ONSTACK;
@@ -180,8 +189,22 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 
 	signum = sig->siginfo.si_signo;
 
-	/* Execute the default action if a signal handler is not defined */
-	if (KERN_SIGACTION(pproc, signum)->ks_handler == SIG_DFL) {
+	/* Snapshot the process-shared action under the signal
+	 * lock: a concurrent rt_sigaction() RMW (startup signal
+	 * installation storm) must never be observed torn here -
+	 * ks_handler is used below as a code pointer. It is also
+	 * copied for handle_self(), which runs without the lock.
+	 * [Ticket 8921c68fee]
+	 */
+	{
+		struct kern_sigaction act;
+		unsigned long lflags = posix_signal_lock_acquire();
+
+		memcpy(&act, KERN_SIGACTION(pproc, signum), sizeof(act));
+		posix_signal_lock_release(lflags);
+
+		/* Execute the default action if a signal handler is not defined */
+		if (act.ks_handler == SIG_DFL) {
 		/* Standard signals: Invoke signal-specific default action */
 		if (signum < SIGRTMIN) {
 			if (UK_BIT(signum) & SIGACT_CORE_MASK)
@@ -204,23 +227,23 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 	}
 
 	/* Save original mask and apply mask from sigaction */
-	saved_mask = pthread->signal->mask;
-	uk_sigorset(&pthread->signal->mask,
-		    &KERN_SIGACTION(pproc, signum)->ks_mask);
+		saved_mask = pthread->signal->mask;
+		uk_sigorset(&pthread->signal->mask, &act.ks_mask);
 
-	/* Also add this signal to masked signals */
-	if (!(KERN_SIGACTION(pproc, signum)->ks_flags & SA_NODEFER))
-		SET_MASKED(pthread, signum);
+		/* Also add this signal to masked signals */
+		if (!(act.ks_flags & SA_NODEFER))
+			SET_MASKED(pthread, signum);
 
-	/* Execute handler */
-	handle_self(sig, KERN_SIGACTION(pproc, signum), execenv);
+		/* Execute handler */
+		handle_self(sig, &act, execenv);
 
-	/* Restore original mask */
-	pthread->signal->mask = saved_mask;
+		/* Restore original mask */
+		pthread->signal->mask = saved_mask;
 
-	/* If SA_RESETHAND flag is set, restore the default handler */
-	if (KERN_SIGACTION(pproc, signum)->ks_flags & SA_RESETHAND)
-		pprocess_signal_sigaction_clear(KERN_SIGACTION(pproc, signum));
+		/* If SA_RESETHAND flag is set, restore the default handler */
+		if (act.ks_flags & SA_RESETHAND)
+			pprocess_signal_sigaction_clear(KERN_SIGACTION(pproc, signum));
+	}
 }
 
 /* Deliver pending signals of a given process. We deliver each
@@ -258,6 +281,9 @@ static int deliver_pending_proc(struct posix_process *proc,
 		 * 1. No other thread has that signal unblocked
 		 * 2. No other thread is in sigwait() for that signal (TODO)
 		 */
+		{
+		unsigned long tlflags = uk_pprocess_threads_lock(proc);
+
 		uk_pprocess_foreach_pthread(proc, thread, threadn) {
 			if (thread->tid == this_thread->tid)
 				continue;
@@ -273,6 +299,8 @@ static int deliver_pending_proc(struct posix_process *proc,
 				handled_cnt++;
 			}
 			break;
+		}
+		uk_pprocess_threads_unlock(proc, tlflags);
 		}
 
 		/* Try to deliver to this thread */
@@ -310,6 +338,8 @@ static int deliver_pending_thread(struct posix_thread *thread,
 	 * all signals in order.
 	 */
 	pprocess_signal_foreach(signum) {
+		if (!IS_PENDING(thread->signal->sigqueue, signum))
+			continue;
 		if (!pprocess_signal_is_deliverable(thread, signum))
 			continue;
 
@@ -345,6 +375,11 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 
 	pproc = uk_pprocess_current();
 	UK_ASSERT(pproc);
+
+	/* Fast-path: zero pending signals in both process and thread queues. */
+	if (likely(uk_sigisempty(&pproc->signal->sigqueue.pending) &&
+		   uk_sigisempty(&pthread->signal->sigqueue.pending)))
+		return;
 
 	/* If there's SIGKILL pending, kill the process right away */
 	if (IS_PENDING(pproc->signal->sigqueue, SIGKILL)) {
@@ -415,8 +450,20 @@ void sys_error_handler(struct ukarch_execenv *ee __unused, long arg)
 	if (KERN_SIGACTION(pproc, error->signum)->ks_handler == SIG_DFL)
 		goto err_panic;
 
-	/* Prepare siginfo */
-	set_siginfo_kill(error->signum, &sig.siginfo);
+	/* Prepare siginfo with hardware fault address for SIGSEGV/SIGBUS */
+	if (error->signum == SIGSEGV) {
+		sig.siginfo.si_signo = SIGSEGV;
+		sig.siginfo.si_errno = 0;
+		sig.siginfo.si_code = (error->vaddr < 0x1000UL) ? SEGV_MAPERR : SEGV_ACCERR;
+		sig.siginfo.si_addr = (void *)error->vaddr;
+	} else if (error->signum == SIGBUS) {
+		sig.siginfo.si_signo = SIGBUS;
+		sig.siginfo.si_errno = 0;
+		sig.siginfo.si_code = BUS_ADRERR;
+		sig.siginfo.si_addr = (void *)error->vaddr;
+	} else {
+		set_siginfo_kill(error->signum, &sig.siginfo);
+	}
 
 	/* Execute standard delivery path */
 	do_deliver(pthread, &sig, ee);

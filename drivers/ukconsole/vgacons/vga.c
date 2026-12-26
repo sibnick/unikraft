@@ -37,6 +37,7 @@
 #include <uk/plat/common/bootinfo.h>
 
 #include <uk/essentials.h>
+#include <uk/isr/string.h>
 
 /* Hardware text mode color constants. */
 enum vga_color {
@@ -65,23 +66,22 @@ static inline uint8_t vga_entry_color(enum vga_color fg, enum vga_color bg)
 
 static inline uint16_t vga_entry(unsigned char uc, uint8_t color)
 {
-	return (uint16_t) uc | (uint16_t) color << 8;
+	return (uint16_t)uc | (uint16_t)color << 8;
 }
 
 #define TAB_ALIGNMENT 8
-#define VGA_WIDTH     80
-#define VGA_HEIGHT    25
-#define VGA_FB_BASE   0xb8000
-#define X86_VIDEO_MEM_START	0xA0000UL
-#define X86_VIDEO_MEM_LEN	0x20000UL
-
+#define VGA_WIDTH 80
+#define VGA_HEIGHT 25
+#define VGA_FB_BASE 0xb8000
+#define X86_VIDEO_MEM_START 0xA0000UL
+#define X86_VIDEO_MEM_LEN 0x20000UL
 
 static size_t terminal_row;
 static size_t terminal_column;
 static uint8_t terminal_color;
 static uint16_t *const terminal_buffer = (uint16_t *)VGA_FB_BASE;
-static uint16_t areg;   /* VGA address register */
-static uint16_t dreg;   /* VGA data register */
+static uint16_t areg; /* VGA address register */
+static uint16_t dreg; /* VGA data register */
 
 static void clear_terminal(void)
 {
@@ -102,15 +102,24 @@ static void terminal_putentryat(char c, uint8_t color, size_t x, size_t y)
 }
 static void vga_scroll(void)
 {
-	size_t i;
+	size_t i, j;
 
+	/* VGA_FB_BASE and each 160-byte row are 64-bit aligned.  Use GPR-only
+	 * copies instead of the byte-wise ISR memcpy, which is needlessly slow
+	 * during console-heavy boot paths and must not emit vector
+	 * instructions.
+	 */
 	for (i = 1; i < VGA_HEIGHT; i++) {
-		memcpy(terminal_buffer + ((i - 1) * VGA_WIDTH),
-			terminal_buffer + (i * VGA_WIDTH), VGA_WIDTH * 2);
+		__u64 *dst = (__u64 *)(terminal_buffer + ((i - 1) * VGA_WIDTH));
+		const __u64 *src =
+		    (const __u64 *)(terminal_buffer + (i * VGA_WIDTH));
+
+		for (j = 0; j < (VGA_WIDTH * 2) / sizeof(__u64); j++)
+			dst[j] = src[j];
 	}
 	for (i = 0; i < VGA_WIDTH; i++)
-		terminal_buffer[((VGA_HEIGHT - 1) * VGA_WIDTH) + i]
-			= vga_entry(' ', terminal_color);
+		terminal_buffer[((VGA_HEIGHT - 1) * VGA_WIDTH) + i] =
+		    vga_entry(' ', terminal_color);
 }
 
 static void vga_update_cursor(void)
@@ -122,24 +131,24 @@ static void vga_update_cursor(void)
 	old = uk_arch_x86_64_inb(areg);
 	/* Cursor Location High */
 	uk_arch_x86_64_outb(areg, 0x0e);
-	uk_arch_x86_64_outb(dreg, ((terminal_row * VGA_WIDTH) +
-			    terminal_column) >> 8);
+	uk_arch_x86_64_outb(
+	    dreg, ((terminal_row * VGA_WIDTH) + terminal_column) >> 8);
 	/* Cursor Location Low */
 	uk_arch_x86_64_outb(areg, 0x0f);
-	uk_arch_x86_64_outb(dreg, ((terminal_row * VGA_WIDTH) +
-			    terminal_column) & 0xff);
+	uk_arch_x86_64_outb(
+	    dreg, ((terminal_row * VGA_WIDTH) + terminal_column) & 0xff);
 	uk_arch_x86_64_outb(areg, old);
 	uk_lcpu_restore_irqf(irq_flags);
 }
 
 static void vga_putc(char c)
 {
-#define NEWLINE()                           \
-	do {                                \
-		if (row == VGA_HEIGHT - 1)  \
-			vga_scroll();       \
-		else                        \
-			row++;              \
+#define NEWLINE()                                                              \
+	do {                                                                   \
+		if (row == VGA_HEIGHT - 1)                                     \
+			vga_scroll();                                          \
+		else                                                           \
+			row++;                                                 \
 	} while (0)
 
 	unsigned long irq_flags;
@@ -161,7 +170,7 @@ static void vga_putc(char c)
 
 	switch (c) {
 	case '\a':
-		break; //ascii bel (0x07) - ignore
+		break; // ascii bel (0x07) - ignore
 	case '\b':
 		if (column > 0) {
 			column--;
@@ -179,8 +188,7 @@ static void vga_putc(char c)
 	case '\t':
 		do {
 			column++;
-		} while (column % TAB_ALIGNMENT != 0
-				&& column != VGA_WIDTH);
+		} while (column % TAB_ALIGNMENT != 0 && column != VGA_WIDTH);
 
 		if (column == VGA_WIDTH) {
 			column = 0;
@@ -188,8 +196,7 @@ static void vga_putc(char c)
 		}
 		break;
 	default:
-		terminal_putentryat(c, terminal_color,
-				column, row);
+		terminal_putentryat(c, terminal_color, column, row);
 		if (++column == VGA_WIDTH) {
 			column = 0;
 			NEWLINE();
@@ -205,15 +212,15 @@ static void vga_putc(char c)
 	vga_update_cursor();
 }
 
-static __ssz vga_console_out(struct uk_console *dev __unused,
-			     const char *buf, __sz len)
+static __ssz vga_console_out(struct uk_console *dev __unused, const char *buf,
+			     __sz len)
 {
 	for (__sz i = 0; i < len; i++)
 		vga_putc(buf[i]);
 	return len;
 }
 
-static struct uk_console_ops vga_ops = { .out = vga_console_out };
+static struct uk_console_ops vga_ops = {.out = vga_console_out};
 
 static struct uk_console vga_dev;
 
@@ -240,8 +247,8 @@ static int vga_check_settings(void)
 	 * 0xb8000-0xbffff address range.
 	 */
 	uk_arch_x86_64_outb(VGA_GRAPHICS_ADDRESS_REG, VGA_MISC_GRAPHICS_REG);
-	memory_map_select = uk_arch_x86_64_inb(VGA_GRAPHICS_DATA_REG)
-			    & VGA_MEMORY_MAP_SELECT_MASK;
+	memory_map_select = uk_arch_x86_64_inb(VGA_GRAPHICS_DATA_REG) &
+			    VGA_MEMORY_MAP_SELECT_MASK;
 
 	return eram && memory_map_select == VGA_MEMORY_MAP_SELECT_MASK;
 }
@@ -285,7 +292,8 @@ static int vga_init(struct ukplat_bootinfo *bi)
 	 * at 0x3cc. For our emulated color display, they should always be
 	 * 0x3d{4,5}, but better safe than sorry, so let's check at init time.
 	 */
-	if (uk_arch_x86_64_inb(VGA_MISC_OUTPUT_REG) & VGA_IO_ADDRESS_SELECT_MASK) {
+	if (uk_arch_x86_64_inb(VGA_MISC_OUTPUT_REG) &
+	    VGA_IO_ADDRESS_SELECT_MASK) {
 		areg = 0x3d4;
 		dreg = 0x3d5;
 	} else {
